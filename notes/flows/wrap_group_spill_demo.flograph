@@ -1,0 +1,192 @@
+{
+ "flograph_version": "0.1.32",
+ "schema": 1,
+ "graph": {
+  "nodes": [
+   {
+    "id": "w_intro",
+    "type": "flograph.util.note",
+    "pos": [
+     0,
+     -480
+    ],
+    "params": {
+     "text": "## Wrap + group names\n\nTwo fixes to try (board #135, #136).\n\nOpen the **Report** tab: it is on **Web** with the *Studio* theme, which used to stop live tables wrapping. Flip its CSS to other themes too.\n\nThen look at the group rows: long division names run across the empty cells, and stop at the first total when there is one.",
+     "width": 520,
+     "height": 320
+    },
+    "code": null,
+    "label": "About this example"
+   },
+   {
+    "id": "w_notes",
+    "type": "flograph.io.table",
+    "pos": [
+     0,
+     0
+    ],
+    "params": {
+     "data": "{\"version\": 2, \"columns\": [{\"name\": \"Order\", \"type\": \"integer\"}, {\"name\": \"Customer\", \"type\": \"text\"}, {\"name\": \"Note\", \"type\": \"text\"}, {\"name\": \"Units\", \"type\": \"integer\"}], \"rows\": [[1001, \"Harbour Cafe\", \"Asked for the delivery to come round the back because the front doors are being replaced this week; call ahead.\", 12], [1002, \"Greenway Foods\", \"Short one.\", 40], [1003, \"Pinecrest Hotel\", \"Two cases arrived damaged last time. Driver to wait while they check every case before signing for the order.\", 25], [1004, \"Corner Shop\", \"Repeat of last month's order, nothing changed except the invoice now goes to the new accounts address.\", 6]]}",
+     "width": 520,
+     "height": 200
+    },
+    "code": null,
+    "label": "Order notes"
+   },
+   {
+    "id": "w_div",
+    "type": "flograph.io.table",
+    "pos": [
+     0,
+     520
+    ],
+    "params": {
+     "data": "{\"version\": 2, \"columns\": [{\"name\": \"Division\", \"type\": \"text\"}, {\"name\": \"Product\", \"type\": \"text\"}, {\"name\": \"Units\", \"type\": \"integer\"}, {\"name\": \"Revenue\", \"type\": \"number\"}], \"rows\": [[\"Northern Wholesale and Distribution Division\", \"Oat milk\", 120, 2400.0], [\"Northern Wholesale and Distribution Division\", \"Rye bread\", 85, 1700.5], [\"Southern Hospitality and Catering Accounts\", \"Oat milk\", 150, 3000.0], [\"Southern Hospitality and Catering Accounts\", \"Coffee beans\", 60, 1200.0], [\"Southern Hospitality and Catering Accounts\", \"Rye bread\", 30, 610.0], [\"Online\", \"Coffee beans\", 95, 1900.0], [\"Online\", \"Oat milk\", 70, 1400.0]]}",
+     "width": 520,
+     "height": 260
+    },
+    "code": null,
+    "label": "Division sales"
+   },
+   {
+    "id": "w_wrap",
+    "type": "flograph.viz.show_table",
+    "pos": [
+     760,
+     0
+    ],
+    "params": {
+     "format_rules": "wrap",
+     "width": 680,
+     "height": 300
+    },
+    "code": null,
+    "label": "Notes (wrap)"
+   },
+   {
+    "id": "w_g_plain",
+    "type": "flograph.viz.show_table",
+    "pos": [
+     760,
+     420
+    ],
+    "params": {
+     "mode": "grouped",
+     "group_by": "Division",
+     "format_rules": "Revenue format $,.0f",
+     "width": 680,
+     "height": 320
+    },
+    "code": null,
+    "label": "Groups, no totals"
+   },
+   {
+    "id": "w_g_tot",
+    "type": "flograph.viz.show_table",
+    "pos": [
+     760,
+     860
+    ],
+    "params": {
+     "mode": "grouped",
+     "group_by": "Division",
+     "totals": "sum",
+     "subtotals": "on the group row",
+     "format_rules": "Revenue format $,.0f",
+     "width": 680,
+     "height": 360
+    },
+    "code": null,
+    "label": "Groups with totals"
+   },
+   {
+    "id": "w_g_under",
+    "type": "flograph.viz.show_table",
+    "pos": [
+     760,
+     1340
+    ],
+    "params": {
+     "mode": "grouped",
+     "group_by": "Division",
+     "totals": "sum",
+     "subtotals": "under the group",
+     "format_rules": "Revenue format $,.0f",
+     "width": 680,
+     "height": 400
+    },
+    "code": null,
+    "label": "Subtotals under"
+   }
+  ],
+  "connections": [
+   {
+    "id": "c1",
+    "src": [
+     "w_notes",
+     "table"
+    ],
+    "dst": [
+     "w_wrap",
+     "table"
+    ]
+   },
+   {
+    "id": "c2",
+    "src": [
+     "w_div",
+     "table"
+    ],
+    "dst": [
+     "w_g_plain",
+     "table"
+    ]
+   },
+   {
+    "id": "c3",
+    "src": [
+     "w_div",
+     "table"
+    ],
+    "dst": [
+     "w_g_tot",
+     "table"
+    ]
+   },
+   {
+    "id": "c4",
+    "src": [
+     "w_div",
+     "table"
+    ],
+    "dst": [
+     "w_g_under",
+     "table"
+    ]
+   }
+  ],
+  "frames": [
+   {
+    "id": "f1",
+    "title": "Wrap and group-name spill (#135, #136)",
+    "rect": [
+     -40,
+     -70,
+     1520,
+     1850
+    ],
+    "color": "#33415c"
+   }
+  ],
+  "pages": [
+   {
+    "id": "w_report",
+    "title": "Report",
+    "kind": "report",
+    "body": "# Wrap and long group names\n\n## 1 \u00b7 A live table with `wrap`, fitted to the window\n\nLive, `width=100%`. Under this theme (Studio) the notes used to run off the\nright-hand edge; now they wrap like the printed table does.\n\n![[Notes (wrap)|live|width=100%]]\n\nThe same table, not live:\n\n![[Notes (wrap)|width=100%]]\n\n## 2 \u00b7 Long group names, no totals\n\nThe group rows are blank across, so the division name runs over them.\n\n![[Groups, no totals|live]]\n\nNot live (what the PDF gets):\n\n![[Groups, no totals]]\n\n## 3 \u00b7 With totals on the group row\n\nThe name runs across *Product* and stops where the totals start.\n\n![[Groups with totals|live]]\n\n## 4 \u00b7 Subtotals under each group\n\nThe group row is blank again, so the name has the whole row; the subtotal\nrow underneath has its label stop at its first number.\n\n![[Subtotals under|live]]\n",
+    "preview_mode": "web",
+    "custom_css": "/* Studio \u2014 Midnight's layout in Ledger's colours. Every chart and table\n   on a panel, small capital headings with a rule running out from them,\n   dense tables with figures in columns \u2014 on warm paper, in ink, with\n   Ledger's teal for what is live or chosen. No gradients, no glow, one\n   sans face: modern, simple and functional. The charts take the paper\n   and the palette (see the --fg-chart- lines). */\n:root {\n  --bg: #f4efe4;\n  --panel: #fbf8f1;\n  --panel-2: #f2ede1;\n  --ink: #1d1b16;\n  --muted: #6f6857;\n  --line: #e2dac8;\n  --accent: #0e5a61;\n  --accent-soft: rgba(14, 90, 97, 0.07);\n  --track: #ebe4d4;\n  --sans: Inter, \"Source Sans 3\", \"Segoe UI\", \"Noto Sans\", system-ui, sans-serif;\n  --fg-head: #fbf8f1;\n  --chart-shape: 2.6 / 1;\n  --fg-chart-paper: #fbf8f1;\n  --fg-chart-plot: #fbf8f1;\n  --fg-chart-ink: #3d392f;\n  --fg-chart-grid: #e7e0d0;\n  --fg-chart-font: Inter, \"Source Sans 3\", \"Segoe UI\", \"Noto Sans\", system-ui, sans-serif;\n  --fg-chart-colors: #0e5a61, #c8553d, #d9a441, #5b7f95, #8c6d9f, #6b8f4e, #9c9484, #2d3142;\n  /* the web layout: sidebar, top bar, tabs, folding sections */\n  --fg-text-size: 13px;\n  --fg-accent: #0e5a61;\n  --fg-nav-bg: #f9f5ec;\n  --fg-nav-ink: #1d1b16;\n  --fg-nav-muted: #6f6857;\n  --fg-nav-line: #e2dac8;\n  --fg-nav-hover: rgba(14, 90, 97, 0.07);\n  --fg-nav-font: Inter, \"Source Sans 3\", \"Segoe UI\", \"Noto Sans\", system-ui, sans-serif;\n}\nbody {\n  font-family: var(--sans) !important;\n  font-size: 13px !important;\n  line-height: 1.5;\n  color: var(--ink) !important;\n  background: var(--bg) !important;\n  max-width: 1220px;\n  margin: 0 auto !important;\n  padding: 26px 30px 48px !important;\n  font-variant-numeric: tabular-nums;\n}\n::selection { background: rgba(14, 90, 97, 0.18); }\nspan[style*=\"font-family:'sans-serif'\"] { font-family: inherit !important; }\np span, li, li span, h1 span, h2 span, h3 span { font-size: inherit !important; }\np { margin: 4px 0 !important; }\na { color: var(--accent); text-underline-offset: 2px; }\n\nh1 {\n  font-size: 24px; font-weight: 700; letter-spacing: -0.02em; line-height: 1.2;\n  margin: 0 0 10px !important; padding: 0 !important; color: var(--ink);\n}\nh1 + p { color: var(--muted); }\nh2 {\n  display: flex; align-items: center; gap: 10px;\n  font-size: 10.5px; font-weight: 700; letter-spacing: 0.14em;\n  text-transform: uppercase; color: var(--accent);\n  margin: 26px 0 8px !important;\n}\nh2::after { content: \"\"; flex: 1; height: 1px; background: var(--line); }\nh3 { font-size: 13px; color: var(--ink); margin: 16px 0 4px !important; }\n\np[style*=\"margin-left:40px; margin-right:40px\"] {\n  margin: 12px 0 !important; padding: 10px 14px;\n  background: var(--accent-soft); border-left: 3px solid var(--accent);\n  border-radius: 0 8px 8px 0;\n}\nspan[style*=\"font-family:'monospace'\"]:not(td *) {   /* code, not a table's figures */\n  font-family: \"JetBrains Mono\", \"Cascadia Code\", Consolas, monospace !important;\n  font-size: 0.9em !important; color: var(--accent);\n  background: var(--accent-soft); border-radius: 4px; padding: 0 4px;\n}\nul { margin: 8px 0 !important; padding-left: 18px; }\nli > ul, li > ol { margin: 0 !important; }\nli::marker { color: var(--accent); }\n\n/* panels */\n.fg-chart, .fg-table, p > img {\n  background: var(--panel); border: 1px solid var(--line); border-radius: 10px;\n  box-shadow: 0 1px 2px rgba(29, 27, 22, 0.05);\n}\n.fg-chart {\n  width: 100% !important; aspect-ratio: var(--chart-shape) !important;\n  overflow: hidden; margin: 8px 0 !important;\n}\n.fg-chart > img { height: 100%; object-fit: contain; }\n.fg-table { padding: 8px 10px; margin: 8px 0 !important; width: auto; }\n.fg-scroll .flograph-table { width: 100%; border-collapse: collapse; }\n.flograph-table > thead > tr > th {\n  font-size: 10.5px; font-weight: 600; letter-spacing: 0.06em;\n  text-transform: uppercase; color: var(--muted); background: var(--panel);\n  padding: 4px 9px; border-bottom: 1px solid var(--accent); white-space: nowrap;\n}\n.flograph-table > tbody > tr > td {\n  padding: 3px 9px; border-bottom: 1px solid var(--line); white-space: nowrap;\n}\n.flograph-table > tbody > tr:last-child > td { border-bottom: 0; }\n.fg-scroll tbody tr:hover > td { box-shadow: inset 0 0 0 9999px var(--accent-soft); }\n.fg-sortable thead th[data-fg-sort]::after { color: var(--accent); }\n/* structure rows: total, group, subtotal (delete to keep your own colours) */\n.flograph-table > tbody > tr[data-fg-kind] > td {\n  background-color: var(--panel-2) !important; color: var(--ink) !important;\n  border: 0 !important; border-bottom: 1px solid var(--line) !important;\n  font-weight: 650;\n}\n.flograph-table > tbody > tr[data-fg-kind=\"group\"] > td:first-child {\n  color: var(--accent) !important;\n}\n.flograph-table > tbody > tr[data-fg-kind=\"total\"] > td {\n  border-top: 1px solid var(--ink) !important;\n}\n.fg-db > i { background-color: var(--track); }\n.fg-bar input {\n  font-size: 12.5px; padding: 5px 10px; color: var(--ink);\n  background: var(--bg); border: 1px solid var(--line); border-radius: 6px;\n  outline: none;\n}\n.fg-bar input:focus { border-color: var(--accent);\n                      box-shadow: 0 0 0 3px rgba(14, 90, 97, 0.14); }\n.fg-bar .fg-count { color: var(--muted); }\n.fg-bar button { color: var(--ink); border-color: var(--line); background: var(--panel); }\n.fg-bar button:hover { border-color: var(--accent); color: var(--accent); }\n.fg-scroll::-webkit-scrollbar { width: 8px; height: 8px; }\n.fg-scroll::-webkit-scrollbar-thumb { background: var(--line); border-radius: 4px; }\n.fg-scroll { scrollbar-color: var(--line) transparent; }\n\ntable[style*=\"border-style:none\"] { width: 100% !important; table-layout: fixed; }\ntable[style*=\"border-style:none\"] > tbody > tr > td { padding: 0 7px !important; }\ntable[style*=\"border-style:none\"] > tbody > tr > td:first-child { padding-left: 0 !important; }\ntable[style*=\"border-style:none\"] > tbody > tr > td:last-child { padding-right: 0 !important; }\ntable[style*=\"border-style:none\"] .fg-chart { aspect-ratio: 1.4 / 1 !important; }\n\n@media print {\n  body { background: #fff !important; }\n  .fg-chart, .fg-table, p > img { background: #fff; box-shadow: none; border-color: #ccc; }\n}\n\n/* the web layout: paper bars, a teal mark for where you are */\n.fg-top { background: rgba(249, 245, 236, 0.9); border-bottom: 1px solid var(--line);\n  -webkit-backdrop-filter: blur(8px); backdrop-filter: blur(8px); }\n.fg-top-title { font-weight: 700; letter-spacing: -0.01em; }\n.fg-top-links a.fg-on { color: var(--accent); }\n.fg-side { background: var(--fg-nav-bg); border-right: 1px solid var(--line); }\n.fg-side a.fg-on { box-shadow: inset 2px 0 0 var(--accent); border-radius: 0 6px 6px 0; }\n.fg-tabbar > button { font-size: 11px; font-weight: 600; letter-spacing: 0.08em;\n  text-transform: uppercase; }\n.fg-tabbar > button.fg-on { color: var(--accent); box-shadow: inset 0 -2px 0 var(--accent); }\ndetails.fg-details { background: var(--panel); border-color: var(--line);\n  border-radius: 10px; box-shadow: 0 1px 2px rgba(29, 27, 22, 0.05); }\ndetails.fg-details > summary { color: var(--ink); }\ndetails.fg-details[open] > summary { background: var(--panel-2); }\n.fg-details-body .fg-chart, .fg-details-body .fg-table { box-shadow: none; }\n.fg-drop { background: var(--panel); border: 1px solid var(--line);\n  box-shadow: 0 10px 28px rgba(29, 27, 22, 0.12); }\n.fg-pager a { background: var(--panel); }\n.fg-pager a:hover { box-shadow: 0 0 0 1px var(--accent); }\n.fg-icon-btn { background: var(--panel); }\n@media print {\n  details.fg-details { background: #fff; box-shadow: none; }\n  details.fg-details[open] > summary { background: none; }\n}\n\n/* plain tables: an embed without |live, or a Markdown table (Qt wrote it\n   for paper, colours inline) */\ntable[cellspacing=\"2\"] { border-collapse: collapse !important; background: #fbf8f1;\n  margin: 8px 0 !important; }\n/* a ```columns block is a table too, but layout: no table's ground */\ntable[cellspacing=\"2\"][style*=\"border-style:none\"] { background: transparent !important; }\ntable[cellspacing=\"2\"] > thead > tr > td, table[cellspacing=\"2\"] > tbody > tr > td {\n  border-color: #e2dac8 !important; padding: 3px 9px !important;\n  border-left: 0 !important; border-right: 0 !important;\n}\ntable[cellspacing=\"2\"] > thead > tr > td {\n  background-color: #fbf8f1 !important;\n  border-bottom: 1px solid #0e5a61 !important;\n}\ntable[cellspacing=\"2\"] > thead > tr > td p, table[cellspacing=\"2\"] > thead > tr > td span {\n  background-color: transparent !important; color: #6f6857 !important;\n}\ntable[cellspacing=\"2\"] > tbody > tr > td[bgcolor=\"#cdced1\"] { background-color: #f2ede1 !important; }\ntable[cellspacing=\"2\"] > tbody > tr > td[bgcolor=\"#cdced1\"] p,\ntable[cellspacing=\"2\"] > tbody > tr > td[bgcolor=\"#cdced1\"] span {\n  background-color: transparent !important; color: #1d1b16 !important;\n}\ntable[bgcolor=\"#eceef1\"] { background-color: #ebe4d4 !important; }\n/* the figure beside a data bar: Qt sets it in monospace so it lines up \u2014\n   the theme's own face, with even-width digits, does that too */\ntable[cellspacing=\"2\"] td span[style*=\"monospace\"] {\n  font-family: inherit !important; font-variant-numeric: tabular-nums;\n}\n\n/* tables stay compact: a cell's value is a paragraph (Qt writes it so),\n   and the page's paragraph spacing is not meant for it */\n.flograph-table td p, .flograph-table th p,\ntable[cellspacing=\"2\"] td p { margin: 0 !important; max-width: none !important; }\n.flograph-table, table[cellspacing=\"2\"] { line-height: 1.3; }\n/* a chart drawn as a picture sits in a paragraph: no reading width for it */\np:has(> img) { max-width: none !important; }\n/* ...and so does an icon in a table cell, which a theme's framing of a\n   chart picture (padding, a border, a shadow) squeezed to nothing */\n.flograph-table td img, .flograph-table th img,\ntable[cellspacing=\"2\"] td img, table[cellspacing=\"2\"] th img {\n  display: inline; margin: 0; padding: 0; border: 0; box-shadow: none;\n  max-width: none; }\n"
+   }
+  ]
+ }
+}

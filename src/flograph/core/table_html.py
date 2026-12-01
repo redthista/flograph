@@ -298,7 +298,8 @@ def frame_to_html(frame, rules=(), hidden=(), shown=(),
         if special is not None:
             tr = _special_tr(special, plan, columns, specials, numeric,
                              layout_rules=layout_rules_of(rules, columns),
-                             lead=lead, rules=rules, live=live)
+                             lead=lead, rules=rules, live=live,
+                             spill=not bands)
             if live:
                 tr = _live_tr(special, plan) + tr[len("<tr>"):]
             out.append(tr)
@@ -401,8 +402,16 @@ def _special_rows(layout, plan, columns, rules, paper) -> dict:
 
 
 def _special_tr(special, plan, columns, specials, numeric, layout_rules,
-                lead: bool, rules, live: bool = False) -> str:
-    """A total or group row as a `<tr>`."""
+                lead: bool, rules, live: bool = False,
+                spill: bool = True) -> str:
+    """A total or group row as a `<tr>`.
+
+    With `spill`, the lead cell's label runs on over the empty cells after
+    it — a group row with no totals is blank across the row, so a long
+    group name takes that room rather than widening the lead column — and
+    stops at the first cell that holds a total (flograph issue #136). A
+    live table with column headings passes False: its script folds columns
+    by cell position, which a span would throw out."""
     import dataclasses
 
     from flograph.core import table_totals as tt
@@ -410,18 +419,8 @@ def _special_tr(special, plan, columns, specials, numeric, layout_rules,
     found = specials.get(id(special), {})
     first = found.get(names[0]) if names else None
     cells = ["<tr>"]
-    if lead:
-        indent = "\u00a0" * 4 * max(0, special.level)
-        if special.kind == "group":
-            text = f"{indent}{special.label} ({special.count:,})"
-        elif special.kind == "subtotal":
-            text = f"{indent}{special.label}"
-        else:
-            text = special.label
-        style = first
-        cells.append(_cell(None, dataclasses.replace(style, text=text)
-                           if style is not None else None, False, live=live))
     where = None if plan.grouped else tt.label_column(plan, names)
+    rest = []
     for column, name in zip(columns, names):
         style = found.get(name)
         if name in special.values:
@@ -432,13 +431,44 @@ def _special_tr(special, plan, columns, specials, numeric, layout_rules,
         else:
             text = ""
         entry = layout_rules.get(name)
-        cells.append(_cell(None, dataclasses.replace(style, text=text or " ")
-                           if style is not None else None,
-                           numeric[column] and name in special.values,
-                           align=entry.align if entry else None, live=live,
-                           fixed=entry.width if entry else None))
+        rest.append(_cell(None, dataclasses.replace(style, text=text or " ")
+                          if style is not None else None,
+                          numeric[column] and name in special.values,
+                          align=entry.align if entry else None, live=live,
+                          fixed=entry.width if entry else None))
+    # how many cells after the lead its label covers: up to the first one
+    # that shows anything — a total, or a spark or icon on a group row
+    spread = 0
+    if lead and spill:
+        while spread < len(rest) and _blank_cell(rest[spread]):
+            spread += 1
+    if lead:
+        indent = "\u00a0" * 4 * max(0, special.level)
+        if special.kind == "group":
+            text = f"{indent}{special.label} ({special.count:,})"
+        elif special.kind == "subtotal":
+            text = f"{indent}{special.label}"
+        else:
+            text = special.label
+        style = first
+        td = _cell(None, dataclasses.replace(style, text=text)
+                   if style is not None else None, False, live=live)
+        if spread:
+            td = f'<td colspan="{spread + 1}"' + td[len("<td"):]
+        cells.append(td)
+    cells.extend(rest[spread:])
     cells.append("</tr>")
     return "".join(cells)
+
+
+_CELL_TAGS_RE = re.compile(r"<(?!img\b|svg\b|i\b)[^>]*>", re.IGNORECASE)
+
+
+def _blank_cell(td: str) -> bool:
+    """Does this `<td>` show nothing — no text, picture or bar? Its colour
+    alone does not count: a group row is one colour across."""
+    inner = _CELL_TAGS_RE.sub("", td)
+    return not inner.replace("&nbsp;", "").replace("\u00a0", "").strip()
 
 
 def _bands_meta(tree, order) -> dict:

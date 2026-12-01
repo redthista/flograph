@@ -444,6 +444,9 @@ table:
 * a **grouped** table folds: click a group's row to close or open it, or
   use **Expand all** / **Collapse all** above the table. Groups start the
   way the table's `groups` rule says (open, closed, first);
+* a long group name runs on over the empty cells of its row rather than
+  widening the first column, and stops at the first total — on paper as
+  well (not on a table with column headings, whose columns fold);
 * **column headings** fold too: click a heading over its columns to fold
   them to one — its stub, summary or kept column, as on the card — and
   again to open them. They start as the `heading` rule says, and

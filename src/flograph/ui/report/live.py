@@ -803,12 +803,17 @@ LIVE_JS = r"""
     if (cell.title || cell.tagName !== "TD") return;
     var row = cell.parentNode, k = kind(row);
     var head = table.tHead && table.tHead.rows[table.tHead.rows.length - 1];
-    var name = table.fgColNames ? (table.fgColNames[cell.cellIndex] || "")
-             : head && head.cells[cell.cellIndex]
-             ? head.cells[cell.cellIndex].textContent.trim() : "";
+    // the column a cell stands in: a group's label may span the empty
+    // cells after it (core/table_html._special_tr), which moves cellIndex
+    var at = 0;
+    for (var s = cell.previousElementSibling; s; s = s.previousElementSibling)
+      at += s.colSpan || 1;
+    var name = table.fgColNames ? (table.fgColNames[at] || "")
+             : head && head.cells[at]
+             ? head.cells[at].textContent.trim() : "";
     var text = cell.textContent.trim();
     if (!text) return;
-    cell.title = k === "group" && cell.cellIndex === 0 ? text
+    cell.title = k === "group" && at === 0 ? text
                : (name ? name + ": " : "") + text;
   }
 
