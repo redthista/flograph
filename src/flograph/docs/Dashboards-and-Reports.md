@@ -768,6 +768,14 @@ output carries the web version as well, for either format. With that ticked,
 Reports are drawn by the window, so a headless run cannot save one. The node
 fails there and says why.
 
+To keep the page's Markdown rather than the drawn page, use **Save Report
+Markdown** (IO). It writes the text in the page's Markdown tab, exactly as
+written, to the file in **Save to** (`.md` is added when the name has no
+extension; `.txt` or any other is kept). Embeds stay as `![[…]]`, so a chart
+that fails does not stop it. It takes the same `{page}`/`{date}` names and
+**If the file exists** choices, saves again whenever the page's text changes,
+and hands on `path` and `markdown`.
+
 ## Report card
 
 **Viz ▸ Report** is the same Markdown but as a node *inside* the flow,

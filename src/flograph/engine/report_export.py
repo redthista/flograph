@@ -29,7 +29,9 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Callable, Optional
 
-FORMATS = {"HTML": ".html", "PDF": ".pdf"}
+#: "Markdown" is the page as written — Save Report Markdown's format, not
+#: one Save Report offers.
+FORMATS = {"HTML": ".html", "PDF": ".pdf", "Markdown": ".md"}
 IF_EXISTS = ("Overwrite", "Add a number", "Fail")
 
 TOKENS = {
@@ -134,6 +136,7 @@ class ExportRequest:
     now: datetime = field(default_factory=datetime.now)
     path: str = ""            # set by prepare_path; "" = write nothing
     html: str = ""
+    markdown: str = ""        # the page's text, for a Markdown save
     problems: list = field(default_factory=list)
     error: Optional[str] = None
     abandoned: bool = False   # Stop was pressed while the window worked

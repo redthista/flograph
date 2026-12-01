@@ -108,6 +108,15 @@ class ReportNodeExporter(QObject):
         if page is None or page.kind != "report":
             raise ReportExportError("choose the report page to save")
         report_export.prepare_path(request, page.title)
+        if request.fmt == "Markdown":
+            # the page as written: nothing to render, so nothing can be
+            # missing from it — embeds stay as the ![[…]] they are
+            request.markdown = page.body
+            if request.path and not request.abandoned:
+                with open(request.path, "w", encoding="utf-8",
+                          newline="") as file:
+                    file.write(page.body)
+            return
         rendered = render_report(page.body, graph, self._engine.cache,
                                  image_scale=2.0, setup=page.setup,
                                  page_break_rule=False,
