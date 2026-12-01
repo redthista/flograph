@@ -307,6 +307,11 @@ table[style*="border-style:none"] .fg-chart { width: 100% !important; }
 .fg-db.fg-under > i { width: auto; }
 /* marks pinned to the cell's right edge, beside the value */
 .fg-pr > span + span { flex: none; white-space: nowrap; }
+/* a table with the `wrap` rule: its text wraps at the box's edge, as the
+   printed table's does. Most themes set every cell `nowrap`; this is more
+   specific than their `.flograph-table > tbody > tr > td`, so it wins
+   wherever it sits in the page (flograph issue #135). */
+.flograph-table.fg-wrap > tbody > tr > td { white-space: normal; }
 /* a column with a `width` rule: held to it (core/table_html._fixed_box) */
 .fg-fixed { overflow: hidden; overflow-wrap: anywhere; white-space: normal; }
 /* a cell's icons sit on its line, whatever a theme does to a picture: two

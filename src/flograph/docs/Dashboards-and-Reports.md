@@ -448,6 +448,8 @@ table:
   them to one — its stub, summary or kept column, as on the card — and
   again to open them. They start as the `heading` rule says, and
   **Expand all** / **Collapse all** fold columns and rows together;
+* a table with the `wrap` rule wraps its text at the box's edge, whatever
+  the page's theme does to table cells — as the printed table does;
 * hover a cell for its column name and value;
 * `![[Sales|search]]` is a live table with a search box over it — it
   filters the rows, opening any group with a match, and says how many rows

@@ -38,7 +38,7 @@ from flograph.core.table_format import (CellStyle, column_layout,
                                         evaluate_column, evaluate_rows,
                                         for_paper, row_height_of, sort_order,
                                         spark_projection, split_rules,
-                                        visible_columns)
+                                        visible_columns, wraps_text)
 from flograph.core import sparkline
 
 #: Rows shown before a table is cut with a note. The same default
@@ -219,7 +219,11 @@ def frame_to_html(frame, rules=(), hidden=(), shown=(),
 
     size = f' width="{int(width)}"' if width else ""
     text_size = f' style="font-size:{font_pt:g}pt"' if font_pt else ""
-    out = [f'<table{size}{text_size} class="flograph-table"><thead>']
+    # `wrap` on a live table: the page's CSS lets its cells wrap, which a
+    # theme's `white-space: nowrap` had stopped (flograph issue #135). Qt
+    # wraps a printed table's cells by itself.
+    wrap = " fg-wrap" if live and wraps_text(rules) else ""
+    out = [f'<table{size}{text_size} class="flograph-table{wrap}"><thead>']
     depth = arrangement.depth if arrangement is not None else 0
     # one row per level of heading, then the names: [(position, cell)]
     head_rows: list = [[] for _ in range(depth + 1)]
@@ -331,9 +335,10 @@ def frame_to_html(frame, rules=(), hidden=(), shown=(),
         from html import escape as _attr
         meta = {"lead": lead, "heads": bands["heads"], "cols": bands["cols"]}
         out[0] = out[0].replace(
-            'class="flograph-table"',
-            'class="flograph-table" data-fg-bands="'
-            f'{_attr(json.dumps(meta), quote=True)}"', 1)
+            ' class="flograph-table',
+            ' data-fg-bands="'
+            f'{_attr(json.dumps(meta), quote=True)}" class="flograph-table',
+            1)
     if total > max_rows:
         # the marker rides in the note as well as the header: a table that
         # is rebuilt shorter has to take its own "showing N of M" with it,
