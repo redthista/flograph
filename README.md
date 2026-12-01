@@ -350,7 +350,8 @@ the extension decide) and the **Engine** — *polars* parses in Rust and
 releases the GIL, so several readers genuinely run at once. The single-format
 Read nodes are all still there, as are Write CSV/Excel/Parquet/JSON/SQLite
 and **Write Text**, which puts a string on disk — an exported chart, a
-report, anything a script built. **Write Excel (Sheets)** puts several
+report, anything a script built. **Write Icon** turns any picture into a
+Windows .ico holding every size from 16 to 256 pixels. **Write Excel (Sheets)** puts several
 tables into one workbook, a sheet each, with an optional summary tab. **Save Report** writes a report page to
 HTML or PDF each time the flow runs, after everything the page shows;
 drag a file onto the canvas to get the right reader already configured. **Read
