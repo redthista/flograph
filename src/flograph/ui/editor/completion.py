@@ -14,7 +14,9 @@ it — closing the pop-out used to freeze the app for as long as jedi took.
 from __future__ import annotations
 
 import atexit
+import os
 import sys
+from functools import lru_cache
 
 from PySide6.QtCore import (
     QCoreApplication, QEvent, QObject, QStringListModel, Qt, QThread, QTimer,
@@ -47,6 +49,27 @@ def _wait_for_retiring() -> None:
     _retiring.clear()
 
 
+@lru_cache(maxsize=1)
+def _environment():
+    """The interpreter jedi's helper process runs, or None for its default.
+
+    In a Windows venv `python.exe` is a launcher with the real interpreter as
+    its child. jedi ends the launcher, then waits for output the real one
+    still holds open — for ever, so the app never finished closing. Start the
+    real one directly and name the venv it stands for, the way
+    `multiprocessing` does.
+    """
+    base = getattr(sys, "_base_executable", None)
+    if sys.platform != "win32" or not base or base == sys.executable:
+        return None
+    import jedi
+    try:
+        return jedi.create_environment(base, safe=False, env_vars={
+            **os.environ, "__PYVENV_LAUNCHER__": sys.executable})
+    except Exception:
+        return None         # completion is optional; jedi picks for itself
+
+
 class JediWorker(QObject):
     completions_ready = Signal(int, object)  # request_id, [(name, suffix)]
     signatures_ready = Signal(int, str)      # request_id, text
@@ -65,7 +88,8 @@ class JediWorker(QObject):
         payload: list[tuple[str, str]] = []
         try:
             import jedi
-            completions = jedi.Script(source).complete(line, col)
+            completions = jedi.Script(
+                source, environment=_environment()).complete(line, col)
             payload = [(c.name, c.complete or "") for c in
                        completions[:MAX_COMPLETIONS]]
         except Exception:
@@ -82,7 +106,8 @@ class JediWorker(QObject):
         text = ""
         try:
             import jedi
-            sigs = jedi.Script(source).get_signatures(line, col)
+            sigs = jedi.Script(
+                source, environment=_environment()).get_signatures(line, col)
             if sigs:
                 text = sigs[0].to_string()
         except Exception:

@@ -246,7 +246,7 @@ class _DirSource:
 
     def read_text(self, member: str) -> "str | None":
         try:
-            return (self._dir / member).read_text()
+            return (self._dir / member).read_text(encoding="utf-8")
         except OSError:
             return None
 
@@ -1000,7 +1000,7 @@ def save_run_history(history: RunHistory, project_path: str | Path) -> None:
     tmp = cache_dir / f"{RUNS_FILE}.tmp"
     try:
         cache_dir.mkdir(parents=True, exist_ok=True)
-        tmp.write_text(json.dumps(payload))
+        tmp.write_text(json.dumps(payload), encoding="utf-8")
         os.replace(tmp, cache_dir / RUNS_FILE)
     except BaseException:
         tmp.unlink(missing_ok=True)

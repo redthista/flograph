@@ -31,7 +31,7 @@ EXCLUDE_SUFFIXES = {".pyc", ".pyo"}
 
 
 def _read_version() -> str:
-    text = PYPROJECT.read_text()
+    text = PYPROJECT.read_text(encoding="utf-8")
     match = re.search(r'^version\s*=\s*"([^"]+)"', text, re.MULTILINE)
     return match.group(1) if match else "0.0.0"
 
@@ -115,7 +115,8 @@ def build(output_path: Path) -> None:
     # wrap at 100 cols so the literal doesn't produce one giant line
     wrapped = "\n".join(bundle_b64[i:i + 100] for i in range(0, len(bundle_b64), 100))
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    output_path.write_text(TEMPLATE.format(version=version, bundle_b64=wrapped))
+    output_path.write_text(TEMPLATE.format(version=version, bundle_b64=wrapped),
+                           encoding="utf-8")
     size_kb = output_path.stat().st_size / 1024
     print(f"wrote {output_path} ({size_kb:.0f} KiB, flograph {version})")
 

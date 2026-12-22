@@ -501,7 +501,7 @@ class TestWhatStillNeedsTheLift:
         from flograph.ui import slicer_list
         from flograph.ui.canvas import node_item
         for module in (slicer_list, node_item):
-            text = pathlib.Path(module.__file__).read_text()
+            text = pathlib.Path(module.__file__).read_text(encoding="utf-8")
             assert "POPUP_HOST_Z" not in text, module.__name__
 
 

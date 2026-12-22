@@ -1523,7 +1523,7 @@ class TestIONodes:
         run_node(registry, "flograph.io.write_json",
                  {"path": str(path), "date_format": "iso",
                   "force_ascii": False, "indent": 0}, table=frame)
-        raw = path.read_text()
+        raw = path.read_text(encoding="utf-8")
         assert "2024-01-02" in raw
         assert "café" in raw
 

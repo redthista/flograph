@@ -49,7 +49,8 @@ def test_onefile_bundle_runs_standalone(tmp_path):
         "assert docs, 'no handbook pages found in bundle'\n"
         "assert all(p.is_file() for p in docs), "
         "'docs pages must resolve to real files on disk for the Documentation window'\n"
-        "print('OK', len(loaded), len(templates), len(docs))\n"
+        "print('OK', len(loaded), len(templates), len(docs))\n",
+        encoding="utf-8",
     )
     result = subprocess.run(
         [sys.executable, str(probe), str(onefile)],
@@ -70,7 +71,7 @@ def _build(tmp_path) -> Path:
 
 def _pyproject_version() -> str:
     import re
-    text = (REPO_ROOT / "pyproject.toml").read_text()
+    text = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
     return re.search(r'^version\s*=\s*"([^"]+)"', text, re.MULTILINE).group(1)
 
 

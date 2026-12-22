@@ -3,6 +3,9 @@ happens at dispatch, and the .env file behind `${env:NAME}`."""
 import json
 
 import pandas as pd
+import os
+from pathlib import Path
+
 import pytest
 
 from flograph.core import Graph, NodeInstance, NodeRegistry, parse_spec, serialization
@@ -378,6 +381,8 @@ class TestDotenv:
     def test_a_missing_file_is_an_empty_mapping(self, tmp_path):
         assert dotenv.load(tmp_path / "nope.env") == {}
 
+    @pytest.mark.skipif(os.name == "nt",
+                        reason="Windows has no owner-only mode bits")
     def test_written_owner_only(self, tmp_path):
         path = tmp_path / ".env"
         dotenv.save(path, {"A": "1"})
@@ -406,7 +411,7 @@ class TestDotenv:
         project.parent.mkdir(parents=True)
         project.write_text("{}")
         stored = dotenv.store_path(str(tmp_path / "secrets" / ".env"), str(project))
-        assert stored.endswith("secrets/.env")
+        assert Path(stored) == (tmp_path / "secrets" / ".env").resolve()
         assert dotenv.resolve_path(stored, str(project)).is_absolute()
 
 

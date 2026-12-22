@@ -7,6 +7,8 @@ show up in whatever the user was about to print.
 """
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import QMenu
@@ -264,7 +266,7 @@ class TestOpening:
         assert "<p>hello</p>" in open(path, encoding="utf-8").read()
         assert len(opened) == 1
         assert opened[0].isLocalFile()
-        assert opened[0].toLocalFile() == path
+        assert Path(opened[0].toLocalFile()) == Path(path)
 
     def test_the_filename_names_the_node(self, window, opened, tmp_pages):
         node = add_web_node(window, label="Sales Map")

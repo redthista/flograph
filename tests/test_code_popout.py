@@ -191,7 +191,7 @@ class TestClosingDoesNotWaitForJedi:
         gate, started, asked = threading.Event(), threading.Event(), []
 
         class Stuck:
-            def __init__(self, source):
+            def __init__(self, source, environment=None):
                 asked.append(source)
                 started.set()
                 gate.wait(10)

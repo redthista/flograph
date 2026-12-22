@@ -77,6 +77,19 @@ def test_file_save_load(registry, tmp_path):
     assert graph_to_dict(restored) == graph_to_dict(graph)
 
 
+def test_a_plain_file_is_utf8_whatever_the_locale(registry, tmp_path):
+    """Raw UTF-8 in a hand-written or shipped file: Windows' cp1252 has no
+    character for some of these bytes and garbles the rest."""
+    g = Graph()
+    node = g.add_node(registry.instantiate("flograph.scripting.flow_output"))
+    g.set_param(node.id, "name", "café \u201d \U0001f3cf")
+    path = tmp_path / "raw.flowf"
+    path.write_text(json.dumps(graph_to_dict(g), ensure_ascii=False),
+                    encoding="utf-8")
+    loaded = load(path, registry)
+    assert loaded.nodes[node.id].params["name"] == "café \u201d \U0001f3cf"
+
+
 def test_bad_json_rejected(registry, tmp_path):
     path = tmp_path / "broken.flograph"
     path.write_text("{not json")

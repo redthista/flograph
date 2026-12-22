@@ -2,6 +2,8 @@
 import importlib.resources
 import re
 
+from pathlib import Path
+
 import pytest
 
 from flograph.core import NodeRegistry, NodeStatus
@@ -541,7 +543,7 @@ class TestTheFilesExample:
         assert (out / "archive.zip").exists()
         dry = window.engine.cache.outputs_for("t41_dry")
         # what the delete *would* have removed: the workbook it left alone
-        assert [p.rsplit("/", 1)[-1] for p in dry["paths"]] == ["q3_pack.xlsx"]
+        assert [Path(p).name for p in dry["paths"]] == ["q3_pack.xlsx"]
 
 
 class TestTheOrderEdgeExample:

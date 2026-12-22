@@ -10,6 +10,11 @@
 | Fix | **Live report tables wrap again under a theme** | A Show Table with the `wrap` rule, embedded `\|live` in a report, kept its text on one line and ran off the edge under most starter themes (Studio, Clean, Ledger, Midnight…), which set every cell `nowrap`; the printed table wrapped. A live table with `wrap` now wraps at its box's edge under every theme (#135). |
 | Feature | **Missing Values can count blank text** | A new **Blank text is missing** tickbox treats empty and spaces-only text cells as missing, so they are dropped or filled along with NaN by whichever strategy is chosen. Off by default, so saved flows are unchanged. Missing Values 1.1 (#130). |
 | Fix | **`flograph run` no longer crashes on the way out** | About one headless run in two thousand under load segfaulted after the flow had finished, exiting -11 for a run that worked — from the command line, `flograph.run()` and Run Flow's child process alike. The runner now shuts Qt down itself before Python exits (#129). |
+| Fix | **Windows: projects with accents and emoji open** | A plain-JSON project (`.flowf`, a shipped example, an older `.flograph`) or a saved component was read in Windows' legacy encoding, so one holding certain characters failed to open and others came in garbled — the Conditional Formatting example among them. They are now always read and written as UTF-8. |
+| Fix | **Windows: Run Flow really stops its child** | On a timeout or Stop, only the launcher in front of the child flow was ended; the flow itself ran on and held its log open, and the node failed with a file-in-use error instead of saying it timed out. The whole process tree is ended now. Run Flow 1.1. |
+| Fix | **Windows: closing the app really closes it** | After code completion had been used, flograph installed in a virtual environment could stay running with no window: it was waiting for a completion helper that was never told to stop. |
+| Fix | **Windows: the single-file build starts** | `scripts/build_onefile.py` wrote the bundle in the legacy encoding, so one built on Windows stopped at a syntax error. |
+| Fix | **Windows: smaller fixes** | Ctrl+Shift+= inserts rows in a table again; the Storage Treemap example trims the folders every path shares; and `FLOGRAPH_WEB_LOG` records Qt's own messages. |
 
 ## 0.1.31
 

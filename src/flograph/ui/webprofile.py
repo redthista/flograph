@@ -126,6 +126,9 @@ def claim_engine_logging() -> str:
     if "--enable-logging" not in flags:
         os.environ["QTWEBENGINE_CHROMIUM_FLAGS"] = (
             f"{flags} --enable-logging --v=1").strip()
+    # With no console attached, Qt on Windows sends its messages to the
+    # debugger rather than to stderr, and they would miss the log.
+    os.environ.setdefault("QT_FORCE_STDERR_LOGGING", "1")
 
     from flograph.paths import user_data_dir
 

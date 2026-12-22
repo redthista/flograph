@@ -15,6 +15,9 @@ import atexit
 import shutil
 import tempfile
 
+import sys
+from pathlib import Path
+
 import pytest
 from PySide6.QtCore import QCoreApplication, QEvent, QSettings
 
@@ -28,6 +31,21 @@ _SETTINGS_DIR = tempfile.mkdtemp(prefix="flograph-test-settings-")
 for _format in (QSettings.NativeFormat, QSettings.IniFormat):
     QSettings.setPath(_format, QSettings.UserScope, _SETTINGS_DIR)
 atexit.register(shutil.rmtree, _SETTINGS_DIR, ignore_errors=True)
+
+# Qt's offscreen platform finds no fonts at all on Windows: every glyph is a
+# box twice as wide as a letter, so anything measured from text comes out
+# wrong and the tests about fitting fail. Hand it the ones the app really
+# uses. A folder of its own rather than C:/Windows/Fonts, because the default
+# is the first family by name, which there is a narrow display face.
+if sys.platform == "win32" and "QT_QPA_FONTDIR" not in os.environ:
+    _FONT_DIR = tempfile.mkdtemp(prefix="flograph-test-fonts-")
+    _FONTS = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "Fonts"
+    for _name in ("segoeui.ttf", "segoeuib.ttf", "segoeuii.ttf",
+                  "segoeuiz.ttf", "seguisym.ttf", "seguiemj.ttf"):
+        if (_FONTS / _name).is_file():
+            shutil.copy(_FONTS / _name, _FONT_DIR)
+    os.environ["QT_QPA_FONTDIR"] = _FONT_DIR
+    atexit.register(shutil.rmtree, _FONT_DIR, ignore_errors=True)
 
 # The same for the user folder and for secrets. AI connection profiles are
 # saved in the user folder and their keys in the system keychain, and the

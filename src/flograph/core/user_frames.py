@@ -154,7 +154,7 @@ def _entry(path: Path, group: Optional[str]) -> Optional[dict]:
 def read(path: Path) -> dict:
     """Load a .floframe file. Raises UserFrameError if it is not one."""
     try:
-        data = json.loads(path.read_text())
+        data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
         raise UserFrameError(f"cannot read {path}: {exc}") from None
     if not isinstance(data, dict) or "payload" not in data:
@@ -201,7 +201,7 @@ def rename_user_frame(frames_dir: Path, frame_id: str, new_name: str) -> str:
     dest = (frames_dir / group if group else frames_dir) / f"{new_stem}{SUFFIX}"
     if dest != src and dest.exists():
         raise UserFrameError(f"a component already exists at {dest}")
-    dest.write_text(json.dumps(data, indent=2))
+    dest.write_text(json.dumps(data, indent=2), encoding="utf-8")
     if dest != src:
         src.unlink()
     return frame_id_for(group, new_stem)

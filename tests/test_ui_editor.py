@@ -358,3 +358,21 @@ class TestCodeEditor:
         assert editor._error_line == 2
         editor.set_error_line(None)
         assert editor._error_line is None
+
+
+def test_a_process_that_completed_something_can_exit():
+    """jedi's helper outlived its launcher in a Windows venv, and the exit
+    waited on it for ever. pandas proves the helper still sees the venv."""
+    import subprocess
+    import sys
+    script = (
+        "from flograph.ui.editor.completion import JediWorker\n"
+        "worker = JediWorker()\n"
+        "got = []\n"
+        "worker.completions_ready.connect(lambda _id, names: got.extend(names))\n"
+        "worker.complete(0, 'import pandas\\npandas.read_cs', 2, 14)\n"
+        "print(got)\n")
+    done = subprocess.run([sys.executable, "-c", script],
+                          capture_output=True, text=True, timeout=60)
+    assert done.returncode == 0, done.stderr
+    assert "read_csv" in done.stdout

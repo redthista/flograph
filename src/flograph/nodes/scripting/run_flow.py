@@ -8,7 +8,7 @@ run with the directory containing their project as the working directory.
 NODE = {
     "label": "Run Flow",
     "category": "Scripting",
-    "version": "1.0",
+    "version": "1.1",
     "exclusive": True,
     "inputs": [],
     "outputs": [("value", "any")],
@@ -35,6 +35,8 @@ def run(ctx):
     import tempfile
     import time
     from pathlib import Path
+
+    import psutil
 
     project_text = str(ctx.params.get("project", "")).strip()
     if not project_text:
@@ -88,13 +90,28 @@ def run(ctx):
                             f"child flow exceeded its {timeout}s timeout")
                     time.sleep(0.1)
             except BaseException:
-                if process.poll() is None:
-                    process.terminate()
+                # The whole tree, not just the process we started: a Windows
+                # venv's python.exe is a launcher with the real interpreter
+                # beneath it, and ending only the launcher leaves the child
+                # flow running with its log still open.
+                try:
+                    root = psutil.Process(process.pid)
+                    tree = [*root.children(recursive=True), root]
+                except psutil.NoSuchProcess:
+                    tree = []
+                for member in tree:
                     try:
-                        process.wait(timeout=2)
-                    except subprocess.TimeoutExpired:
-                        process.kill()
-                        process.wait()
+                        member.terminate()
+                    except psutil.NoSuchProcess:
+                        pass
+                _, alive = psutil.wait_procs(tree, timeout=2)
+                for member in alive:
+                    try:
+                        member.kill()
+                    except psutil.NoSuchProcess:
+                        pass
+                psutil.wait_procs(alive, timeout=5)
+                process.wait()
                 raise
             return_code = process.returncode
 

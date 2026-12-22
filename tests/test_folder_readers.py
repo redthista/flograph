@@ -5,6 +5,9 @@ cases are the directory ones: which files get picked up, in what order, and
 whether swapping the engine or reading them in parallel changes the answer.
 """
 import pandas as pd
+import os
+from pathlib import Path
+
 import pytest
 
 from flograph import folders
@@ -104,7 +107,7 @@ class TestFolderService:
         for name in ["c.csv", "a.csv", "b.csv"]:
             (tmp_path / name).write_text("x\n1\n")
         found = folders.discover(str(tmp_path), (".csv",))
-        assert [f.rsplit("/", 1)[-1] for f in found] == ["a.csv", "b.csv", "c.csv"]
+        assert [os.path.basename(f) for f in found] == ["a.csv", "b.csv", "c.csv"]
 
     def test_compression_suffix_is_seen_through(self, tmp_path):
         (tmp_path / "a.csv.gz").write_bytes(b"")
@@ -115,14 +118,14 @@ class TestFolderService:
         (tmp_path / "real.xlsx").write_bytes(b"")
         (tmp_path / "~$real.xlsx").write_bytes(b"")
         found = folders.discover(str(tmp_path), (".xlsx",))
-        assert [f.rsplit("/", 1)[-1] for f in found] == ["real.xlsx"]
+        assert [os.path.basename(f) for f in found] == ["real.xlsx"]
 
     def test_include_then_exclude(self, tmp_path):
         for name in ["sales_1.csv", "sales_tmp.csv", "other.csv"]:
             (tmp_path / name).write_text("")
         found = folders.discover(str(tmp_path), (".csv",),
                                  include="sales_*", exclude="*tmp*")
-        assert [f.rsplit("/", 1)[-1] for f in found] == ["sales_1.csv"]
+        assert [os.path.basename(f) for f in found] == ["sales_1.csv"]
 
     def test_a_missing_folder_says_so(self, tmp_path):
         with pytest.raises(ValueError, match="is not a folder"):
@@ -147,41 +150,41 @@ class TestFolderService:
 
     def test_a_flat_read_stops_at_the_top_level(self, nested_csv_dir):
         found = folders.discover(str(nested_csv_dir), (".csv",))
-        assert [f.rsplit("/", 1)[-1] for f in found] == ["a.csv"]
+        assert [os.path.basename(f) for f in found] == ["a.csv"]
 
     def test_recursive_finds_every_branch_in_path_order(self, nested_csv_dir):
         found = folders.discover(str(nested_csv_dir), (".csv",), recursive=True)
-        rel = [f[len(str(nested_csv_dir)) + 1:] for f in found]
+        rel = [Path(f).relative_to(nested_csv_dir).as_posix() for f in found]
         assert rel == ["2023/q1/b.csv", "a.csv", "archive/c.csv"]
 
     def test_excluding_a_folder_takes_its_subtree_with_it(self, nested_csv_dir):
         found = folders.discover(str(nested_csv_dir), (".csv",), recursive=True,
                                  exclude_dirs="2023*")
-        rel = [f[len(str(nested_csv_dir)) + 1:] for f in found]
+        rel = [Path(f).relative_to(nested_csv_dir).as_posix() for f in found]
         assert rel == ["a.csv", "archive/c.csv"]
 
     def test_including_folders_drops_the_root_too(self, nested_csv_dir):
         found = folders.discover(str(nested_csv_dir), (".csv",), recursive=True,
                                  include_dirs="2023*")
-        rel = [f[len(str(nested_csv_dir)) + 1:] for f in found]
+        rel = [Path(f).relative_to(nested_csv_dir).as_posix() for f in found]
         assert rel == ["2023/q1/b.csv"]
 
     def test_a_folder_pattern_also_matches_a_bare_name(self, nested_csv_dir):
         found = folders.discover(str(nested_csv_dir), (".csv",), recursive=True,
                                  include_dirs="q1")
-        rel = [f[len(str(nested_csv_dir)) + 1:] for f in found]
+        rel = [Path(f).relative_to(nested_csv_dir).as_posix() for f in found]
         assert rel == ["2023/q1/b.csv"]
 
     def test_a_file_pattern_with_a_slash_is_about_the_path(self, nested_csv_dir):
         found = folders.discover(str(nested_csv_dir), (".csv",), recursive=True,
                                  include="2023/*")
-        rel = [f[len(str(nested_csv_dir)) + 1:] for f in found]
+        rel = [Path(f).relative_to(nested_csv_dir).as_posix() for f in found]
         assert rel == ["2023/q1/b.csv"]
 
     def test_a_file_pattern_without_one_is_still_about_the_name(self, nested_csv_dir):
         found = folders.discover(str(nested_csv_dir), (".csv",), recursive=True,
                                  include="b.csv")
-        rel = [f[len(str(nested_csv_dir)) + 1:] for f in found]
+        rel = [Path(f).relative_to(nested_csv_dir).as_posix() for f in found]
         assert rel == ["2023/q1/b.csv"]
 
     def test_relative_folder_names_the_branch(self, nested_csv_dir):

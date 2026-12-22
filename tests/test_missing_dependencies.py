@@ -277,7 +277,7 @@ def test_no_builtin_imports_a_third_party_package_at_top_level():
         for entry in pkg.iterdir():
             if not entry.name.endswith(".py") or entry.name.startswith("_"):
                 continue
-            tree = ast.parse(entry.read_text())
+            tree = ast.parse(entry.read_text(encoding="utf-8"))
             for node in tree.body:      # top level only — inside run() is fine
                 if isinstance(node, (ast.Import, ast.ImportFrom)):
                     name = (node.names[0].name if isinstance(node, ast.Import)

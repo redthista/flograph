@@ -6,6 +6,8 @@ running Qt actually supports.
 """
 import base64
 
+from pathlib import Path
+
 import pytest
 from PySide6.QtCore import QPointF, QSize, Qt
 from PySide6.QtGui import QColor, QImage, QImageReader, QPainter
@@ -823,13 +825,15 @@ class TestPasteOntoCanvas:
         csv = tmp_path / "data.csv"
         csv.write_text("a,b\n1,2\n")
         self._copy_files_like_dolphin(gif_file, csv)
-        assert window._clipboard_files() == [gif_file, str(csv)]
+        # as paths: Qt hands back forward slashes on Windows too
+        assert [Path(f) for f in window._clipboard_files()] == [
+            Path(gif_file), csv]
         window._paste()
         nodes = {n.type_id: n for n in window.graph.nodes.values()}
         assert sorted(nodes) == ["flograph.io.read_csv", IMAGE_TYPE]
         # the picture is embedded, the data file stays a link
         assert nodes[IMAGE_TYPE].params["path"].startswith("data:image/gif")
-        assert nodes["flograph.io.read_csv"].params["path"] == str(csv)
+        assert Path(nodes["flograph.io.read_csv"].params["path"]) == csv
 
     def test_a_copied_file_nothing_reads_pastes_nothing(self, window,
                                                         tmp_path):

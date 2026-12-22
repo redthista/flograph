@@ -172,7 +172,10 @@ class SheetActions(QObject):
             return QKeySequence(QKeyCombination(m, k))
 
         candidates = [seq(mods, qkey)]
-        unshifted = mods & ~Qt.ShiftModifier
+        # by value: `~Qt.ShiftModifier` on Windows clears every flag above
+        # Shift as well, which took Ctrl away with it
+        unshifted = Qt.KeyboardModifier(
+            mods.value & ~Qt.ShiftModifier.value)
         letter = Qt.Key_A <= key <= Qt.Key_Z
         if mods & Qt.ShiftModifier and not letter and qkey not in (
                 Qt.Key_Up, Qt.Key_Down, Qt.Key_Left, Qt.Key_Right,

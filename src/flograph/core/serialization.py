@@ -651,7 +651,8 @@ def migrate(data: dict[str, Any]) -> dict[str, Any]:
 
 
 def save(graph: Graph, path: str | Path) -> None:
-    Path(path).write_text(json.dumps(graph_to_dict(graph), indent=2))
+    Path(path).write_text(json.dumps(graph_to_dict(graph), indent=2),
+                          encoding="utf-8")
 
 
 def load(path: str | Path, registry: NodeRegistry) -> Graph:
@@ -683,7 +684,9 @@ def load(path: str | Path, registry: NodeRegistry) -> Graph:
             raise GraphError(
                 "not a flograph project: the bundle has no project.json")
     else:
-        text = Path(path).read_text()
+        # never the locale's encoding: on Windows that is cp1252, which
+        # garbles or refuses a file holding anything beyond ASCII
+        text = Path(path).read_text(encoding="utf-8")
     try:
         data = json.loads(text)
     except json.JSONDecodeError as exc:
