@@ -24,6 +24,7 @@ import re
 import statistics
 from datetime import date, datetime, timedelta
 
+from .. import clock
 from .functions import _flat, _number_arg, _numbers, _text_arg
 from .values import (ERR_DIV0, ERR_NUM, ERR_VALUE, FormulaError, RangeValue,
                      as_date, date_text, format_number, to_bool, to_number,
@@ -1057,10 +1058,12 @@ def _date_arg(args, index):
 
 
 def _fn_today(_args):
+    clock.note_day()
     return date.today().isoformat()
 
 
 def _fn_now(_args):
+    clock.note_minute()
     return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
 

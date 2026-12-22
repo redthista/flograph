@@ -11,6 +11,7 @@ Both are per-node state that survives a save, and both are undoable.
 from __future__ import annotations
 
 import pytest
+from PySide6.QtCore import Qt
 from PySide6.QtGui import QUndoStack
 
 from flograph.core import Graph, NodeRegistry
@@ -571,9 +572,24 @@ class TestFrozenOnTheMinimap:
         from flograph.ui.canvas.minimap import _state_color
         graph, node, item = scene
         graph.set_status(node.id, NodeStatus.DONE)
+        graph.mark_clean(node.id)
         assert _state_color(item) == theme.status_color(NodeStatus.DONE)
         graph.set_frozen(node.id, True)
         assert _state_color(item) == theme.PIN_HELD
+
+    def test_an_out_of_date_result_is_outlined_not_filled(self, scene):
+        """As its light is hollow: a plain green would call it current."""
+        from flograph.core.node import NodeStatus
+        from flograph.ui import theme
+        from flograph.ui.canvas.minimap import _node_pen, _state_color
+        green = theme.status_color(NodeStatus.DONE)
+        graph, node, item = scene
+        graph.set_status(node.id, NodeStatus.DONE)
+        graph.mark_clean(node.id)
+        assert _state_color(item) == green and _node_pen(item) == Qt.NoPen
+        graph.mark_dirty(node.id)
+        assert _state_color(item) == theme.NODE_HEADER.lighter(150)
+        assert _node_pen(item).color() == green
 
     def test_an_error_still_outranks_a_pin(self, scene):
         from flograph.core.node import NodeStatus

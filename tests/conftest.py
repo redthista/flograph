@@ -10,6 +10,11 @@ import os
 # that has nothing to do with what they are testing. Tests that want the
 # throttle set engine.memory_adapt = True and drive engine.memory_probe.
 os.environ.setdefault("FLOGRAPH_MEMORY_ADAPT", "0")
+# Run looks at the source files first, and only waits on the spot for a moment
+# before it lets the window carry on. On a busy machine that moment can pass,
+# and a test that asks "has the run started?" on the next line would fail for
+# it. Tests about the slow path set scheduler.CHECK_PATIENCE_S themselves.
+os.environ.setdefault("FLOGRAPH_CHECK_PATIENCE", "20")
 
 import atexit
 import shutil

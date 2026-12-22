@@ -52,13 +52,18 @@ CSV/Excel/Parquet/JSON/SQLite and **Write Text**, and **Save Report** writes
 a report page to HTML or PDF whenever the flow runs. **Write Icon** turns any
 picture into a Windows .ico with every size from 16 to 256 pixels. **Read … (Folder)** reads a
 directory as one stacked table; **Watch Folder** hands on only the files
-that arrived since its last run, and can wait for one to turn up; **Read PDF** turns documents into a table,
+that arrived since its last run, and can wait for one to turn up (a file
+counts as seen once every step below has finished, and two runs at the same
+time never get the same one, see [[Running Headless]]);
+**Read PDF** turns documents into a table,
 one row per page. **Table** is a real spreadsheet you edit on the canvas,
 with formulas, an Excel-style ribbon, dropdown lists, freeze panes and edits
 held until you Submit — see [[The Table Spreadsheet]].
 
 **Connect** — SQL Query and SQL Write (any database SQLAlchemy reaches),
-DuckDB SQL, HTTP Request and REST Paginate, and the **Dataiku** trio:
+DuckDB SQL (files named in its **Files** box are read again when they change,
+a path written in the SQL isn't noticed), HTTP Request and REST Paginate, and
+the **Dataiku** trio:
 **Dataiku Source** (read a DSS dataset, run SQL on a DSS connection, list a
 project's objects, or download a managed-folder file), **Dataiku Upload**
 (replace a file in a DSS flow — overwrite one path in a managed folder, or
@@ -102,14 +107,16 @@ worst rows — see [[Conditional-Formatting]].
 **Util** — Constant, Reroute, Note, Action Button, Page Links, Goto, From,
 Variables, As-of Stamp.
 
-**Automation** — Notify, Shell Command, Wait for File, File Operations
+**Automation** — Notify, Shell Command, Wait for File (asked again on Run once
+a newer file matches), File Operations
 (copy, move, rename, zip or delete; **Dry run** to check first), and
 **Draft Emails**, which opens one new email per row of a table (to, cc, bcc,
 subject, body) in your default email app for you to read and send — see
 example 43.
 
 **Scripting** — Python Script, **Run Flow** and **Flow Output** for running a
-child project and returning a named value, plus Node Template and Control
+child project and returning a named value (again whenever the child, or a file
+it read, has changed), plus Node Template and Control
 Template to fork when writing your own.
 
 ## Every node is Python

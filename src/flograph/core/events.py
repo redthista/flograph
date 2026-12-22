@@ -75,6 +75,9 @@ class GraphEvents:
         self.compact_view_changed = Event()  # (node_id: str)
         self.links_changed = Event()   # () — the derived Goto/From link set moved
         self.dirty_changed = Event()   # (node_id: str, dirty: bool)
+        # (node_id: str) — marked out of date when it was already. Nothing to
+        # repaint; for the engine, which may still be keeping its last result.
+        self.dirtied_again = Event()
         self.status_changed = Event()  # (node_id: str, status: NodeStatus, message: str)
         self.progress_changed = Event()  # (node_id: str, fraction: float)
         self.temp_edit_changed = Event()  # (node_id: str, has_temp_edit: bool)

@@ -403,10 +403,11 @@ from showing all five sets of options at once.
 ## Trying it without the GUI
 
 A node runs the same headless, so the quickest way to exercise one over a
-range of inputs is a terminal:
+range of inputs is a terminal. `--var` sets a name your **Variables** node
+declares, used in a setting as `${threshold}`:
 
 ```bash
-flograph run my_flow.flograph --set threshold=10
+flograph run my_flow.flograph --var threshold=10
 ```
 
 See [[Running Headless]] for the full command. Errors print with a traceback

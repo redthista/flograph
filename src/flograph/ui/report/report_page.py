@@ -100,6 +100,9 @@ class ReportPage(QWidget):
         self._undo_stack = undo_stack
         self._loading = False
         self.problems: list[str] = []
+        self.out_of_date: list[str] = []
+        #: some node went out of date, or came back, since the last render
+        self._freshness_moved = False
         #: drives animated images in the preview; rebuilt on every render
         self._animator = None
         self._view_mode = False
@@ -375,6 +378,8 @@ class ReportPage(QWidget):
             # and node_succeeded never fires; without this the page would
             # keep showing the old arrangement.
             (graph.events.param_changed, self._on_param_changed),
+            # the page says so beside whatever is out of date
+            (graph.events.dirty_changed, self._on_dirty_changed),
             # Page setup arrives on page_changed, and it decides how wide
             # the body is — which is the width every embedded chart is
             # rasterised at. Without this the preview would keep the
@@ -525,6 +530,7 @@ class ReportPage(QWidget):
         """A render has started from the page as it is now, so nothing
         typed is waiting any more."""
         self._pending = False
+        self._freshness_moved = False
         self._update_btn.setEnabled(False)
 
     def _live_toggled(self, live: bool) -> None:
@@ -606,7 +612,17 @@ class ReportPage(QWidget):
         app fact) has something new to say, even if no node it embeds ran."""
         from flograph.core.app_facts import PREFIX
         page = self._page()
-        if page is not None and PREFIX in (page.body or "").casefold():
+        moved = self._freshness_moved and not self._engine.running
+        if page is not None and (moved or
+                                 PREFIX in (page.body or "").casefold()):
+            self._schedule_preview()
+
+    def _on_dirty_changed(self, *_args) -> None:
+        """Reset, or an edit nobody ran: no run will end to show it. During
+        a run it waits for the end. One edit can be hundreds of these."""
+        self._freshness_moved = True
+        if not (self._preview_stale or self._timer.isActive()
+                or self._engine.running):
             self._schedule_preview()
 
     def _on_param_changed(self, *_args) -> None:
@@ -793,6 +809,7 @@ class ReportPage(QWidget):
         if not self.preview_busy():
             self._busy_bar.hide()
         self.problems = rendered.problems
+        self.out_of_date = rendered.out_of_date
         if mode == "web":
             from .html import report_html
             self._stop_animations()
@@ -1015,7 +1032,9 @@ class ReportPage(QWidget):
                  for d in self._lint[source]]
         linted = " ".join(d.message for d in self._lint["markdown"])
         lines = self.editor.toPlainText().split("\n")
-        for message in dict.fromkeys(self.problems or ()):
+        said = [(m, "warning") for m in self.out_of_date] + [
+            (m, "error") for m in self.problems]
+        for message, severity in dict.fromkeys(said):
             ref = _quoted(message)
             # the lint already marked this embed, at its line
             if ref and f"“{ref}”" in linted:
@@ -1023,7 +1042,7 @@ class ReportPage(QWidget):
             line = next((i + 1 for i, text in enumerate(lines)
                          if ref and f"![[{ref}" in text.replace("![[ ", "![[")),
                         None)
-            found.append(Problem("preview", message, line, "error"))
+            found.append(Problem("preview", message, line, severity))
         return found
 
     def _jump_to(self, source: str, line: int) -> None:

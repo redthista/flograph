@@ -29,6 +29,8 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Callable, Optional
 
+from flograph.core import clock
+
 #: "Markdown" is the page as written — Save Report Markdown's format, not
 #: one Save Report offers.
 FORMATS = {"HTML": ".html", "PDF": ".pdf", "Markdown": ".md"}
@@ -139,6 +141,7 @@ class ExportRequest:
     markdown: str = ""        # the page's text, for a Markdown save
     problems: list = field(default_factory=list)
     error: Optional[str] = None
+    dated: bool = False       # the window found today's date on the page
     abandoned: bool = False   # Stop was pressed while the window worked
     _done: threading.Event = field(default_factory=threading.Event,
                                    repr=False)
@@ -218,4 +221,9 @@ def export(ctx, page_id: str, fmt: str, template: str, if_exists: str,
         raise
     if request.error:
         raise ReportExportError(request.error)
+    # One file a day is what `{date}` in a name is for. Not `{time}`: that
+    # would save another on every Run.
+    if request.dated or re.search(r"\{date(?:time)?\}", request.template,
+                                  re.IGNORECASE):
+        clock.note_day()
     return request

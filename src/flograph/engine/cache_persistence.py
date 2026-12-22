@@ -39,6 +39,7 @@ their work — see save_cache/write_cache_plan and K2.
 """
 from __future__ import annotations
 
+import copy
 import errno
 import hashlib
 import json
@@ -49,15 +50,18 @@ import uuid
 import zipfile
 import zlib
 from dataclasses import dataclass, field
+from functools import cached_property
 from pathlib import Path
+from types import SimpleNamespace
 from typing import IO, Any, Iterable, Optional
 
+from flograph import dated, secrets, sources
 from flograph.core import container
 from flograph.core.graph import Graph
 from flograph.core.serialization import graph_to_dict
 from flograph.core.varlinks import uses_env
 
-from .cache import CacheEntry, OutputCache
+from .cache import CacheEntry, OutputCache, Stored
 from .frames import normalize_strings
 from .runstats import RunHistory, RunRecord
 
@@ -73,7 +77,8 @@ CACHE_SCHEMA = 3
 # arrived later and deliberately did *not* bump the schema: it is purely
 # additive, its absence is handled, and a bump would have made every older
 # flograph throw away the whole cache of a project this one had saved.
-# "blob_id" (see CacheEntry.blob_id) joined it later on the same terms.
+# "blob_id" (see cache.Stored.stamp) joined it later on the same terms, and
+# so did "searched" (see KeepOut) and, beside "nodes", "reads" (plan_reads).
 SUPPORTED_SCHEMAS = (1, 2, 3)
 
 # zlib level 1, chosen by measurement over levels 6/9 and lzma: string-heavy
@@ -139,10 +144,11 @@ class _ZlibSink:
     uncompressed form in memory for the sake of a number.
     """
 
-    __slots__ = ("_fh", "_compressor", "raw_bytes", "out_bytes")
+    __slots__ = ("_fh", "_compressor", "_watch", "raw_bytes", "out_bytes")
 
-    def __init__(self, fh: Any) -> None:
+    def __init__(self, fh: Any, watch: "secrets.Watch | None" = None) -> None:
         self._fh = fh
+        self._watch = watch
         self._compressor = zlib.compressobj(CACHE_COMPRESS_LEVEL)
         self.raw_bytes = 0
         self.out_bytes = 0
@@ -157,6 +163,8 @@ class _ZlibSink:
         # raises, which the caller treats as one uncacheable node.
         view = memoryview(data)
         self.raw_bytes += view.nbytes
+        if self._watch is not None:
+            self._watch.feed(data)
         chunk = self._compressor.compress(view)
         if chunk:
             self._fh.write(chunk)
@@ -180,15 +188,18 @@ class _CountingSink:
     the compressed path does it.
     """
 
-    __slots__ = ("_fh", "raw_bytes")
+    __slots__ = ("_fh", "_watch", "raw_bytes")
 
-    def __init__(self, fh: Any) -> None:
+    def __init__(self, fh: Any, watch: "secrets.Watch | None" = None) -> None:
         self._fh = fh
+        self._watch = watch
         self.raw_bytes = 0
 
     def write(self, data: Any) -> None:
         view = memoryview(data)
         self.raw_bytes += view.nbytes
+        if self._watch is not None:
+            self._watch.feed(data)
         self._fh.write(view)
 
     def flush(self) -> None:
@@ -517,34 +528,47 @@ def is_alias(meta: dict) -> bool:
     return isinstance(meta.get("alias"), dict)
 
 
-def _alias_meta(entry: CacheEntry, manifest: dict, frozen: bool) -> Optional[dict]:
+def _link_of(graph: Graph, node_id: str,
+             entry: CacheEntry) -> Optional[tuple[str, str]]:
+    """The `(node, port)` whose blob this entry may be saved as another name
+    for, or None if it has to have one of its own.
+
+    A frozen node has: its fingerprint is a constant, so it can come back
+    from cache when its source cannot, and it must not depend on a blob that
+    will not be there. So has one that goes by a node beside it and not above
+    it, as two do that were handed the same value by a node that has let go of
+    it since: whatever changes that other one says nothing about this one.
+    """
+    source = entry.alias_of
+    if source is None or graph.nodes[node_id].frozen:
+        return None
+    if (source not in graph.predecessors(node_id)
+            and source not in graph.upstream(node_id)):
+        return None
+    return source, entry.alias_port
+
+
+def _alias_meta(entry: CacheEntry, manifest: dict,
+                link: Optional[tuple[str, str]]) -> Optional[dict]:
     """How to rebuild `entry` from another node's blob, or None if it has to
     be written out itself.
 
     The source must already be in the manifest. write_cache_plan walks in
     topological order, so a link's source has been dealt with by the time
     the link is reached, and a source that was *skipped* — unpicklable, or
-    evicted while a frozen link kept its value alive — correctly falls
-    through to the link writing its own blob. A frozen node never aliases
-    either: its fingerprint is a constant, so it can come back from cache
-    when its source cannot, and it must not depend on a blob that will not
-    be there.
+    holding a secret — correctly falls through to the link writing its own
+    blob.
 
-    Takes the node's `frozen` flag rather than the graph: by the time this
-    runs the plan has already been snapshotted away from it (see
-    plan_cache_save), and one boolean is all it needed.
+    Takes the link as the plan has it (_link_of) and not from the entry: this
+    runs on the save's thread, and what an entry goes by can change meanwhile.
     """
-    if entry.alias_of is None or entry.alias_port is None:
-        return None
     # `ports()`, not `entry.outputs`: a spilled entry has no outputs in hand
     # and reading them would mean loading the very blob this save is trying
     # to avoid touching.
     ports = entry.ports()
-    if entry.alias_of not in manifest or len(ports) != 1:
+    if link is None or link[0] not in manifest or len(ports) != 1:
         return None
-    if frozen:
-        return None
-    return {"node": entry.alias_of, "port": entry.alias_port, "as": ports[0]}
+    return {"node": link[0], "port": link[1], "as": ports[0]}
 
 
 def _columns_meta(entry: CacheEntry) -> dict[str, Any]:
@@ -653,12 +677,32 @@ def _carry_blob_over(source_project: str | None, cache_dir: Path,
         return False
 
 
+#: In front of the fingerprint of a result that was out of date when it was
+#: saved. Part of the fingerprint, so that a flograph from before this takes
+#: the entry for one that does not match, and runs the node again.
+_BEHIND = "behind:"
+#: The same for a result that is up to date itself but was made from one that
+#: was not: a total below a step that waits to be asked. Here it comes back as
+#: up to date. A flograph from before this does not have that step's result,
+#: and would show the total as if it had been made from a new one.
+_FROM_BEHIND = "from-behind:"
+
+
+def _unmarked(fingerprint: object) -> str:
+    return str(fingerprint).removeprefix(_FROM_BEHIND).removeprefix(_BEHIND)
+
+
+#: One result to save: see plan_cache_save.
+BlobPlan = tuple[str, CacheEntry, str, Optional[tuple[str, str]]]
+
+
 def plan_cache_save(
     graph: Graph, cache: OutputCache,
-) -> list[tuple[str, CacheEntry, str, bool]]:
+) -> list[BlobPlan]:
     """The cheap half of saving a cache: walk the graph once on the calling
     thread and snapshot what each cached entry needs written — its id, its
-    entry object, its fingerprint, and whether its node is frozen.
+    entry object, its fingerprint, and what it may be saved as another name
+    for (_link_of).
 
     Splitting this from write_cache_plan is what lets a long save run off
     the GUI thread (ui.cache_worker's CacheSaveRunnable hands it a plan):
@@ -670,11 +714,26 @@ def plan_cache_save(
 
     A `${env}` node is left out entirely, for the same reason it always was:
     see the comment in the loop.
+
+    A node that is out of date can still hold a result: the last good one,
+    kept through a refresh that failed (ExecutionEngine._refreshing), or the
+    one a node waiting to be asked goes on serving. It goes in marked as what
+    it is, and comes back the same way: on show, out of date, and first in
+    line at the next Run.
     """
-    plan: list[tuple[str, CacheEntry, str, bool]] = []
+    plan: list[BlobPlan] = []
     memo: dict[str, str] = {}
+    behind: set[str] = set()        # out of date, or made from what is
     for node_id in graph.topo_order():
         node = graph.nodes[node_id]
+        mark = ""
+        if not node.frozen:
+            if node.dirty:
+                mark = _BEHIND
+            elif behind and not behind.isdisjoint(graph.predecessors(node_id)):
+                mark = _FROM_BEHIND
+        if mark:
+            behind.add(node_id)
         entry = cache.get(node_id)
         if entry is None:
             continue
@@ -686,15 +745,56 @@ def plan_cache_save(
             # changed. Recomputing it on reopen costs one run and is right
             # both ways.
             continue
+        if entry.stale and not node.frozen:
+            # The answer to a question that has since changed, still on show
+            # until its re-run lands. The fingerprint is the *new* question's.
+            continue
         plan.append((node_id, entry,
-                     node_fingerprint(graph, node_id, memo), node.frozen))
+                     mark + node_fingerprint(graph, node_id, memo),
+                     _link_of(graph, node_id, entry)))
     return plan
 
 
+def plan_behind(graph: Graph, cache: OutputCache) -> list[str]:
+    """The nodes whose last result was out of date, in the file or not.
+
+    For the ones that will not be: a node reading a secret is never saved, and
+    if it was behind as well, then so is what was drawn from it, and running it
+    again is a reason to run that (ExecutionEngine._out_of_step).
+    """
+    return [node_id for node_id, node in graph.nodes.items()
+            if node.dirty
+            and (cache.has(node_id) or node_id in cache.behind)]
+
+
+def plan_reads(graph: Graph, cache: OutputCache) -> dict[str, dict]:
+    """What each up-to-date node read from outside the flow, to go in the
+    file with the results (see `flograph.sources`).
+
+    Kept apart from the entries because it covers nodes that have none: Drop
+    Output saves no value, and a reopened project still has to be able to
+    tell that such a node's file has changed.
+    """
+    kept = {}
+    for node_id, record in cache.reads.items():
+        node = graph.nodes.get(node_id)
+        if node is None:
+            continue
+        if uses_env(node):
+            continue    # its result isn't saved, and the path may be secret
+        entry = cache.get(node_id)
+        if (not node.dirty or node.frozen
+                or (entry is not None and not entry.stale)):
+            kept[node_id] = record
+    return kept
+
+
 def write_cache_plan(project_path: str | Path,
-                     plan: list[tuple[str, CacheEntry, str, bool]],
+                     plan: list[BlobPlan],
                      progress: Any = None,
-                     compress: bool = True) -> int:
+                     compress: bool = True,
+                     reads: "dict[str, dict] | None" = None,
+                     behind: "Iterable[str]" = ()) -> int:
     """The expensive half: pickle every planned blob out and write the
     manifest. Returns how many entries were recorded.
 
@@ -723,8 +823,8 @@ def write_cache_plan(project_path: str | Path,
     manifest: dict[str, Any] = {}
     keep_files = set()
     codec = "zlib" if compress else "raw"
-    for node_id, entry, fingerprint, frozen in plan:
-        alias = _alias_meta(entry, manifest, frozen)
+    for node_id, entry, fingerprint, link in plan:
+        alias = _alias_meta(entry, manifest, link)
         if alias is not None:
             manifest[node_id] = {
                 "fingerprint": fingerprint,
@@ -739,6 +839,15 @@ def write_cache_plan(project_path: str | Path,
             continue
 
         blob_name = f"{node_id}.pkl"
+        if (not entry.resident and entry.stored is not None
+                and entry.stored.node_id != node_id):
+            # It goes by another node's blob, and needs one of its own now.
+            # Kept in memory: the sweep below may take that other one away.
+            try:
+                entry.fill(load_stored(entry))
+            except Exception:
+                tick()
+                continue
         if not entry.resident:
             # The value is on disk and has not been loaded. Move the *file*,
             # never the value: reading a blob back only to write out what we
@@ -833,7 +942,7 @@ def write_cache_plan(project_path: str | Path,
     manifest_path = cache_dir / "manifest.json"
     tmp_manifest = cache_dir / "manifest.json.tmp"
     tmp_manifest.write_text(
-        json.dumps({"cache_schema": CACHE_SCHEMA, "nodes": manifest}, indent=2))
+        json.dumps(_manifest(manifest, reads, behind), indent=2))
     os.replace(tmp_manifest, manifest_path)
     for stale in cache_dir.glob("*.pkl"):
         if stale.name not in keep_files:
@@ -845,6 +954,40 @@ def write_cache_plan(project_path: str | Path,
     return len(manifest)
 
 
+def _manifest(nodes: dict[str, Any], reads: "dict[str, dict] | None",
+              behind: "Iterable[str]" = ()) -> dict:
+    """The manifest as written. `reads` is a key of its own, which a version
+    from before it simply does not look at. So is `behind`: the nodes that
+    were out of date and have no entry here to say so, or a frozen one, whose
+    entry an older flograph must still take."""
+    unsaid = [node_id for node_id in behind if not str(
+        nodes.get(node_id, {}).get("fingerprint", "")).startswith(_BEHIND)]
+    return {"cache_schema": CACHE_SCHEMA, "nodes": nodes,
+            **({"reads": reads} if reads else {}),
+            **({"behind": unsaid} if unsaid else {})}
+
+
+def _read_manifest(project_path: str | Path) -> "tuple[dict | None, bool]":
+    """`(the manifest, whether one is there but can't be read)`. A damaged
+    file, or half of one, is no manifest: the flow is still good, and its
+    nodes run again. Never raises."""
+    try:
+        source = open_cache_source(project_path)
+        try:
+            text = source.read_text("manifest.json")
+        finally:
+            source.close()
+        if text is None:
+            return None, False
+        manifest = json.loads(text)
+    except (OSError, ValueError, zipfile.BadZipFile, zlib.error, EOFError):
+        return None, True       # UnicodeDecodeError is a ValueError
+    if (not isinstance(manifest, dict)
+            or not isinstance(manifest.get("nodes", {}), dict)):
+        return None, True
+    return manifest, False
+
+
 def save_cache(graph: Graph, cache: OutputCache, project_path: str | Path,
                progress: Any = None, compress: bool = True) -> int:
     """Plan and write in one call, on the calling thread.
@@ -853,7 +996,50 @@ def save_cache(graph: Graph, cache: OutputCache, project_path: str | Path,
     the expensive one runs off the UI thread with progress to show for it.
     Returns the number of entries recorded."""
     return write_cache_plan(project_path, plan_cache_save(graph, cache),
-                            progress=progress, compress=compress)
+                            progress=progress, compress=compress,
+                            reads=plan_reads(graph, cache),
+                            behind=plan_behind(graph, cache))
+
+
+def saved_reads(project_path: str | Path) -> dict[str, dict]:
+    """`{node id: what it read}` as saved with a project's results. {} for a
+    project without any, or one saved before they were kept. Never raises."""
+    manifest, _damaged = _read_manifest(project_path)
+    reads = (manifest or {}).get("reads")
+    if not isinstance(reads, dict):
+        return {}
+    return {node_id: record for node_id, record in reads.items()
+            if sources.is_record(record)}
+
+
+def reads_behind(graph: Graph, reads: dict[str, dict],
+                 node_id: str) -> tuple[dict, bool]:
+    """`(everything this node's value was read from, whether that is all)`.
+
+    The node's own reads and those of every node above it, in one record,
+    dated by the oldest. The second half is False when a node up there names
+    a file, or goes by today's date, and left no record of it, as one saved by
+    an older flograph has: "unchanged" is then not something this can say.
+    """
+    merged: list[dict] = []
+    when = []
+    complete = True
+    for nid in sorted({node_id, *graph.upstream(node_id)}):
+        node = graph.nodes[nid]
+        record = reads.get(nid)
+        if record is None:
+            if node.frozen or node.bypassed:
+                continue        # neither reads anything
+            wired = [port.name for port in node.spec.inputs
+                     if graph.input_connection(nid, port.name) is not None]
+            if dated.did_go_by(node.type_id, node.params, wired) or (
+                    sources.tracks(node)
+                    and sources.planned(node, node.params, {})):
+                complete = False
+            continue
+        when.append(record.get("when") or 0.0)
+        merged.extend(read for read in record["reads"] if read not in merged)
+    return {"when": min(when, default=0.0), "reads": merged}, complete
 
 
 def resolve_entries(
@@ -862,33 +1048,30 @@ def resolve_entries(
     """Cheap half of restoring a cache: read the manifest and keep only the
     entries whose fingerprint still matches the *current* graph — no blobs
     are touched. Returns `[(node_id, meta), ...]` in manifest order; each
-    still needs `load_blob` to actually fetch its output. Never raises."""
-    source = open_cache_source(project_path)
-    try:
-        text = source.read_text("manifest.json")
-    finally:
-        source.close()
-    if text is None:
-        return []
-    try:
-        manifest = json.loads(text)
-    except json.JSONDecodeError:
-        return []
-    if manifest.get("cache_schema") not in SUPPORTED_SCHEMAS:
+    still needs `load_blob` to actually fetch its output. Never raises.
+
+    `meta["behind"]` is true for a result that was out of date when it was
+    saved. It is worth showing, and a node waiting to be asked goes on serving
+    it, but it is not what the node would give now."""
+    manifest, _damaged = _read_manifest(project_path)
+    if (manifest is None
+            or manifest.get("cache_schema") not in SUPPORTED_SCHEMAS):
         return []
 
     memo: dict[str, str] = {}
     entries = []
     for node_id, meta in manifest.get("nodes", {}).items():
-        if node_id not in graph.nodes:
+        if node_id not in graph.nodes or not isinstance(meta, dict):
             continue
         try:
             fp = node_fingerprint(graph, node_id, memo)
         except Exception:
             continue
-        if fp != meta.get("fingerprint"):
+        saved = str(meta.get("fingerprint"))
+        if fp != _unmarked(saved):
             continue
-        entries.append((node_id, meta))
+        entries.append((node_id, {**meta, "behind": True}
+                        if saved.startswith(_BEHIND) else meta))
     return entries
 
 
@@ -921,19 +1104,10 @@ def restore_report(graph: Graph, project_path: str | Path,
     big flow that had lost most of its cache (every node below one whose
     script changed in an upgrade) look like a bug in the cache. Never raises.
     """
-    source = open_cache_source(project_path)
-    try:
-        text = source.read_text("manifest.json")
-    finally:
-        source.close()
-    if text is None:
-        return RestoreReport()
-    try:
-        manifest = json.loads(text)
-        nodes = manifest.get("nodes", {})
-        present = [n for n in nodes if n in graph.nodes]
-    except (ValueError, AttributeError, TypeError):
-        return RestoreReport(unreadable=True)
+    manifest, damaged = _read_manifest(project_path)
+    if manifest is None:
+        return RestoreReport(unreadable=damaged)
+    present = [n for n in manifest.get("nodes", {}) if n in graph.nodes]
     if manifest.get("cache_schema") not in SUPPORTED_SCHEMAS:
         return RestoreReport(cached=len(present), unreadable=True)
     back = set(restored)
@@ -969,18 +1143,17 @@ def sidecar_stats(project_path: str | Path) -> tuple[int, int]:
     what the same values would have cost raw. Anything unreadable reads as
     zero — a hover line never earns an exception.
     """
-    source = open_cache_source(project_path)
     try:
-        disk = source.total_blob_bytes()
-        text = source.read_text("manifest.json")
-    finally:
-        source.close()
-    try:
-        manifest = json.loads(text) if text is not None else {}
-    except ValueError:
-        return disk, 0
+        source = open_cache_source(project_path)
+        try:
+            disk = source.total_blob_bytes()
+        finally:
+            source.close()
+    except (OSError, ValueError, zipfile.BadZipFile):
+        return 0, 0
+    manifest, _damaged = _read_manifest(project_path)
     raw = 0
-    for meta in (manifest.get("nodes") or {}).values():
+    for meta in (manifest or {}).get("nodes", {}).values():
         if isinstance(meta, dict):
             value = meta.get("raw_bytes")
             if isinstance(value, int) and value > 0:
@@ -1020,11 +1193,14 @@ def load_run_history(project_path: str | Path) -> list[RunRecord]:
     statistics window degrades to what this session has seen, exactly as it
     always did on a first open. A project saved without its cache carries no
     history at all, by the same reasoning: it is derived data."""
-    source = open_cache_source(project_path)
     try:
-        text = source.read_text(RUNS_FILE)
-    finally:
-        source.close()
+        source = open_cache_source(project_path)
+        try:
+            text = source.read_text(RUNS_FILE)
+        finally:
+            source.close()
+    except (OSError, ValueError, zipfile.BadZipFile, zlib.error, EOFError):
+        return []
     if text is None:
         return []
     try:
@@ -1069,9 +1245,69 @@ def load_blob(project_path: str | Path, node_id: str) -> Any:
     return pickle.loads(data)
 
 
+_stamps_read: dict[str, tuple] = {}
+
+
+def stored_stamps(project_path: str | Path) -> dict[str, tuple]:
+    """`{node id: (which value its blob in this file is, when that was
+    computed)}`, the first None in a file from before stamps. Remembered for
+    as long as the file stays as it is: one is asked for with every value
+    loaded.
+
+    Raises OSError when the file cannot be read just now, and remembers
+    nothing. Taken for a file without stamps, it had every result another
+    window put there pass for this one's.
+    """
+    path = str(project_path)
+    try:
+        info = os.stat(path)
+    except FileNotFoundError:
+        return {}       # a side-car folder can be there without it
+    state = (info.st_size, info.st_mtime_ns)
+    known = _stamps_read.get(path)
+    if known is None or known[0] != state:
+        manifest, _damaged = _read_manifest(path)
+        if manifest is None:
+            raise OSError(f"what is stored in {path} cannot be read")
+        known = (state, {
+            node_id: (meta.get("blob_id"), meta.get("timestamp"))
+            for node_id, meta in manifest.get("nodes", {}).items()
+            if isinstance(meta, dict)})
+        _stamps_read.clear()        # one project is open at a time
+        _stamps_read[path] = known
+    return known[1]
+
+
+class AnotherValue(Exception):
+    """The file holds a different result for this node than the one that was
+    in it when it was opened: somebody has saved over it since."""
+
+
+def _refuse_another(where: Stored) -> None:
+    now = stored_stamps(where.path).get(where.node_id)
+    if now is not None and not where.is_as_described(*now):
+        raise AnotherValue(where.node_id)
+
+
+def load_stored(entry: CacheEntry) -> dict[str, Any]:
+    """The value of an entry that is on disk, and no other. What
+    OutputCache.set_loader is given; also runs on pool threads."""
+    where = entry.stored
+    while True:
+        try:
+            _refuse_another(where)
+            outputs = load_outputs(where.path, where.node_id)
+            _refuse_another(where)      # saved over as it was being read?
+            return where.pick(outputs)
+        except Exception:
+            # By this window's own save? Then that has put it somewhere else.
+            tried, where = where, entry.next_stored
+            if where is None or where == tried:
+                raise
+
+
 def load_outputs(project_path: str | Path, node_id: str) -> Any:
-    """`load_blob` plus storage normalisation — the function to hand to
-    OutputCache.set_loader.
+    """`load_blob` plus storage normalisation.
 
     Normalising here rather than in the cache keeps engine.cache free of both
     I/O and pandas, and puts the conversion exactly where old blobs come back:
@@ -1084,11 +1320,13 @@ def load_outputs(project_path: str | Path, node_id: str) -> Any:
 
 def load_cached_outputs(graph: Graph, project_path: str | Path,
                         node_id: str) -> Optional[dict[str, Any]]:
-    """Load one current cached node output, following aliases as needed.
+    """Load one cached node output, following aliases as needed.
 
     This is for callers that need one named result from a saved project,
     without restoring every cache blob into memory. Invalid or unreadable
-    entries return None so the caller can run the graph instead.
+    entries return None so the caller can run the graph instead. One that was
+    out of date when it was saved is still returned: `resolve_entries` says
+    which those are.
     """
     try:
         entries = resolve_entries(graph, project_path)
@@ -1127,8 +1365,23 @@ def load_cached_outputs(graph: Graph, project_path: str | Path,
     return read(node_id)
 
 
+def _with_sources(metas: dict[str, dict], wanted: "Iterable[str]") -> set[str]:
+    """`wanted`, and every entry one of them is only another name for."""
+    keep: set[str] = set()
+    stack = list(wanted)
+    while stack:
+        node_id = stack.pop()
+        if node_id in keep or node_id not in metas:
+            continue
+        keep.add(node_id)
+        if is_alias(metas[node_id]):
+            stack.append(metas[node_id]["alias"].get("node"))
+    return keep
+
+
 def register_cache(graph: Graph, cache: OutputCache,
-                   project_path: str | Path) -> list[str]:
+                   project_path: str | Path,
+                   only: "Iterable[str] | None" = None) -> list[str]:
     """Register every still-valid cache entry *without loading anything*.
 
     The counterpart to load_cache, and what opening a project should do. It
@@ -1139,8 +1392,16 @@ def register_cache(graph: Graph, cache: OutputCache,
     The difference is not marginal. On a 14-node project whose side-car holds
     2M-row frames, load_cache costs about 4 GB of resident memory before the
     user has pressed anything; this costs a directory read.
+
+    `only` limits it to those nodes: `flograph run` computes everything
+    afresh except what the app would not have re-run either, a frozen node
+    and one that waits to be asked.
+
+    A result that was out of date when it was saved is registered as well, and
+    its node goes into `cache.behind`: whoever marks the others as done must
+    leave that one marked out of date.
     """
-    cache.set_loader(load_outputs)
+    cache.set_loader(load_stored)
     project = str(project_path)
     registered = []
     registered_ids: set[str] = set()
@@ -1148,12 +1409,16 @@ def register_cache(graph: Graph, cache: OutputCache,
     try:
         entries = resolve_entries(graph, project_path)
         metas = dict(entries)
+        if only is not None:
+            kept = _with_sources(metas, only)
+            entries = [(n, meta) for n, meta in entries if n in kept]
         for node_id, meta in entries:
             alias = meta.get("alias") if is_alias(meta) else None
             if alias is not None:
                 # No blob of its own; it resolves through its source, which
                 # is registered too and may itself still be spilled.
-                if alias.get("node") is None or alias.get("as") is None:
+                if None in (alias.get("node"), alias.get("port"),
+                            alias.get("as")):
                     continue
                 # ...and only once that source has been. A source refused
                 # above (see _alias_matches_source) leaves every link below
@@ -1171,6 +1436,7 @@ def register_cache(graph: Graph, cache: OutputCache,
                     port_names=tuple(meta.get("ports") or (alias["as"],)),
                     alias_of=alias["node"], alias_port=alias.get("port"),
                     column_names=_columns_from(meta),
+                    timestamp=meta.get("timestamp"),
                 )
             else:
                 cache.register_spilled(
@@ -1179,11 +1445,25 @@ def register_cache(graph: Graph, cache: OutputCache,
                     port_names=tuple(meta.get("ports") or ()),
                     column_names=_columns_from(meta),
                     blob_id=meta.get("blob_id"),
+                    timestamp=meta.get("timestamp"),
                 )
             registered.append(node_id)
             registered_ids.add(node_id)
+            if meta.get("behind"):
+                cache.behind.add(node_id)
     finally:
         source.close()
+    unsaid = (_read_manifest(project_path)[0] or {}).get("behind")
+    if isinstance(unsaid, list):
+        cache.behind.update(n for n in unsaid if n in graph.nodes)
+    # For every node, not only the ones with a value to show: one with Drop
+    # Output on comes back as clean on its readers' word (settled_on_open).
+    # A record for a node that comes back dirty does nothing; its next run
+    # replaces it.
+    for node_id, record in saved_reads(project_path).items():
+        if node_id in graph.nodes and (only is None
+                                       or node_id in registered_ids):
+            cache.reads[node_id] = record
     return registered
 
 
@@ -1203,13 +1483,14 @@ def _known_size(meta: dict, source: "Any", node_id: str) -> int:
 def load_cache(graph: Graph, cache: OutputCache, project_path: str | Path) -> list[str]:
     """Restore whatever cache entries are still valid for the *current*
     graph. Returns the ids of nodes that were restored — the caller is
-    responsible for marking them clean/DONE and notifying the UI. Never
-    raises: any problem just means fewer (or zero) nodes get restored.
+    responsible for marking them clean/DONE and notifying the UI, all but
+    the ones in `cache.behind`: see register_cache. Never raises: any problem
+    just means fewer (or zero) nodes get restored.
 
     Synchronous end-to-end (resolve + unpickle) — fine for small caches and
     for tests/headless use. The GUI opens a project through `register_cache`
     instead, which loads nothing up front."""
-    cache.set_loader(load_outputs)
+    cache.set_loader(load_stored)
     restored = []
     entries = resolve_entries(graph, project_path)
     for node_id, meta in entries:
@@ -1222,6 +1503,8 @@ def load_cache(graph: Graph, cache: OutputCache, project_path: str | Path) -> li
         cache.set(node_id, outputs, meta.get("wall_time", 0.0))
         restored.append(node_id)
     restored.extend(restore_aliases(graph, cache, entries))
+    cache.behind.update(node_id for node_id, meta in entries
+                        if meta.get("behind") and cache.has(node_id))
     return restored
 
 
@@ -1249,8 +1532,11 @@ class ProjectSavePlan:
     """
 
     project: dict
-    blobs: list[tuple[str, CacheEntry, str, bool]]
+    blobs: list[BlobPlan]
     runs: dict
+    reads: dict = field(default_factory=dict)
+    behind: list = field(default_factory=list)
+    keep_out: "KeepOut" = field(default_factory=lambda: KeepOut(), repr=False)
 
 
 def plan_project_save(graph: Graph, cache: OutputCache,
@@ -1265,41 +1551,54 @@ def plan_project_save(graph: Graph, cache: OutputCache,
     under a fingerprint that still matched, and came back as current on
     reopen with nothing to say otherwise (issue 8). The live cache needs no
     such caution: the GUI thread owns it, so this snapshot is one instant of
-    it, and a node dirtied for a re-run was evicted then — it is simply
-    absent, and runs again next open.
+    it, and a node dirtied for a re-run is absent, or in it as out of date;
+    either way it runs again next open.
     """
+    keep_out = KeepOut.of(graph)
     runs = {"runs": []}
     if history is not None:
-        runs = {"runs": [r.to_dict() for r in reversed(history.all())]}
+        runs = {"runs": [keep_out.clean_run(r.to_dict())
+                         for r in reversed(history.all())]}
     return ProjectSavePlan(graph_to_dict(graph), plan_cache_save(graph, cache),
-                           runs)
+                           runs, copy.deepcopy(plan_reads(graph, cache)),
+                           plan_behind(graph, cache), keep_out)
 
 
 def write_project(project_path: str | Path, plan: ProjectSavePlan, *,
                   prev_path: "str | Path | None" = None,
                   compress: bool = True, progress: Any = None,
                   skipped: "list[str] | None" = None,
+                  kept: "list[str] | None" = None,
                   patience: float = container.SWAP_PATIENCE_S) -> int:
     """Write the whole .flograph bundle, atomically. Returns the number of
     cache entries recorded.
 
     `project.json`, then each planned blob streamed out (spilled and
-    unchanged ones copied verbatim from `prev_path` — the same path on a
-    plain Save, the old path on Save As), then the manifest and run history.
-    So what a save costs follows what changed since the last one, not what
-    the project holds.
+    unchanged ones copied verbatim from the file each says it is in), then the
+    manifest and run history. So what a save costs follows what changed since
+    the last one, not what the project holds.
 
-    `patience` is how long to wait for a reader to let go of the file being
-    replaced (container.FileInUse if it never does); the GUI thread passes 0.
+    `prev_path` has no use any more, and need not be passed. It was the one
+    file to copy from, and after a Save As that failed the results are in
+    another.
+
+    `patience` is how long to wait for another program to let go of the file
+    being replaced, or of one that is copied from (container.FileInUse if it
+    never does); the GUI thread passes 0.
 
     An `OSError` from the writes propagates (a full disk is the user's to
     fix — see the module docstring); anything else while pickling one entry
     skips just that entry, which then loads dirty next open. Pass a list as
     `skipped` to hear which: their ids are appended, so the caller can say
     so now rather than leave it to be found on reopen.
+
+    A result that is only in the previous file, and may not go into this one,
+    is read into memory before that file is replaced: a save must not take
+    away what the window still has on show. `kept` collects those.
     """
-    prev = open_cache_source(prev_path) if prev_path is not None else None
-    stamps: list[tuple[CacheEntry, str]] = []
+    files = _SavedFiles(patience)
+    rescued: dict[str, tuple[CacheEntry, dict]] = {}
+    places: dict[str, Stored] = {}
     done = 0
     total = len(plan.blobs)
 
@@ -1313,46 +1612,212 @@ def write_project(project_path: str | Path, plan: ProjectSavePlan, *,
         with container.BundleWriter(project_path, patience) as writer:
             writer.write_project(plan.project)
             manifest = _write_planned_blobs(
-                writer, plan.blobs, prev, compress, tick, skipped, stamps)
+                writer, plan.blobs, files, compress, tick, skipped,
+                plan.keep_out, rescued)
             writer.write_manifest(
-                {"cache_schema": CACHE_SCHEMA, "nodes": manifest})
+                _manifest(manifest, plan.reads, plan.behind))
             writer.write_runs(plan.runs)
-            # Close the previous file *before* BundleWriter.__exit__ does its
-            # os.replace: on Windows, replacing a file another handle still
-            # has open fails, and `prev` may be reading `project_path`
-            # itself on a plain Save.
-            if prev is not None:
-                prev.close()
-                prev = None
+            # Close what was copied from *before* BundleWriter.__exit__ does
+            # its os.replace: on Windows, replacing a file another handle still
+            # has open fails, and on a plain Save it is `project_path` itself.
+            files.close()
+            for node_id, (entry, outputs) in rescued.items():
+                if not entry.resident:
+                    entry.fill(outputs)
+                    if kept is not None:
+                        kept.append(node_id)
+            for node_id, entry, _fingerprint, _link in plan.blobs:
+                meta = manifest.get(node_id)
+                if meta is None:
+                    continue
+                if is_alias(meta):
+                    alias = meta["alias"]
+                    place = places[alias["node"]].handed_on(alias["port"],
+                                                            alias["as"])
+                else:
+                    place = Stored(str(project_path), node_id,
+                                   meta["blob_id"], meta["timestamp"])
+                entry.next_stored = places[node_id] = place
             writer.commit()
     finally:
-        if prev is not None:
-            prev.close()
+        files.close()
 
     # The file is in place, so these values have a stored copy the next save
-    # can take. Writing to the entries from here is safe: the plan holds the
-    # entry itself, and a node that has run again since has a different one.
-    for entry, blob_id in stamps:
-        entry.blob_id = blob_id
+    # can take, and it is the one to read from here on: after a Save As the
+    # old file is somebody else's to change, or to delete. Writing to the
+    # entries from here is safe: the plan holds the entry itself, and a node
+    # that has run again since has a different one.
+    for node_id, entry, _fingerprint, _link in plan.blobs:
+        if node_id in places:
+            entry.stored = places[node_id]
     discard_sidecar(project_path)
     return len(manifest)
 
 
+class _SavedFiles:
+    """The files a save copies results out of, each opened once it is needed.
+    As a rule that is one, the project as it was last saved. After a Save As
+    that failed, the results nobody has looked at yet are in another."""
+
+    def __init__(self, patience: float) -> None:
+        self._patience = patience
+        self._open: dict[str, tuple[Any, dict[str, dict]]] = {}
+
+    def open(self, path: str) -> "tuple[Any, dict[str, dict]]":
+        """The file, and its own list of what is in it. FileInUse if another
+        program will not let us have it: a save that went on without it would
+        put a file in its place with none of those results."""
+        if path not in self._open:
+            try:
+                container.open_to_read(path, self._patience).close()
+            except FileNotFoundError:
+                pass        # and they are gone, which the save will say
+            source = open_cache_source(path)
+            self._open[path] = source, _stored_entries(source)
+        return self._open[path]
+
+    def close(self) -> None:
+        while self._open:
+            self._open.popitem()[1][0].close()
+
+
+#: {stamp of a blob: the secrets it was searched for}, while flograph is open
+_SEARCHED_FOR: dict[str, frozenset] = {}
+
+
+@dataclass(frozen=True)
+class KeepOut:
+    """What must not go into the file with the results: the secrets this
+    flow reads from its .env file or the environment.
+
+    The step that reads one is never saved (`uses_env`), but the one below
+    it that was handed the key is an ordinary step, and its result is an
+    ordinary value with a key in it. A project is a thing people send each
+    other, so each result is searched as it is written, and one that holds a
+    secret is left out: that step runs again on the next open, like the one
+    it had the key from.
+    """
+
+    values: frozenset = frozenset()
+    #: which ones those are, for the file: see `was_searched`
+    names: tuple = ()
+    #: frozen nodes. Each is kept for the result it has, so when that can't
+    #: be saved, somebody has to be told.
+    pinned: frozenset = frozenset()
+    #: {node id: the parts of an LLM Config that `secrets.scrub` asks about}
+    configs: dict = field(default_factory=dict)
+
+    @classmethod
+    def of(cls, graph: Graph) -> "KeepOut":
+        # one that was replaced or deleted since the project was opened may
+        # still work, and still be in what a frozen step holds
+        found = {**graph.secrets_seen, **secrets.named(graph)}
+        return cls(frozenset(found), tuple(sorted(
+            {hashlib.sha256(name.encode()).hexdigest()[:12]
+             for name in found.values()})), frozenset(
+            node.id for node in graph.nodes.values() if node.frozen), {
+            node.id: SimpleNamespace(type_id=node.type_id,
+                                     params=dict(node.params))
+            for node in graph.nodes.values()
+            if node.type_id == "flograph.ai.llm_config"})
+
+    @cached_property
+    def needles(self) -> tuple[bytes, ...]:
+        return secrets.needles(self.values)
+
+    @cached_property
+    def _beginnings(self) -> frozenset:
+        return secrets.beginnings(self.values)
+
+    def was_searched(self, node_id: str, stored: dict) -> bool:
+        """Whether a blob was searched for all of today's secrets when it went
+        into the file. A key typed into a step and moved to the .env file
+        later is a new one, and may well be in what was made before.
+
+        By name, as a hash: the names are nobody else's business and their
+        values never go into a file. While flograph is open it is also
+        known what they were, and a frozen one is searched again the first
+        time: its name may have a new value by now, and nothing else would
+        make that step run again.
+        """
+        names, blob_id = stored.get("searched"), stored.get("blob_id")
+        if not isinstance(blob_id, str) or not isinstance(names, list) \
+                or any(name not in names for name in self.names):
+            return False
+        return _SEARCHED_FOR.get(
+            blob_id, frozenset() if node_id in self.pinned else self.values
+        ).issuperset(self.values)
+
+    def searched(self, blob_id: str) -> dict:
+        """What to say of a blob that has just been searched."""
+        if len(_SEARCHED_FOR) > 20_000:
+            _SEARCHED_FOR.clear()
+        _SEARCHED_FOR[blob_id] = self.values
+        return {"searched": list(self.names)} if self.names else {}
+
+    def clean(self, node_id: str, outputs: Any) -> Any:
+        node = self.configs.get(node_id)
+        return outputs if node is None else secrets.scrub(node, outputs)
+
+    def clean_run(self, run: dict) -> dict:
+        """One run's history without a key in it: what a step gave back is
+        described in a few words there, and for text those are its first."""
+        for node in run.get("nodes", ()):
+            said = str(node.get("summary") or "")
+            if said.startswith("str") and secrets.begins(
+                    said, self._beginnings):
+                node["summary"] = "str"
+        return run
+
+    def passes(self, prev: "Any", node_id: str) -> bool:
+        """Whether a blob from a file nobody searched may be copied on.
+
+        Costs a read of the blob, once: the copy is marked as searched. A
+        damaged one passes, for the copy itself to find out and deal with.
+        """
+        if node_id not in self.configs and not self.values:
+            return True
+        try:
+            if node_id in self.configs:
+                data = prev.blob_bytes(node_id)
+                if data[:1] != b"\x80":
+                    data = zlib.decompress(data)
+                outputs = pickle.loads(data)
+                if self.clean(node_id, outputs) is not outputs:
+                    return False
+            watch = secrets.Watch(self.needles)
+            with prev.blob_open(node_id) as src:
+                chunk = src.read(1 << 20)
+                unpack = (None if chunk[:1] == b"\x80"
+                          else zlib.decompressobj())
+                while chunk and not watch.found:
+                    watch.feed(chunk if unpack is None
+                               else unpack.decompress(chunk))
+                    chunk = src.read(1 << 20)
+            return not watch.found
+        except (OSError, zipfile.BadZipFile, zlib.error, EOFError):
+            return True
+        except Exception:
+            return False        # an LLM Config that won't load: it is free to re-run
+
+
 def _pickle_blob(writer: "container.BundleWriter", node_id: str,
-                 outputs: Any, compress: bool) -> tuple[int, int]:
+                 outputs: Any, compress: bool,
+                 watch: "secrets.Watch | None" = None) -> tuple[int, int]:
     """Stream one entry's outputs into a bundle member. Returns
     `(raw_bytes, stored_bytes)`. Raises `OSError` on a full disk (the
     caller lets it propagate) and anything else for an unpicklable value
-    (the caller skips that entry)."""
+    (the caller skips that entry). `watch` sees the bytes before they are
+    compressed."""
     with writer.open_blob(node_id) as dst:
         if compress:
-            sink = _ZlibSink(dst)
+            sink = _ZlibSink(dst, watch)
             try:
                 _dump(outputs, sink)
             finally:
                 dst.write(sink.finish())
             return sink.raw_bytes, sink.out_bytes
-        counter = _CountingSink(dst)
+        counter = _CountingSink(dst, watch)
         _dump(outputs, counter)
         return counter.raw_bytes, counter.raw_bytes
 
@@ -1363,8 +1828,6 @@ def _copy_stored(writer: "container.BundleWriter", prev: "Any",
     bundle, never unpickling it. Returns bytes copied, or -1 if the source
     blob is gone or damaged. `OSError` from the write side — a full disk —
     propagates."""
-    if prev is None:
-        return -1
     try:
         src = prev.blob_open(node_id)
     except OSError:
@@ -1374,9 +1837,7 @@ def _copy_stored(writer: "container.BundleWriter", prev: "Any",
 
 
 def _stored_entries(source: "Any") -> dict[str, dict]:
-    """The previous file's manifest entries, or {} if it has none to offer."""
-    if source is None:
-        return {}
+    """A saved file's manifest entries, or {} if it has none to offer."""
     try:
         nodes = json.loads(source.read_text("manifest.json") or "{}")["nodes"]
     except (KeyError, TypeError, ValueError, zipfile.BadZipFile, zlib.error):
@@ -1386,10 +1847,21 @@ def _stored_entries(source: "Any") -> dict[str, dict]:
     return {n: meta for n, meta in nodes.items() if isinstance(meta, dict)}
 
 
-def _is_stored_as(entry: CacheEntry, stored: dict, fingerprint: str,
-                  codec: str) -> bool:
-    """Whether the blob `stored` describes, in the file being replaced, holds
-    this entry's value.
+def _read_back(source: "Any", where: Stored) -> "dict | None":
+    """One result out of a saved file, or None if it won't load."""
+    try:
+        data = source.blob_bytes(where.node_id)
+        if data[:1] != b"\x80":
+            data = zlib.decompress(data)
+        outputs = where.pick(normalize_strings(pickle.loads(data)))
+    except Exception:
+        return None
+    return outputs if isinstance(outputs, dict) else None
+
+
+def _is_stored_as(entry: CacheEntry, stored: dict, codec: str) -> bool:
+    """Whether the blob `stored` describes, in the file `entry.stored` names,
+    holds this entry's value.
 
     In memory, only the stamp will do. Going by the fingerprint would bring
     back issue 8: a node re-run over a source that had changed has the same
@@ -1399,33 +1871,31 @@ def _is_stored_as(entry: CacheEntry, stored: dict, fingerprint: str,
 
     Not in memory, the stored blob *is* the value and there is nothing to
     write in its place, so it is refused only if it is known to be another
-    one: a second window saved over the file with different settings. An
-    entry from before stamps has none to compare, but a stamp in the file
-    says someone has saved it since.
+    one: a second window has saved over the file since. See Stored for how a
+    file from before stamps says that.
     """
     stamp = stored.get("blob_id")
     if entry.resident:
-        return (stamp is not None and stamp == entry.blob_id
+        return (stamp is not None and stamp == entry.stored.stamp
                 and stored.get("codec", codec) == codec)
-    return (stamp == entry.blob_id
-            or stored.get("fingerprint") == fingerprint)
+    return entry.stored.is_as_described(stamp, stored.get("timestamp"))
 
 
 def _write_planned_blobs(writer: "container.BundleWriter",
-                         plan: list[tuple[str, CacheEntry, str, bool]],
-                         prev: "Any", compress: bool, tick: "Any",
-                         skipped: "list[str] | None" = None,
-                         stamps: "list[tuple[CacheEntry, str]] | None" = None,
+                         plan: list[BlobPlan], files: _SavedFiles,
+                         compress: bool, tick: "Any",
+                         skipped: "list[str] | None",
+                         keep_out: KeepOut,
+                         rescued: "dict[str, tuple[CacheEntry, dict]]",
                          ) -> dict[str, Any]:
     """The bundle equivalent of write_cache_plan's loop: one manifest entry
-    per planned node, its blob either copied from the previous file, when
-    that already holds this value, or pickled out. A node that gets no entry
-    is appended to `skipped`, when one is given; `stamps` collects what each
-    entry's stored copy is now called."""
+    per planned node, its blob either copied from the file that already holds
+    this value or pickled out. A node that gets no entry is appended to
+    `skipped`, when one is given; `rescued` collects the values that are
+    nowhere but in an old file and will not be in this one."""
     manifest: dict[str, Any] = {}
     codec = "zlib" if compress else "raw"
-    before = _stored_entries(prev)
-    for node_id, entry, fingerprint, frozen in plan:
+    for node_id, entry, fingerprint, link in plan:
         base = {
             "fingerprint": fingerprint,
             "wall_time": entry.wall_time,
@@ -1434,49 +1904,80 @@ def _write_planned_blobs(writer: "container.BundleWriter",
             "ports": list(entry.ports()),
             **_columns_meta(entry),
         }
-        alias = _alias_meta(entry, manifest, frozen)
+        alias = _alias_meta(entry, manifest, link)
         if alias is not None:
             manifest[node_id] = {**base, "alias": alias}
             tick()
             continue
 
-        stored = before.get(node_id, {})
-        size = (_copy_stored(writer, prev, node_id)
-                if _is_stored_as(entry, stored, fingerprint, codec) else -1)
+        where, stored = entry.stored, {}
+        there = copy_it = refused = False
+        if where is not None:
+            source, listed = files.open(where.path)
+            stored = listed.get(where.node_id, {})
+            there = _is_stored_as(entry, stored, codec)
+            # Filed under another node's name it may have other outputs with
+            # it, and goes in as what this node hands on, under its own.
+            copy_it = there and where.node_id == node_id
+        searched = keep_out.was_searched(node_id, stored)
+        if copy_it and not searched and not keep_out.passes(source, node_id):
+            copy_it, refused = False, True
+        size = _copy_stored(writer, source, node_id) if copy_it else -1
         if size >= 0:
             # a file from before stamps gives its blobs one as they pass
-            blob_id = stored.get("blob_id") or uuid.uuid4().hex
+            blob_id = stored.get("blob_id")
+            if not blob_id or not isinstance(blob_id, str):
+                blob_id = uuid.uuid4().hex
             manifest[node_id] = {
                 **base,
                 **{key: stored[key] for key in ("codec", "raw_bytes")
                    if key in stored},
-                "disk_bytes": size, "blob_id": blob_id}
-            if stamps is not None:
-                stamps.append((entry, blob_id))
+                "disk_bytes": size, "blob_id": blob_id,
+                **({"searched": stored["searched"]} if searched
+                   else keep_out.searched(blob_id))}
             tick()
             continue
         # Asked now, not remembered from above: a load finishing on the GUI
         # thread can bring the value into memory partway through this.
-        if not entry.resident:
-            if skipped is not None:
+        outputs = entry.outputs if entry.resident else None
+        if outputs is None and there and not copy_it:
+            outputs = _read_back(source, where)
+            if outputs is not None:
+                rescued[node_id] = entry, outputs
+        if outputs is None:
+            if skipped is not None and (
+                    not refused or node_id in keep_out.pinned):
                 skipped.append(node_id)
             tick()
             continue            # source blob gone — loads dirty next open
 
+        watch = secrets.Watch(keep_out.needles) if keep_out.values else None
         try:
             raw_bytes, disk_bytes = _pickle_blob(
-                writer, node_id, entry.outputs, compress)
+                writer, node_id, keep_out.clean(node_id, outputs),
+                compress, watch)
         except OSError:
             raise
         except Exception:
+            writer.drop_blob(node_id)       # what was written before it failed
             if skipped is not None:
                 skipped.append(node_id)
             tick()
             continue            # unpicklable output — loads dirty next open
+        if watch is not None and watch.found:
+            # Not one of `skipped` unless it is frozen, nor is one refused
+            # above: nothing went wrong, and the step that reads the key is
+            # left out without a word as well.
+            writer.drop_blob(node_id)
+            if skipped is not None and node_id in keep_out.pinned:
+                skipped.append(node_id)
+            tick()
+            continue
         blob_id = uuid.uuid4().hex
         manifest[node_id] = {**base, "codec": codec, "raw_bytes": raw_bytes,
-                             "disk_bytes": disk_bytes, "blob_id": blob_id}
-        if stamps is not None:
-            stamps.append((entry, blob_id))
+                             "disk_bytes": disk_bytes, "blob_id": blob_id,
+                             **keep_out.searched(blob_id)}
+        if not refused:
+            rescued.pop(node_id, None)      # it is in this one now
         tick()
     return manifest

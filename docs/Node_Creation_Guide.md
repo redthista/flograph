@@ -267,6 +267,56 @@ JSON-serialisable scalars and arrive in `ctx.params`.
 | `node_ref` | dropdown of other nodes; stores a node id | `""` |
 | `date` | calendar picker; stores ISO `"YYYY-MM-DD"` | `""` |
 
+#### Name a file with `file_open`, a folder with `folder_open`
+
+Before each run flograph looks at the files and folders a node read last time
+and re-runs the node if one has changed. It goes by the **param type**, so:
+
+- A path to **read** is `file_open` or `folder_open`. A path to **write** is
+  `file_save`. With `string`, or a path typed into the code, a replaced file
+  goes unseen and the node keeps its old result with a green light.
+- A single-line string that arrives **by wire** and names a file or folder
+  counts as well.
+- To pick files out of a folder, use
+  `flograph.folders.discover(folder, [".csv"], recursive=…)` inside `run()`.
+  Only the files it finds count, so a report saved into the same folder is
+  not taken for new data.
+- A file that wasn't there when the node ran is looked for again, so an
+  optional file or an empty folder can be handled without failing.
+- A path that can't be a `file_open` (a pattern, a list of files in a text
+  box) has to be reported. Inside `run()`, **before** reading:
+  `from flograph.sources import look, note_reads`, then
+  `note_reads(look(paths))`. Patterns work, `look(pattern, newest=True)` is
+  for a node that takes only the newest match.
+  `connect/duckdb_query.py` is the example.
+- A node that writes to a file it also reads, or that a node above it reads,
+  should name that file in a `file_save`. flograph then knows the change is
+  the node's own. Without one it can only go by how the code looks, and a
+  node it misjudges writes again on every Run.
+- A database, a web address or anything else flograph can't look at has no
+  such check. Leave it to the user to re-run, or set `NODE["always_run"]`.
+
+A node whose answer depends on **today's date** (the last 30 days, an age, a
+line at today) says so where it reads the clock, and runs again the next day:
+
+```python
+from flograph.core.clock import note_day
+note_day()
+today = pd.Timestamp.today().normalize()
+```
+
+`note_minute()` is for one that goes by the time of day. Call it only on the
+path that uses the date, or the node runs again each day for nothing.
+
+A node that **uses something up** (marks a file as seen, takes a message off
+a queue) must not do it as it runs: if a node below fails, that item is lost.
+Hand the last step to `flograph.sources.when_finished(callback)`, which calls
+it once everything below has finished, on a thread of its own. A second
+callback, if you give one, is called instead when the run fails. If the node
+must not start before the last run's callback is through, call
+`flograph.sources.settle(ctx.check_cancelled)` first. `io/watch_folder.py` is
+the example.
+
 ### Param keys — the complete list
 
 | Key | Type | Applies to | Meaning |
@@ -910,6 +960,8 @@ Tick every line before declaring the node done.
 - [ ] `placeholder` explains what blank means, wherever blank is meaningful
 - [ ] Order: single-line first, `text` grouped next, `width`/`height`/`scale` last
 - [ ] Any param `run()` never reads is marked `"cosmetic": True`
+- [ ] A path it reads is `file_open` or `folder_open`, one it writes is `file_save`
+- [ ] If the answer depends on today's date, it calls `note_day()` where it reads the clock
 
 **run()**
 

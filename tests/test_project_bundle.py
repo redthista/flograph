@@ -12,6 +12,7 @@ import pandas as pd
 import pytest
 
 from flograph.core import Graph, NodeRegistry, container, serialization
+from flograph.engine import ExecutionEngine
 from flograph.engine.cache import OutputCache
 from flograph.engine.runstats import RunHistory
 from flograph.engine import cache_persistence as cp
@@ -162,6 +163,291 @@ class TestCarryOver:
         assert cp.register_cache(graph, OutputCache(), first) == [src.id]
 
 
+def _open(graph, path):
+    cache = OutputCache()
+    for node_id in cp.register_cache(graph, cache, path):
+        if node_id not in cache.behind:
+            graph.mark_clean(node_id)
+    return cache
+
+
+class TestPassThroughs:
+    """A reroute has no copy of its own in the file, only the name of the
+    step it had its value from. It goes on holding that value when the step
+    has another one, or none."""
+
+    @pytest.fixture
+    def opened(self, tmp_path, registry):
+        """constant -> dot -> last, saved and opened with nothing loaded."""
+        graph, (const, dot, last) = _chain(registry)
+        cache, frame = OutputCache(), pd.DataFrame({"a": [1, 2]})
+        cache.set(const.id, {"value": frame}, 0.1)
+        cache.set(dot.id, {"value": frame}, 0.0, const.id, "value")
+        cache.set(last.id, {"value": frame}, 0.0, dot.id, "value")
+        path = tmp_path / "p.flograph"
+        _plan_and_write(graph, cache, path)
+        return graph, (const, dot, last), _open(graph, path), path
+
+    @pytest.mark.parametrize("save_as", [False, True])
+    @pytest.mark.parametrize("above", ["same", "gone", "new"])
+    def test_a_pinned_one_is_saved_with_the_value_it_has(
+            self, opened, tmp_path, above, save_as):
+        graph, (const, dot, last), cache, path = opened
+        graph.set_frozen(last.id, True)
+        if above != "same":
+            graph.set_param(const.id, "value", "2")
+            cache.evict(const.id)
+            cache.evict(dot.id)
+        if above == "new":
+            cache.set(const.id, {"value": "new"}, 0.1)
+            cache.set(dot.id, {"value": "new"}, 0.0, const.id, "value")
+        target = tmp_path / "copy.flograph" if save_as else path
+        skipped = []
+        cp.write_project(target, cp.plan_project_save(graph, cache),
+                         prev_path=path, skipped=skipped)
+        assert skipped == []
+        if save_as:
+            path.unlink()
+        for held in (cache, _open(graph, target)):
+            assert list(held.outputs_for(last.id)["value"]["a"]) == [1, 2]
+            if above == "new":
+                assert held.outputs_for(dot.id) == {"value": "new"}
+
+    @pytest.mark.parametrize("asked", ["pin", "pin's card", "step above"])
+    def test_a_pinned_one_does_not_go_with_the_step_above(
+            self, qtbot, opened, asked):
+        """It has had a copy of its own in the file since it was saved. Then
+        another window asked the step above again."""
+        graph, (const, dot, last), _cache, path = opened
+        engine = ExecutionEngine(graph)
+        cache = engine.cache
+        cp.register_cache(graph, cache, path)
+        graph.set_frozen(last.id, True)
+        _plan_and_write(graph, cache, path)
+        other = _open(graph, path)
+        other.set(const.id, {"value": "theirs"}, 0.1)
+        _plan_and_write(graph, other, path)
+
+        if asked == "pin's card":
+            engine.warm_entries([last.id])
+            qtbot.waitUntil(lambda: cache.is_resident(last.id), timeout=10000)
+        else:
+            cache.outputs_for((last if asked == "pin" else const).id)
+        assert list(cache.outputs_for(last.id)["value"]["a"]) == [1, 2]
+        assert not cache.has(const.id) and not cache.has(dot.id)
+        _plan_and_write(graph, cache, path)
+        held = _open(graph, path).outputs_for(last.id)
+        assert list(held["value"]["a"]) == [1, 2]
+
+    def test_two_that_shared_it_are_saved_apart(self, tmp_path, registry):
+        """The step above dropped its result, so one of the two has it from
+        the other. That is no wire: a change to the one must not reach the
+        other by way of the file."""
+        graph, (const, one) = _chain(registry, 2)
+        two = graph.add_node(registry.instantiate("flograph.util.reroute"))
+        graph.connect(const.id, "value", two.id, "value")
+        cache = OutputCache()
+        cache.set(const.id, {"value": "x"}, 0.1)
+        for node in (two, one):
+            cache.set(node.id, {"value": "x"}, 0.0, const.id, "value")
+        cache.evict(const.id)
+        assert cache.get(two.id).alias_of == one.id
+        path = tmp_path / "p.flograph"
+        _plan_and_write(graph, cache, path)
+        assert all("alias" not in meta for _, meta
+                   in cp.resolve_entries(graph, path))
+        assert _open(graph, path).outputs_for(two.id) == {"value": "x"}
+
+    def test_a_save_while_it_is_being_read(self, opened, monkeypatch):
+        """The save gives it a copy of its own, and where it was reading
+        from there is the new value now."""
+        graph, (const, dot, last), cache, path = opened
+        graph.set_manual(dot.id, True)
+        cache.set(const.id, {"value": "new"}, 0.1)
+        real, saved = cp.load_blob, []
+
+        def load(project, node_id):
+            if not saved:
+                saved.append(_plan_and_write(graph, cache, path))
+            return real(project, node_id)
+        monkeypatch.setattr(cp, "load_blob", load)
+        cache.could_not_load.connect(cache.lose)
+        assert list(cache.outputs_for(dot.id)["value"]["a"]) == [1, 2]
+        assert saved == [3]
+
+    def test_a_read_just_as_the_file_is_in_place(self, opened, monkeypatch):
+        """The save has not come round to saying where it put it."""
+        graph, (const, dot, last), cache, path = opened
+        graph.set_manual(dot.id, True)
+        cache.set(const.id, {"value": "new"}, 0.1)
+        cache.could_not_load.connect(cache.lose)
+        read = []
+        monkeypatch.setattr(container, "_flush_folder", lambda _folder:
+                            read.append(cache.outputs_for(dot.id)))
+        _plan_and_write(graph, cache, path)
+        assert [list(out["value"]["a"]) for out in read] == [[1, 2]]
+
+
+class TestTheRightFile:
+    def test_a_save_after_a_save_as_that_failed(self, tmp_path, registry,
+                                                monkeypatch):
+        """The window is on the new name already, and what it has not read
+        yet is in the old file."""
+        graph, src, dst = _two_node_graph(registry)
+        cache = OutputCache()
+        cache.set(src.id, {"value": "kept"}, 0.1)
+        old, new = tmp_path / "old.flograph", tmp_path / "new.flograph"
+        _plan_and_write(graph, cache, old)
+        cache = _open(graph, old)
+        with monkeypatch.context() as patch:
+            patch.setattr(container.BundleWriter, "commit", _in_use)
+            with pytest.raises(container.FileInUse):
+                _plan_and_write(graph, cache, new, prev_path=old)
+        assert _plan_and_write(graph, cache, new, prev_path=new) == 1
+        old.unlink()
+        assert _open(graph, new).outputs_for(src.id) == {"value": "kept"}
+
+    @pytest.fixture
+    def two_windows(self, tmp_path, registry):
+        """src and dst, open in two windows with the same settings in both.
+        `ask_again` has the other window ask for src, be given another answer
+        and save."""
+        graph, src, dst = _two_node_graph(registry)
+        path = tmp_path / "p.flograph"
+        cache = OutputCache()
+        cache.set(src.id, {"value": "mine"}, 0.1)
+        cache.set(dst.id, {"value": "made from mine"}, 0.1)
+        _plan_and_write(graph, cache, path)
+
+        def ask_again(*nodes):
+            for node in nodes:
+                other.set(node.id, {"value": "theirs"}, 0.1)
+            _plan_and_write(graph, other, path)
+
+        def open_both():
+            nonlocal other
+            other = _open(graph, path)
+            return _open(graph, path)
+        other = None
+        return graph, (src, dst), path, open_both, ask_again
+
+    @pytest.mark.parametrize("stamped", [True, False])
+    def test_another_answer_to_the_same_question_is_not_ours(
+            self, two_windows, stamped):
+        """Nor in a project last saved by a flograph from before stamps."""
+        graph, (src, dst), path, open_both, ask_again = two_windows
+        if not stamped:
+            _rewrite_manifest(path, _strip_stamps)
+        cache = open_both()
+        ask_again(src)
+        assert cache.outputs_for(src.id) == {}
+        assert cache.outputs_for(dst.id) == {"value": "made from mine"}, \
+            "that one the other window only copied"
+
+        skipped = []
+        cp.write_project(path, cp.plan_project_save(graph, cache),
+                         prev_path=path, skipped=skipped)
+        assert skipped == [src.id]
+        back = _open(graph, path)
+        assert not back.has(src.id)
+        assert back.outputs_for(dst.id) == {"value": "made from mine"}
+
+    def test_a_file_that_would_not_open_is_not_one_from_before_stamps(
+            self, two_windows, monkeypatch):
+        """Asked for just as the other window puts its file in place."""
+        _graph, (src, dst), path, open_both, ask_again = two_windows
+        cache = open_both()
+        ask_again(src, dst)
+        with monkeypatch.context() as patch:
+            _refuse(patch, path)
+            assert cache.outputs_for(src.id) == {}
+        assert cache.outputs_for(dst.id) == {}
+
+    def test_a_file_that_opens_in_a_moment_is_waited_for(
+            self, two_windows, monkeypatch):
+        """As when a save is putting its file in place: Windows refuses for a
+        few milliseconds, and the results are as good as ever."""
+        _graph, (src, dst), path, open_both, _ask_again = two_windows
+        cache = open_both()
+        cache.could_not_load.connect(cache.lose)
+        _refuse(monkeypatch, path, times=1)
+        assert cache.outputs_for(src.id) == {"value": "mine"}
+        _refuse(monkeypatch, path, times=1)
+        assert open_both().has(dst.id)
+
+    def test_a_save_does_not_go_on_without_the_results_it_cannot_read(
+            self, two_windows, monkeypatch):
+        """Another program has the file to itself. A save that went on would
+        put one in its place without them."""
+        graph, (src, dst), path, open_both, _ask_again = two_windows
+        cache = open_both()
+        plan = cp.plan_project_save(graph, cache)
+        with monkeypatch.context() as patch:
+            _refuse(patch, path)
+            with pytest.raises(container.FileInUse):
+                cp.write_project(path, plan, patience=0)
+        for held in (cache, _open(graph, path)):
+            assert held.outputs_for(src.id) == {"value": "mine"}
+        with monkeypatch.context() as patch:
+            _refuse(patch, path, times=9)       # longer than a read waits
+            assert cp.write_project(path, plan) == 2
+
+
+def _strip_stamps(manifest):
+    for meta in manifest["nodes"].values():
+        del meta["blob_id"]
+    return manifest
+
+
+def _refuse(monkeypatch, path, times=None):
+    """Windows' answer to whoever opens `path`, for good or that often."""
+    def refusing(name, *args):
+        nonlocal times
+        if str(name) == str(path) and times != 0:
+            times = times and times - 1
+            raise PermissionError(13, "Permission denied")
+        return open(name, *args)
+    monkeypatch.setattr(container, "open", refusing, raising=False)
+    monkeypatch.setattr(container, "_READERS_BLOCK_SWAP", True)
+
+
+def _in_use(self):
+    raise container.FileInUse("somebody has it open")
+
+
+class TestMadeFromAnOutOfDateResult:
+    def test_an_older_flograph_does_not_take_it_for_up_to_date(
+            self, tmp_path, registry):
+        """paid (out of date, waiting to be asked) -> total -> report. Here
+        the last two are as good as the result they were made from, and that
+        one is shown as out of date. An older version leaves it out, and has
+        to be told not to show the others on their own."""
+        graph, (paid, total, report) = _chain(registry)
+        alone = graph.add_node(registry.instantiate("flograph.util.constant"))
+        graph.set_manual(paid.id, True)
+        cache = OutputCache()
+        for node in (paid, total, report, alone):
+            cache.set(node.id, {"value": node.id}, 0.1)
+            graph.mark_clean(node.id)
+        path = tmp_path / "p.flograph"
+        for _save in range(2):          # the second copies what it has
+            graph.mark_dirty(paid.id)
+            for node in (total, report):
+                graph.mark_clean(node.id)
+            _plan_and_write(graph, cache, path, prev_path=path)
+
+            plain = {n: cp.node_fingerprint(graph, n, {}) for n in graph.nodes}
+            with zipfile.ZipFile(path) as archive:
+                nodes = json.loads(
+                    archive.read(container.MANIFEST_MEMBER))["nodes"]
+            # all that an older one goes by
+            assert [n for n, meta in nodes.items()
+                    if meta["fingerprint"] == plain[n]] == [alone.id]
+            cache = _open(graph, path)
+            assert cache.behind == {paid.id}
+            assert all(cache.has(n) for n in graph.nodes)
+
+
 class TestSaveDuringARun:
     """Issue 8: a save made mid-run copied the previous file's blobs *and*
     manifest, so a node re-run since came back with its old value under a
@@ -271,6 +557,44 @@ class TestRestoreReport:
 
         assert set(report.stale) == {const.id, last.id}
         assert report.starts == [const.id]
+
+    @pytest.mark.parametrize("spoil", ["bytes", "text", "shape", "nodes"])
+    def test_a_damaged_manifest_costs_the_results_and_not_the_flow(
+            self, registry, tmp_path, spoil):
+        """A copy that went wrong. Opening it used to stop with an error,
+        although the flow in it was whole."""
+        graph, src, _dst = _two_node_graph(registry)
+        cache = OutputCache()
+        cache.set(src.id, {"value": 1}, wall_time=0.01)
+        graph.mark_clean(src.id)
+        path = tmp_path / "p.flograph"
+        _plan_and_write(graph, cache, path)
+        if spoil == "shape":
+            _rewrite_manifest(path, lambda m: [1, 2])
+        elif spoil == "nodes":
+            _rewrite_manifest(path, lambda m: {**m, "nodes": ["x"]})
+        else:
+            with zipfile.ZipFile(path) as zin:
+                info = zin.getinfo(container.MANIFEST_MEMBER)
+                packed = info.header_offset + 30 + len(info.filename)
+            raw = bytearray(path.read_bytes())
+            if spoil == "bytes":
+                raw[packed + 4:packed + 14] = b"\xff" * 10
+            else:       # intact as far as the zip can tell, and not text
+                raw = bytearray(path.read_bytes().replace(
+                    b"cache/manifest.json", b"cache/manifest.jsoX"))
+                path.write_bytes(raw)
+                with zipfile.ZipFile(path, "a") as zout:
+                    zout.writestr(container.MANIFEST_MEMBER, b"\xff\xfe\x00")
+                raw = bytearray(path.read_bytes())
+            path.write_bytes(raw)
+        assert serialization.load(path, registry).nodes.keys() == (
+            graph.nodes.keys())
+        fresh = OutputCache()
+        assert cp.register_cache(graph, fresh, path) == []
+        assert cp.restore_report(graph, path, []).unreadable
+        assert cp.saved_reads(path) == {}
+        assert cp.sidecar_stats(path)[1] == 0
 
     def test_a_manifest_from_a_newer_flograph_is_unreadable_not_stale(
             self, tmp_path, registry):

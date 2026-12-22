@@ -216,7 +216,7 @@ class TestHtmlOutput:
         out, ctx = gantt(registry, tasks, emit_html=True,
                          title="Website Rebuild")
         html = out["html"]
-        assert html.lstrip().startswith("<html>")
+        assert html.lstrip().lower().startswith(("<html>", "<!doctype html>"))
         assert "Website Rebuild" in html
         assert "Plotly.newPlot" in html
         assert any("MB, self-contained" in line for line in ctx.logs)

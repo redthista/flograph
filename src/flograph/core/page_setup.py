@@ -233,6 +233,14 @@ def expand(text: str, page: int, pages: int, title: str,
                 .replace("{date}", date or ""))
 
 
+def shows_date(setup: "PageSetup") -> bool:
+    """Whether today's date is on the page: on its cover, or in a band."""
+    return (setup.cover and setup.cover_date) or any(
+        "{date}" in getattr(setup, f"{band}_{side}")
+        for band in ("header", "footer")
+        for side in ("left", "center", "right"))
+
+
 def today() -> str:
     """The date a report is exported, in the machine's own locale format."""
     from datetime import date as _date

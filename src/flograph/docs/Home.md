@@ -40,7 +40,8 @@ Documentation** or **F1**.
   Group By node is a file you can open and change.
 - **Dataflow semantics.** Data flows through typed ports; a run is a
   topological walk of the *dirty* subgraph on background threads, so a re-run
-  only recomputes what changed. Independent branches run at the same time.
+  only recomputes what changed, files on disk included. Independent branches
+  run at the same time.
 - **A project is one file** (`.flograph`) — a bundle of the graph and its
   node output caches, so reopening (or handing the file to someone) restores
   every result without a re-run. **File ▸ Export Workflow…** writes a

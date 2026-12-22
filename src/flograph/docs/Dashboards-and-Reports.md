@@ -38,7 +38,8 @@ you are looking into is two copies of flograph open at once.
 
 Click **+** on the page bar to add a dashboard page. Drag nodes onto it and
 each becomes a **tile** — the same widget as the canvas card, resizable and
-arrangeable, showing STALE when its node is dirty. Tiles maximise to
+arrangeable, showing STALE when its node is out of date (a Table only when a
+wire feeds it: what you typed yourself can't be). Tiles maximise to
 fullscreen; pages can be renamed, recoloured, reordered by dragging, and
 duplicated.
 
@@ -315,6 +316,15 @@ string — resolved by node label; `![[Label|port]]` picks a specific output
 port. Scalars render inline mid-sentence, charts and tables as blocks. Embeds
 update when the flow re-runs and warn visibly when a name does not resolve.
 
+**An out-of-date figure says so.** When newer data was asked for and hasn't
+come, because a node failed or has yet to run, the report goes on showing the
+last result with a small amber note, *Out of date, from 22 Dec 16:59*: after a
+number in a sentence, above a table, a chart or anything bigger. The note is
+part of the page, so it is in the PDF and the saved HTML too, and saving one
+tells you that some figures are out of date. A node that **runs only when
+asked** gets the note but no warning, since waiting is what you told it to
+do. A **frozen** node gets neither.
+
 A chart embed takes options after another `|`: `width=50%` or `width=280`
 (points) for how wide it sits, `ratio=16:9` (or `4x3`, `1.5`) or `height=180`
 for the shape it is *redrawn* at — labels and all, not stretched — `scale=2`
@@ -385,11 +395,11 @@ one, and an `@import` or `url(https://…)` — a saved report fetches nothing,
 so on a machine without internet those would simply not be there.
 
 Everything wrong with the page — these, and what the preview finds, such as
-a chart that hasn't run — is one row under the editor: a dot (red if
-anything is an error), how many, and the first of them. Click it for the
-whole list, and click a problem to go to its line. With nothing wrong, the
-row isn't there. The starter themes and the examples are held to linting
-clean, so a mark is worth reading.
+a chart that hasn't run or is out of date — is one row under the editor: a
+dot (red if anything is an error), how many, and the first of them. Click it
+for the whole list, and click a problem to go to its line. With nothing
+wrong, the row isn't there. The starter themes and the examples are held to
+linting clean, so a mark is worth reading.
 
 ### Web report preview
 
@@ -746,16 +756,19 @@ width, Web to 100%. The Web zoom is not saved with the page.
 
 **Save HTML…** and **Export PDF…** save a report when you click them. To save
 one every time the flow runs, add a **Save Report** node (IO) and choose the
-page in its **Report** setting. It runs after every node the page embeds, so
-the charts in the file are the ones this run drew. It runs again whenever one
-of them changes, or the page's text does.
+page in its **Report** setting. It runs after every node the page embeds, and
+after what a Report card on the page shows, so the charts in the file are up to
+date with this run. It runs again whenever one of them changes, or the page's
+text does.
 
 **If the report has errors** decides what happens when something on the
 page is wrong: a chart that failed, one left over from an earlier run, or an
-embed that names no node. **Don't save** (the default) fails the node and
-says what was wrong, because the report would have a gap in it. **Save
-anyway** writes the file with the gaps marked, and lists each one in the
-node's log. It still saves when a chart fails in the same run.
+embed that names no node. **Don't save** (the default) writes no file: the
+node fails and says what was wrong, or is left waiting below a chart that
+failed. **Save anyway** writes the file with each gap and each out-of-date
+figure marked, and lists them in the node's log. It still saves when a chart
+fails in the same run. A chart that is frozen, or that runs only when asked,
+is not an error: it is saved as it is, and the second has its note.
 
 **Save to** can hold `{page}`, `{date}`, `{time}` and `{datetime}`, as well
 as `${name}` flow variables. For example, `reports/{page} {date}.pdf` keeps

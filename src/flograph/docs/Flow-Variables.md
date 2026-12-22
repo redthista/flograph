@@ -78,6 +78,25 @@ ${env:API_TOKEN}
 The `.env` file lives in your flograph user directory by default. It is per
 machine and never travels with the project.
 
+**Name a secret for what it is**: `DB_PASSWORD`, `CLIENT_SECRET`, `API_KEY`.
+flograph goes by the name to tell a secret from an ordinary setting such as
+`REGION`. Where the name leaves it open, as with `MAPS_KEY` or `PROJECT_KEY`,
+the value has to look like a key too: letters and digits mixed, not
+`SALES_2024` or `raw/2024/orders.csv`. A value used where a password or key
+goes, such as a password box or an `Authorization` line, counts whatever its
+name is.
+
+A result that holds a secret is not saved in the project, so that step runs
+again the next time you open it. Flo sends a mark, `<hidden 1>`, in its place (see
+[[Flo Assistant]]). Neither works for a value shorter than six characters, for
+one that is an ordinary word, a name like `order_date` or a number, or for one
+your code has changed, for instance by encoding it.
+
+An **LLM Config** node with its key box left blank reads the key from your
+machine's environment, and the project keeps the variable's name, not the
+key. A key or password typed straight into a setting is saved in the
+project like any other setting.
+
 ## Overriding without opening the app
 
 `flograph run project.flograph --var region=South` rewrites the Variables

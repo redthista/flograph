@@ -12,6 +12,7 @@ it. `print()` is the one that matters: see _StreamRouter.
 from __future__ import annotations
 
 import io
+import re
 import sys
 import threading
 import time
@@ -22,6 +23,7 @@ from PySide6.QtCore import QObject, QRunnable, Signal
 from flograph.core.datatypes import validate_value
 from flograph.core.ports import PortSpec
 from flograph.core.script import NodeScriptError, compile_run
+from flograph.sources import Reading
 
 from .context import CancellationToken, NodeCancelled, RunContext
 from .errors import NodeError, build_node_error
@@ -155,6 +157,68 @@ def _release_streams() -> None:
         _saved_streams = None
 
 
+_tables_lock = threading.Lock()
+_tables_guarded = False
+
+
+def guard_tables() -> None:
+    """Have pandas 2 copy a table on the first write to it, as pandas 3
+    always does.
+
+    A step is handed a shallow copy of the table above it, and what keeps
+    the two apart is that rule (scheduler._read_only_view). pandas 2 has it
+    switched off: `df["price"] *= 0.9` in one step changed the table every
+    other branch was reading. Set from in here, not through the environment
+    variable pandas also reads, which every program a step starts would
+    inherit.
+    """
+    global _tables_guarded
+    if _tables_guarded:
+        return
+    with _tables_lock:
+        if _tables_guarded:
+            return
+        from importlib.metadata import PackageNotFoundError, version
+        try:
+            old = int(version("pandas").split(".")[0]) < 3
+        except (PackageNotFoundError, ValueError):
+            old = False
+        if old:
+            import pandas as pd
+            pd.options.mode.copy_on_write = True
+        _tables_guarded = True
+
+
+_excel_lock = threading.Lock()
+_excel_loaded = False
+_USES_EXCEL = re.compile(r"openpyxl|ExcelWriter|read_excel|to_excel")
+
+
+def _load_excel_library(source: str) -> None:
+    """Import openpyxl, whole, before a node that uses it starts.
+
+    Its modules import one another, and two nodes that reach it first by
+    different names at the same moment can each be handed a half-loaded one:
+    "cannot import name ... from partially initialized module". The next run
+    then works, which is no help to a scheduled `flograph run`, where every
+    run is the first (flograph issue #146). One node loads it here and any
+    other waits; after that this is one test of a flag.
+    """
+    global _excel_loaded
+    if _excel_loaded or not _USES_EXCEL.search(source):
+        return
+    with _excel_lock:
+        if _excel_loaded:
+            return
+        try:
+            import openpyxl  # noqa: F401
+            import openpyxl.styles  # noqa: F401
+            import openpyxl.utils  # noqa: F401
+        except ImportError:
+            return      # not installed: the node says so better than we can
+        _excel_loaded = True
+
+
 class NodeRunnable(QRunnable):
     def __init__(
         self,
@@ -166,6 +230,7 @@ class NodeRunnable(QRunnable):
         token: CancellationToken,
         signals: WorkerSignals,
         variables: Optional[Mapping[str, Any]] = None,
+        reading: Optional[Reading] = None,
     ) -> None:
         super().__init__()
         self.node_id = node_id
@@ -176,6 +241,9 @@ class NodeRunnable(QRunnable):
         self.output_ports = output_ports
         self.token = token
         self.signals = signals
+        # What this run reads from disk, filled in here and picked up by the
+        # engine once `finished` lands: the two never touch it at once.
+        self.reading = reading if reading is not None else Reading([])
 
     def run(self) -> None:  # executes on a pool thread
         node_id = self.node_id
@@ -192,9 +260,13 @@ class NodeRunnable(QRunnable):
                 log=self.signals.logged.emit,
                 progress=self.signals.progressed.emit,
             )
-            started = time.perf_counter()
-            result = run_fn(ctx, **self.inputs)
-            wall_time = time.perf_counter() - started
+            guard_tables()
+            _load_excel_library(self.source)
+            with self.reading:
+                started = time.perf_counter()
+                result = run_fn(ctx, **self.inputs)
+                wall_time = time.perf_counter() - started
+                self.reading.finish()
             outputs = self._normalize(result)
             self.signals.finished.emit(node_id, outputs, wall_time)
         except NodeCancelled as exc:

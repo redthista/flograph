@@ -8,7 +8,8 @@ import os
 import pytest
 from PySide6.QtCore import QSettings
 
-from flograph.core import NodeRegistry, container, recovery, serialization
+from flograph.core import (Frame, NodeRegistry, container, recovery,
+                           serialization)
 from flograph.ui import mainwindow as mod
 from flograph.ui import recovery as ui_recovery
 from flograph.ui.commands import SetParamCommand
@@ -47,6 +48,21 @@ def window(qtbot, registry):
 def _copies():
     folder = recovery.recovery_dir()
     return sorted(folder.iterdir()) if folder.is_dir() else []
+
+
+def _read_when_free(qtbot, path):
+    """Windows won't open a file that something else, such as a virus
+    scanner, has only just picked up."""
+    read = []
+
+    def attempt():
+        try:
+            read.append(path.read_text(encoding="utf-8"))
+        except PermissionError:
+            return False
+        return True
+    qtbot.waitUntil(attempt, timeout=5000)
+    return read[0]
 
 
 def _constant(window, value="saved"):
@@ -111,7 +127,8 @@ class TestKeepingACopy:
         _edit(window, node, "unsaved")
         qtbot.waitUntil(lambda: len(_copies()) == 1
                         and _copies()[0].suffix == ".json", timeout=5000)
-        about, project = _copies()[0].read_text(encoding="utf-8").split("\n", 1)
+        copy = _read_when_free(qtbot, _copies()[0])
+        about, project = copy.split("\n", 1)
         assert json.loads(about)["nodes"] == 1
         assert json.loads(project)["graph"]["nodes"][0]["params"]["value"] \
             == "unsaved"
@@ -132,6 +149,18 @@ class TestKeepingACopy:
         assert window.recovery_keeper.keep_now()
         window.close()
         assert _copies() == []
+
+    def test_it_says_what_a_waiting_frame_holds(self, qtbot, window):
+        """As a save does, so that `flograph run` can run a recovered flow."""
+        node = _constant(window)
+        window.graph.add_frame(Frame(id="f", title="F", manual=True,
+                                     rect=(-60, -80, 600, 600)))
+        _edit(window, node, "unsaved")
+        assert window.recovery_keeper.keep_now()
+        _about, project = _copies()[0].read_text(
+            encoding="utf-8").split("\n", 1)
+        (frame,) = json.loads(project)["graph"]["frames"]
+        assert frame["holds"] == [node.id]
 
     def test_a_window_nobody_asked_keeps_none(self, qtbot, registry):
         win = mod.MainWindow(registry)

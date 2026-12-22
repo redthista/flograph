@@ -442,6 +442,18 @@ class TestTiles:
         assert item._sheet_model.rowCount() == 2
         assert item._sheet_model.columnCount() == 2
 
+    def test_a_table_is_stale_only_when_a_wire_feeds_it(self, window):
+        """What was typed cannot be out of date. What came down a wire can."""
+        add_page(window)
+        above, node = (window.graph.add_node(window.registry.instantiate(
+            "flograph.io.table")) for _ in range(2))
+        item = add_tile(window, node)
+        assert node.dirty and not item._is_stale()
+        window.graph.connect(above.id, "table", node.id, "table")
+        assert item._is_stale()
+        window.graph.mark_clean(node.id)
+        assert not item._is_stale()
+
 
 class TestVisualsList:
     def test_lists_only_tile_able_nodes_and_packs_node_id(self, window):

@@ -174,10 +174,21 @@ def choice_options(graph: Graph, cache: OutputCache,
 
 def linked_table_source(graph: Graph, cache: OutputCache, node_id: str):
     """The cached upstream DataFrame feeding a Table node's "table" input,
-    or None when it's unconnected, hasn't run, or isn't a frame."""
+    or None when it's unconnected, hasn't run, or isn't a frame.
+
+    A node above with nothing to give any more leaves what the Table was
+    given last, out of the Table's own result: that one failed after a Reset,
+    or it reads a password, which keeps its rows out of the project file."""
     conn = graph.input_connection(node_id, "table")
-    entry = cache.get(conn.src_node) if conn else None
+    if conn is None:
+        return None
+    entry = cache.get(conn.src_node)
     value = entry.outputs.get(conn.src_port) if entry else None
+    if value is None:
+        entry = cache.get(node_id)
+        value = entry.outputs.get("table") if entry else None
+        given = getattr(value, "attrs", {}).get("from_input")
+        value = value.iloc[:, :given] if given else None
     return value if hasattr(value, "itertuples") else None
 
 
@@ -256,7 +267,7 @@ def orphaned_table_sheets(graph: Graph, cache: OutputCache, *,
     without this the upstream half evaporates the moment the wire goes.
 
     Nodes being removed are skipped (their sheet is going with them), as are
-    tables whose input never produced anything — an unrun link has nothing
+    tables that never got anything from their input — an unrun link has nothing
     to preserve, and writing the empty merge over the stored sheet would
     *destroy* the user's columns rather than protect them.
     """

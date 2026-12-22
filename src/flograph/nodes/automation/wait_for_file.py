@@ -11,11 +11,15 @@ the size has not changed for that many seconds before calling it ready.
 Outputs the resolved `path`, its `size_bytes` and `modified` time, so the
 next node (Read CSV, a Shell step) can pick it straight up. Supports a glob —
 `inbox/vendor_*.csv` — and returns the newest match.
+
+Pressing Run again waits again only if there is something to wait for: the
+file has changed, or a newer one matches. To take every new file once, use
+Watch Folder.
 """
 NODE = {
     "label": "Wait for File",
     "category": "Automation",
-    "version": "1.0",
+    "version": "1.1",
     "inputs": [("path", "any", {"optional": True})],
     "outputs": [
         ("ready", "bool"),
@@ -55,6 +59,8 @@ def run(ctx, path=None):
     import os
     import time
 
+    from flograph.sources import look, note_reads
+
     p = ctx.params
     pattern = (path if isinstance(path, str) and path else p.get("path") or "").strip()
     if not pattern:
@@ -70,6 +76,9 @@ def run(ctx, path=None):
     stable_since = None
     while True:
         ctx.check_cancelled()
+        # what is there before looking, so one that turns up after that is
+        # new to the next Run
+        reads = look(pattern, newest=True)
         found = _newest_match(pattern) if any(c in pattern for c in "*?[") \
             else (pattern if os.path.isfile(pattern) else None)
 
@@ -83,6 +92,7 @@ def run(ctx, path=None):
                         mtime = dt.datetime.fromtimestamp(
                             os.path.getmtime(found)).isoformat(timespec="seconds")
                         ctx.log(f"ready: {found} ({size} bytes)")
+                        note_reads(reads)
                         return {"ready": True, "path": found,
                                 "size_bytes": int(size), "modified": mtime}
                 else:
@@ -94,6 +104,7 @@ def run(ctx, path=None):
                 raise ValueError(
                     f"timed out after {timeout:g}s waiting for {pattern!r}")
             ctx.log(f"timed out waiting for {pattern!r}")
+            note_reads(reads)
             return {"ready": False, "path": "", "size_bytes": 0, "modified": ""}
         ctx.progress(1.0 - remaining / timeout)
         time.sleep(min(poll, remaining))

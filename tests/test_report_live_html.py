@@ -21,7 +21,7 @@ from flograph.core.table_format import parse_rules
 from flograph.core.table_html import frame_to_html
 from flograph.ui.report import render as R
 from flograph.ui.report.html import report_html
-from flograph.ui.report.live import _enclosing_table, make_live
+from flograph.ui.report.live import make_live
 
 
 def sales():
@@ -228,22 +228,22 @@ class TestLiveHeadings:
         assert "th.fg-band" in LIVE_CSS
 
 
-class TestEnclosingTable:
+class TestTableSpan:
     def test_innermost_table_around_the_marker(self):
         marker = R.table_marker(0)
         inner = f"<table><tr><td>{marker}x</td></tr></table>"
         html = f"<table><tr><td>{inner}</td><td>y</td></tr></table>"
-        start, end = _enclosing_table(html, marker)
+        start, end = R._table_span(html, marker)
         assert html[start:end] == inner
 
     def test_a_bar_inside_the_table_does_not_end_it(self):
         marker = R.table_marker(0)
         html = (f"<table><tr><th>{marker}h</th></tr><tr><td>"
                 "<table><tr><td>bar</td></tr></table></td></tr></table>")
-        assert _enclosing_table(html, marker) == (0, len(html))
+        assert R._table_span(html, marker) == (0, len(html))
 
     def test_no_marker(self):
-        assert _enclosing_table("<table></table>", R.table_marker(3)) is None
+        assert R._table_span("<table></table>", R.table_marker(3)) is None
 
 
 class TestLiveCharts:

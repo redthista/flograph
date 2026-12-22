@@ -353,6 +353,9 @@ class Graph:
         # runner on load), which keeps the engine from needing to know where
         # anything is on disk.
         self.env: dict[str, str] = {}
+        #: {secret: its name} for those `env` held earlier on. Runtime only:
+        #: see engine.cache_persistence.KeepOut
+        self.secrets_seen: dict[str, str] = {}
         # Just the keys the *file* declares. `env` also carries the whole
         # process environment as a fallback, which is right for resolving a
         # reference and wrong for offering one: a completion list holding
@@ -375,6 +378,12 @@ class Graph:
         # on the canvas, never saved — a proposal saved with the file has
         # simply been kept.
         self.proposed_new: set[str] = set()
+        # Which nodes each switched-off or held frame reaches, as
+        # `{frame_id: [node_id, ...]}`. The canvas decides that (frames do
+        # not own their contents) and refreshes this as it saves; the file
+        # carries it so that `flograph run`, which has no canvas, holds back
+        # the same nodes (flograph issue #145). Derived, never edited.
+        self.frame_holds: dict[str, list[str]] = {}
         self.proposed_changed: set[str] = set()
         self.events = GraphEvents()
         # Lookup tables over the edge set, rebuilt on demand rather than
@@ -640,7 +649,9 @@ class Graph:
             self._refresh_links()   # marks the Froms it moved dirty itself
         elif (self._may_change_var_links(node, spec, previous, value)
               or (reportlinks.is_reader(node)
-                  and name == node.spec.reads_report)):
+                  and name == node.spec.reads_report)
+              or (name == "text"
+                  and reportlinks.moves_edges(self, node, previous))):
             # An edit that adds or removes a `${name}` changes the derived
             # edge set, so it has to be re-derived — but only then. The
             # guard keeps every ordinary param edit off the scan, which is
@@ -766,6 +777,9 @@ class Graph:
         it defaults to all of them, which is what a caller passing only the
         file's contents means.
         """
+        if self.env and self.env != dict(values):
+            from .. import secrets
+            self.secrets_seen.update(secrets.named(self))
         self.env = dict(values)
         self.env_keys = sorted(self.env if file_keys is None else file_keys)
         self._dirty_env_readers()
@@ -1087,8 +1101,14 @@ class Graph:
 
     def upstream(self, node_id: str) -> set[str]:
         """All nodes strictly upstream of node_id."""
-        seen: set[str] = set()
-        stack = [node_id]
+        # nothing can be above itself: a wire that closes a loop is refused
+        return self.with_upstream([node_id]) - {node_id}
+
+    def with_upstream(self, node_ids: Iterable[str]) -> set[str]:
+        """These nodes and all that is upstream of any of them, in one walk:
+        Run All asks this of every node there is."""
+        seen = set(node_ids)
+        stack = list(seen)
         while stack:
             for prev in self.predecessors(stack.pop()):
                 if prev not in seen:
@@ -1127,12 +1147,25 @@ class Graph:
     # ------------------------------------------------------- dirty & status
 
     def mark_dirty(self, node_id: str) -> None:
-        """Mark a node and everything downstream of it dirty."""
+        """Mark a node and everything downstream of it dirty.
+
+        Counted even for one that is dirty already: a node *running* now is
+        dirty until it finishes, and the count is how the engine tells that
+        what it was given has moved on meanwhile (flograph issue #143).
+        """
         for nid in [node_id, *self.downstream(node_id)]:
-            node = self.nodes[nid]
-            if not node.dirty:
-                node.dirty = True
-                self.events.dirty_changed.emit(nid, True)
+            self.mark_behind(nid)
+
+    def mark_behind(self, node_id: str) -> None:
+        """`mark_dirty` for this node alone. For the engine, which works out
+        for itself how far newer data reaches."""
+        node = self.nodes[node_id]
+        node.changes += 1
+        if not node.dirty:
+            node.dirty = True
+            self.events.dirty_changed.emit(node_id, True)
+        else:
+            self.events.dirtied_again.emit(node_id)
 
     def mark_clean(self, node_id: str) -> None:
         node = self.node(node_id)

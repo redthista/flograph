@@ -18,11 +18,15 @@ load step: the wired DataFrames are registered as views named `a`, `b`, `c`,
 then `SELECT * FROM sales`. DuckDB reads the glob directly; nothing is copied
 into memory until the query touches it. `${name}` flow variables are
 substituted into the SQL first. Needs the `duckdb` package.
+
+Run notices when a file named in **Files** has changed, or when a pattern
+matches a new one. It can't see a path written inside the SQL itself, so name
+the file in **Files** instead.
 """
 NODE = {
     "label": "DuckDB SQL",
     "category": "Connect",
-    "version": "1.0",
+    "version": "1.1",
     "inputs": [
         ("a", "dataframe", {"optional": True}),
         ("b", "dataframe", {"optional": True}),
@@ -42,6 +46,8 @@ PARAMS = [
 
 def run(ctx, a=None, b=None, c=None, d=None):
     import duckdb
+
+    from flograph.sources import look, note_reads
 
     p = ctx.params
     query = (p.get("query") or "").strip()
@@ -66,6 +72,8 @@ def run(ctx, a=None, b=None, c=None, d=None):
                              "view name")
         aliases[name] = path
 
+    # as they are before the query, so one replaced meanwhile is read again
+    note_reads(look(aliases.values()))
     con = duckdb.connect(":memory:")
     try:
         for name, df in connected.items():

@@ -675,8 +675,9 @@ class NodeGraphScene(QGraphicsScene, ContentFittedSceneRect):
                 if other is not item and other.isVisible()
                 and other.scene_rect().contains(rect)}
 
-    def _already_held(self) -> tuple:
-        """(node_ids, frame_ids) that some folded frame already stands for.
+    def _free_to_hold(self, frame_id: str) -> tuple:
+        """(node_ids, frame_ids) an open frame may hold directly, if they sit
+        inside it: whatever no folded frame already stands for.
 
         The rule this exists to enforce: **a node belongs to one frame
         directly**. If a folded frame wrote it down, it is that frame's, and
@@ -689,42 +690,61 @@ class NodeGraphScene(QGraphicsScene, ContentFittedSceneRect):
         record the same node, whichever one you open shows it while the other
         still believes it is holding it, and which of them owns it is decided
         by dictionary order. That is the "losing nodes" of nested frames.
+
+        A frame folded away inside another is the other way round. Its own
+        nodes are the ones the outer frame wrote down, so it may hold what
+        was folded away with it, and nothing that has been put since where
+        it used to stand. It is still asked, for the run flags it carries.
         """
-        held_nodes: set = set()
-        held_frames: set = set()
-        for frame in self.graph.frames.values():
-            if not frame.collapsed:
-                continue
-            held_nodes.update(frame.members)
-            held_frames.update(frame.member_frames)
-        return (held_nodes, held_frames)
+        # a model canvas folds nothing: what it holds is on its own canvas
+        folded = [frame for frame in self.graph.frames.values()
+                  if frame.collapsed and not frame.own_canvas]
+        around: set = set()
+        stack = [frame_id]
+        while stack:
+            inner = stack.pop()
+            for frame in folded:
+                if inner in frame.member_frames and frame.id not in around:
+                    around.add(frame.id)
+                    stack.append(frame.id)
+        # an outer frame writes down what its inner ones hold as well, so the
+        # one with the fewest frames in it is the one directly around this
+        lid = min((frame for frame in folded if frame_id in frame.member_frames),
+                  key=lambda frame: len(frame.member_frames), default=None)
+        nodes = set(self.node_items if lid is None else lid.members)
+        frames = set(self.frame_items if lid is None else lid.member_frames)
+        for frame in folded:
+            if frame.id not in around:
+                nodes.difference_update(frame.members)
+                frames.difference_update(frame.member_frames)
+        return (nodes, frames)
 
     def _frame_members(self, item) -> list:
         """Who a frame holds directly: what it wrote down if folded, whatever
         sits inside it if not. Not transitive — see frame_contents."""
         if item.collapsed:
             return list(item.frame.members)
-        held, _frames = self._already_held()
+        free, _frames = self._free_to_hold(item.frame.id)
         rect = item.scene_rect()
         # its own canvas only (G12): canvases share one coordinate space, so
         # without this a frame would hold nodes it has never been on a tab
         # with — and "Run frame" would run them
         canvas = getattr(item.frame, "canvas", "")
         return [nid for nid, node_item in self.node_items.items()
-                if nid not in held
+                if nid in free
                 and getattr(self.graph.nodes.get(nid), "canvas", "") == canvas
                 and rect.contains(node_item.sceneBoundingRect().center())]
 
     def _frame_member_frames(self, item) -> list:
         """The frames a frame holds directly. A frame already folded away
         inside another is that one's to carry, for the same reason."""
-        _nodes, held = self._already_held()
         if item.collapsed:
             return list(item.frame.member_frames)
+        _nodes, free = self._free_to_hold(item.frame.id)
         rect = item.scene_rect()
         canvas = getattr(item.frame, "canvas", "")     # its own canvas (G12)
         return [fid for fid, other in self.frame_items.items()
-                if other is not item and fid not in held
+                if other is not item and fid in free
                 and getattr(other.frame, "canvas", "") == canvas
                 and rect.contains(other.scene_rect())]
 
@@ -744,6 +764,10 @@ class NodeGraphScene(QGraphicsScene, ContentFittedSceneRect):
         the scene to nothing.
 
         If you carry the frame, you carry what is in it, wherever it reaches.
+
+        That is an answer about the canvas the frame sits on. What a frame
+        turned into a model canvas holds is on another one, where moving the
+        box must not move it: see frame_reach for that.
         """
         # dict rather than set throughout: the member list is the order the
         # indicators light up in on the folded box, so it has to be stable
@@ -761,6 +785,36 @@ class NodeGraphScene(QGraphicsScene, ContentFittedSceneRect):
             nodes.update({nid: None for nid in self._frame_members(nested)})
             queue.extend(self._frame_member_frames(nested))
         return (list(nodes), frames)
+
+    def frame_reach(self, item) -> list:
+        """The nodes this frame speaks for when it comes to running them.
+
+        What a drag of it carries, except that a model canvas (G13) speaks
+        for what is on its own canvas, and not for whatever its box happens
+        to be parked over. That goes for a box inside this frame, too.
+        """
+        nodes: dict = {}
+        seen: set = set()
+        queue: list = [item]
+        while queue:
+            current = queue.pop(0)
+            if current.frame.id in seen:
+                continue
+            seen.add(current.frame.id)
+            canvas = current.frame.own_canvas
+            if canvas:
+                nodes.update({nid: None for nid, node in self.graph.nodes.items()
+                              if node.canvas == canvas})
+                inside = [fid for fid, frame in self.graph.frames.items()
+                          if frame.canvas == canvas]
+            else:
+                held, inside = self.frame_contents(current)
+                nodes.update({nid: None for nid in held})
+            # an ordinary frame in there has had its say already
+            queue.extend(self.frame_items[fid] for fid in inside
+                         if fid in self.frame_items
+                         and self.graph.frames[fid].own_canvas)
+        return list(nodes)
 
     def frame_direct_members(self, frame_id: str) -> tuple:
         """(node_ids, frame_ids) this frame holds *directly* — one level, not
@@ -833,7 +887,7 @@ class NodeGraphScene(QGraphicsScene, ContentFittedSceneRect):
             if item is None:        # mirrored before the canvas caught up
                 ids = list(frame.members)
             else:
-                ids, _frames = self.frame_contents(item)
+                ids = self.frame_reach(item)
             out[frame_id] = [nid for nid in ids if nid in self.graph.nodes]
         return out
 
@@ -2182,6 +2236,13 @@ class NodeGraphScene(QGraphicsScene, ContentFittedSceneRect):
                 new = (old[0] + dx, old[1] + dy)
                 item.setPos(*new)
                 node_moves[node_id] = (old, new)
+            # The frames folded away in there go too. Left behind, one would
+            # open round an empty patch of canvas, and if it was switched off
+            # its nodes would run.
+            for inner in self._hidden_frames.get(frame_id, ()):
+                if inner not in frame_moves:
+                    x, y, *size = self.graph.frames[inner].rect
+                    frame_moves[inner] = (x + dx, y + dy, *size)
         shape_moves: dict = {}
         for shape_id, old in starts.get("shapes", {}).items():
             item = self.shape_items.get(shape_id)
@@ -2812,6 +2873,9 @@ class NodeGraphScene(QGraphicsScene, ContentFittedSceneRect):
             return False
         if not can_connect(src.spec.type, dst.spec.type):
             return False
+        if is_flow(dst.spec.name) \
+                and src.node_id in self.graph.order_sources(dst.node_id):
+            return False            # those two are in that order already
         # ignore the wire being dragged when checking cycles: it is already
         # disconnected conceptually, and re-plugging it can't add a cycle it
         # didn't already have unless endpoints changed (checked normally).

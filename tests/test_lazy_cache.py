@@ -7,22 +7,23 @@ exhausted the machine before Run had been pressed.
 
 So the contract is: opening reads the manifest and nothing else. Each node is
 cached-but-spilled, which is enough for it to count as clean, and its value is
-read back only when something actually asks for it. The invariant the engine
-leans on — "a node is clean iff its outputs are cached" — is preserved by
-making *cached* mean resident or restorable, never absent.
+read back only when something actually asks for it. What the engine takes for
+granted, that a cached result can be had, holds because *cached* means resident
+or restorable, never absent.
 
 None of this needs a large allocation to test. The decisive tests below
 monkeypatch the loader, so "was anything read?" is answerable exactly rather
 than by watching a memory figure.
 """
 import json
+import shutil
 
 import pandas as pd
 import pytest
 
 from flograph.core import Graph, NodeRegistry
 from flograph.engine import cache_persistence
-from flograph.engine.cache import OutputCache
+from flograph.engine.cache import OutputCache, Stored
 from flograph.engine.cache_persistence import (
     register_cache, resolve_entries, save_cache,
 )
@@ -196,6 +197,174 @@ class TestSavingASpilledCache:
         register_cache(graph, again, elsewhere)
         assert again.outputs_for(const.id) == {"value": "moved"}
 
+    def test_after_save_as_the_old_file_is_no_longer_needed(
+            self, registry, tmp_path):
+        graph, _const, path = saved_project(registry, tmp_path, value="moved")
+        fresh = OutputCache()
+        (node_id,) = register_cache(graph, fresh, path)
+        cache_persistence.write_project(
+            tmp_path / "copy.flograph",
+            cache_persistence.plan_project_save(graph, fresh), prev_path=path)
+        shutil.rmtree(cache_persistence._cache_dir_for(path))
+        assert fresh.outputs_for(node_id) == {"value": "moved"}
+
+    def test_a_file_saved_over_by_somebody_else_gives_nothing(
+            self, registry, tmp_path):
+        """Two windows on one project. The other one's number is not the
+        answer to this one's settings."""
+        graph, const, _path = saved_project(registry, tmp_path)
+        graph.mark_clean(const.id)
+        path = tmp_path / "shared.flograph"
+
+        def save(value):
+            cache = OutputCache()
+            cache.set(const.id, {"value": value}, wall_time=0.01)
+            cache_persistence.write_project(
+                path, cache_persistence.plan_project_save(graph, cache))
+        save("mine")
+        mine, untouched = OutputCache(), OutputCache()
+        register_cache(graph, mine, path)
+        register_cache(graph, untouched, path)
+        assert untouched.outputs_for(const.id) == {"value": "mine"}
+        save("theirs")
+        assert mine.outputs_for(const.id) == {}
+
+
+class TestAnAliasOutlivesItsSource:
+    """A check hands on the value it was given, so what it holds is another
+    name for the value above it. Then that is replaced, and the check refuses
+    the new one."""
+
+    def test_in_memory_it_keeps_its_own(self):
+        cache = OutputCache()
+        cache.set("sales", {"value": 3}, 0.1)
+        cache.set("checked", {"value": 3}, 0.1,
+                  alias_of="sales", alias_port="value")
+        cache.set("sales", {"value": -500}, 0.1)
+        assert cache.outputs_for("checked") == {"value": 3}
+        assert cache.get("checked").alias_of is None
+
+    @pytest.mark.parametrize("read_back", [False, True])
+    def test_on_disk_it_never_turns_into_the_new_one(self, read_back):
+        cache = OutputCache()
+        cache.set_loader(lambda _stored: {"value": 3})
+        cache.register_spilled("sales", "p", 0.1, port_names=("value",))
+        cache.register_spilled("checked", None, 0.1, port_names=("value",),
+                               alias_of="sales", alias_port="value")
+        if read_back:
+            cache.materialize("sales")
+        cache.set("sales", {"value": -500}, 0.1)
+        assert cache.outputs_for("checked") == {"value": 3}
+
+    @pytest.fixture
+    def split(self):
+        """A step with two results, on disk, and what hands them on: two
+        steps for the high one, the second with another below it, and one for
+        the low one."""
+        cache, read = OutputCache(), []
+
+        def load(entry):
+            read.append(entry.stored)
+            return entry.stored.pick({"high": 9, "low": 1})
+        cache.set_loader(load)
+        cache.register_spilled("split", "p", 0.1, 100, ("high", "low"),
+                               blob_id="first")
+        for node_id, source, port, size in (
+                ("a", "split", "high", 60), ("b", "split", "high", 60),
+                ("below b", "b", "value", 60), ("c", "split", "low", 40)):
+            cache.register_spilled(node_id, None, 0.1, size, ("value",),
+                                   alias_of=source, alias_port=port)
+        return cache, read
+
+    @pytest.mark.parametrize("goes", [
+        lambda cache, node_id: cache.evict(node_id),
+        lambda cache, node_id: cache.forget(node_id),
+        lambda cache, node_id: cache.set(node_id, {"high": -5, "low": -5}, 0)])
+    def test_on_disk_it_knows_where_its_value_is(self, split, goes):
+        cache, read = split
+        goes(cache, "split")
+        goes(cache, "b")
+        assert read == [], "nothing is read for it on the window's thread"
+        assert cache.spilled_bytes() == 100, "one high and one low"
+        assert cache.outputs_for("below b") == {"value": 9}
+        assert cache.outputs_for("a") == {"value": 9}
+        assert cache.outputs_for("c") == {"value": 1}
+        assert [(s.path, s.node_id, s.stamp, s.port) for s in read] == [
+            ("p", "split", "first", "high"), ("p", "split", "first", "low")]
+        goes(cache, "a")
+        goes(cache, "below b")
+        assert cache.peek("c") == {"value": 1}
+
+    def test_in_memory_the_value_is_counted_once_whoever_is_left(self, split):
+        cache, _read = split
+        for node_id in ("split", "a", "below b"):
+            cache.outputs_for(node_id)
+        assert cache.total_bytes() == 100
+        cache.evict("split")
+        assert cache.total_bytes() == 100
+        assert sorted(size for _, size in cache.heaviest(9)) == [40, 60]
+        cache.evict("b")
+        cache.evict("a")
+        assert cache.total_bytes() == 100
+        cache.evict("below b")
+        assert cache.total_bytes() == 40
+
+
+class TestAValueThatCannotBeRead:
+    @pytest.fixture
+    def cache(self):
+        cache = OutputCache()
+
+        def load(_entry):
+            raise OSError("the file has been renamed")
+        cache.set_loader(load)
+        cache.register_spilled("sales", "p", 0.1, port_names=("value",))
+        cache.register_spilled("dot", None, 0.1, port_names=("value",),
+                               alias_of="sales", alias_port="value")
+        cache.register_spilled("other", "p", 0.1, port_names=("value",))
+        return cache
+
+    def test_it_is_said_once_each_time_and_of_the_owner(self, cache):
+        said = []
+        cache.could_not_load.connect(said.append)
+        assert cache.outputs_for("dot") == {}
+        assert said == ["sales"]
+        assert cache.outputs_for("sales") == {}
+        assert said == ["sales", "sales"]
+        assert cache.outputs_for("nobody") == {}
+        cache.set("sales", {"value": 3}, 0.1)
+        assert cache.outputs_for("sales") == {"value": 3}
+        assert said == ["sales", "sales"]
+
+    def test_losing_it_loses_all_that_go_by_it_and_nothing_else(self, cache):
+        cache.set("shown", {"value": 3}, 0.1, alias_of="other",
+                  alias_port="value")
+        cache.could_not_load.connect(cache.lose)
+        assert cache.outputs_for("dot") == {}
+        assert not cache.has("dot") and not cache.has("sales")
+        assert cache.lose("other") == ["other"]
+        assert cache.outputs_for("shown") == {"value": 3}
+        assert cache.lose("shown") == [] == cache.lose("other")
+
+    def test_one_with_a_copy_of_its_own_is_read_from_that(self, cache):
+        """And if that cannot be read either, it is said of that one too."""
+        def load(entry):
+            if entry.stored.stamp != "good":
+                raise OSError("saved over since")
+            return {"value": 3}
+        cache.set_loader(load)
+        cache.register_spilled("dot 2", None, 0.1, port_names=("value",),
+                               alias_of="sales", alias_port="value")
+        cache.get("dot").stored = Stored("p", "dot", "good")
+        cache.get("dot 2").stored = Stored("p", "dot 2", "bad")
+        said = []
+        cache.could_not_load.connect(said.append)
+        cache.could_not_load.connect(cache.lose)
+        assert cache.outputs_for("dot 2") == {}
+        assert said == ["sales", "dot 2"]
+        assert cache.outputs_for("dot") == {"value": 3}
+        assert said == ["sales", "dot 2"] and not cache.has("dot 2")
+
 
 class TestManifestCompatibility:
     def test_schema_1_still_loads(self, registry, tmp_path):
@@ -346,6 +515,7 @@ def run(ctx, value):
         graph, source, double = self.build(tmp_path)
         cache = OutputCache()
         cache.set(source.id, {"value": 21}, wall_time=0.01)
+        graph.mark_clean(source.id)
         path = tmp_path / "proj.flograph"
         save_cache(graph, cache, path)
 
@@ -423,7 +593,7 @@ class TestAccounting:
 
     def test_becomes_held_once_loaded(self):
         cache = OutputCache()
-        cache.set_loader(lambda project, node_id: {"value": "x"})
+        cache.set_loader(lambda stored: {"value": "x"})
         cache.register_spilled("n1", "proj", wall_time=0.0, memory_bytes=1000)
         cache.materialize("n1")
         assert cache.spilled_bytes() == 0
@@ -580,6 +750,16 @@ class TestWarmEntries:
         # resident with nobody having called outputs_for / materialize
         assert engine.cache.get(dot.id).outputs == {"value": "v"}
         assert dot.id in notified, "the alias's own card was never notified"
+
+        # The same, and while the file is being read the owner gets another
+        # value. The alias holds the old one still, and its card is waiting.
+        engine = ExecutionEngine(graph)
+        register_cache(graph, engine.cache, path)
+        assert engine.warm_entries([dot.id]) is True
+        engine.cache.set(const.id, {"value": "new"}, wall_time=0.01)
+        qtbot.waitUntil(lambda: engine.cache.is_resident(dot.id),
+                        timeout=10000)
+        assert engine.cache.get(dot.id).outputs == {"value": "v"}
 
     def test_a_slicer_over_a_passthrough_can_answer_after_a_warm(
             self, qtbot, registry, tmp_path):

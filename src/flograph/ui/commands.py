@@ -12,7 +12,8 @@ from typing import Any, Optional
 from PySide6.QtGui import QUndoCommand
 
 from flograph.core import (
-    Connection, Frame, Graph, NodeInstance, NodeSpec, Page, Shape, Tile,
+    Connection, Frame, Graph, NodeInstance, NodeSpec, NodeStatus, Page, Shape,
+    Tile,
 )
 
 _ID_MOVE = 1001
@@ -85,6 +86,10 @@ class RemoveSelectionCommand(QUndoCommand):
         for node_id in self._node_ids:
             node, removed = self._graph.remove_node(node_id)
             self._nodes.append(node)
+            if node.status in (NodeStatus.QUEUED, NodeStatus.RUNNING):
+                # Out of the run it was waiting in, for good: brought back
+                # as it was, it would say "queued" with no run to start it.
+                node.status, node.progress = NodeStatus.IDLE, 0.0
             for conn in removed:
                 self._connections[conn.id] = conn
 

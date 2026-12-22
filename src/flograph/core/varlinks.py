@@ -328,8 +328,14 @@ def env_references(node) -> set[str]:
             if r.startswith(ENV_PREFIX)}
 
 
-def uses_env(node) -> bool:
-    return any(r.startswith(ENV_PREFIX) for r in references(node))
+def uses_env(node, passwords: bool = True) -> bool:
+    """Whether a setting reads the `.env` file. Without `passwords`, not
+    counting the ones that are typed into a password box."""
+    if passwords:
+        return any(r.startswith(ENV_PREFIX) for r in references(node))
+    hidden = {p.name for p in node.spec.params if p.type == "password"}
+    return any(env for name, text in _param_texts(node) if name not in hidden
+               for env, _name in PATTERN.findall(text))
 
 
 # ----------------------------------------------------------- substitution

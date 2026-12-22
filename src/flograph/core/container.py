@@ -76,8 +76,8 @@ class DamagedBlob(zipfile.BadZipFile):
 
 
 class FileInUse(PermissionError):
-    """A complete new file could not take the old one's place, because
-    another program has the old one open. The old file is untouched."""
+    """Another program has the project file open, so it could not be read, or
+    a complete new one could not take its place. The file is untouched."""
 
 
 def replace_file(tmp: str | Path, target: str | Path,
@@ -100,6 +100,25 @@ def replace_file(tmp: str | Path, target: str | Path,
                 raise FileInUse(exc.errno, exc.strerror, str(target)) from exc
         time.sleep(pause)
         pause = min(pause * 2, 0.5)
+
+
+def open_to_read(path: str | Path, patience: float = 0.05) -> IO[bytes]:
+    """Open a project file that a save may be replacing just now.
+
+    Windows refuses that while the new file takes the old one's place, for a
+    few milliseconds. Taken for an answer, it made a good result look lost,
+    and a whole file look as if it held none. The usual `patience` is short
+    enough for the GUI thread."""
+    deadline = time.monotonic() + patience
+    while True:
+        try:
+            return open(path, "rb")
+        except PermissionError as exc:
+            if not _READERS_BLOCK_SWAP:
+                raise
+            if time.monotonic() > deadline:
+                raise FileInUse(exc.errno, exc.strerror, str(path)) from exc
+        time.sleep(0.01)
 
 
 def flush_to_disk(path: str | Path) -> None:
@@ -144,7 +163,7 @@ def is_bundle(path: str | Path) -> bool:
     A missing or unreadable file is not a bundle — the caller falls through
     to the JSON path, which raises the error the user should see."""
     try:
-        with open(path, "rb") as fh:
+        with open_to_read(path) as fh:
             return fh.read(4) == ZIP_MAGIC
     except OSError:
         return False
@@ -161,7 +180,12 @@ class BundleReader:
     """
 
     def __init__(self, path: str | Path) -> None:
-        self._zip = zipfile.ZipFile(path, "r")
+        self._file = open_to_read(path)
+        try:
+            self._zip = zipfile.ZipFile(self._file)
+        except BaseException:
+            self._file.close()
+            raise
         self._names = set(self._zip.namelist())
 
     def __enter__(self) -> "BundleReader":
@@ -172,6 +196,7 @@ class BundleReader:
 
     def close(self) -> None:
         self._zip.close()
+        self._file.close()
 
     def has(self, member: str) -> bool:
         return member in self._names
@@ -301,8 +326,8 @@ class BundleWriter:
     def copy_blob(self, source: IO[bytes], node_id: str) -> int:
         """Stream an existing blob in unchanged. Returns bytes written, or
         -1 if the source turned out to be damaged, which a zip only finds at
-        the end of reading it. What went in by then is taken off the list
-        again, so the caller can write the result afresh, or leave it out:
+        the end of reading it. What went in by then is taken out again, so
+        the caller can write the result afresh, or leave it out:
         one bad result must not be what stops a whole project saving."""
         assert self._zip is not None
         written = 0
@@ -315,11 +340,28 @@ class BundleWriter:
                     dst.write(chunk)
                     written += len(chunk)
         except (zipfile.BadZipFile, zlib.error, EOFError):
-            info = self._zip.NameToInfo.pop(blob_member(node_id), None)
-            if info is not None:
-                self._zip.filelist.remove(info)
+            self.drop_blob(node_id)
             return -1
         return written
+
+    def drop_blob(self, node_id: str) -> None:
+        """Take the blob just written out again, bytes and all.
+
+        Off the zip's list alone would leave them lying in the file for
+        anyone who looks, and one reason to drop a blob is that it holds a
+        password. Only for the last one written: the file is cut off where
+        it began.
+        """
+        assert self._zip is not None
+        info = self._zip.NameToInfo.get(blob_member(node_id))
+        if info is None:
+            return
+        assert self._zip.filelist[-1] is info
+        del self._zip.NameToInfo[blob_member(node_id)]
+        self._zip.filelist.pop()
+        self._zip.fp.seek(info.header_offset)
+        self._zip.fp.truncate()
+        self._zip.start_dir = info.header_offset
 
     def commit(self) -> None:
         """Mark the archive complete. Without this the ``.tmp`` is discarded
@@ -361,7 +403,7 @@ def read_blob(path: str | Path, node_id: str) -> bytes:
     DamagedBlob when that one result is damaged, and zipfile.BadZipFile when
     the bundle will not open at all."""
     path = str(path)
-    with open(path, "rb") as fh:
+    with open_to_read(path) as fh:
         info = _index_of(path, fh).get(blob_member(node_id))
         if info is None:
             raise FileNotFoundError(blob_member(node_id))

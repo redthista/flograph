@@ -239,6 +239,19 @@ class TestDragging:
         assert graph.order_sources(b.id) == [a.id]
 
 
+    def test_the_same_one_twice_is_not_taken(self, env):
+        """The graph refuses it, and an undo step that raises takes the undo
+        list down with it."""
+        graph, stack, scene, a, b = env
+        out, into = flow_pins(scene, a.id)[0], flow_pins(scene, b.id)[1]
+        for _time in range(2):
+            scene.begin_wire_drag(out)
+            scene.finish_wire_drag(into.scenePos())
+        assert len(graph.connections) == 1 and stack.count() == 1
+        stack.undo()
+        assert not graph.connections
+
+
 class TestTheWire:
     def test_it_is_drawn_as_an_upward_arc(self, env):
         graph, _stack, scene, a, b = env

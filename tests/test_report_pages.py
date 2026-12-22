@@ -38,6 +38,7 @@ def env(registry):
         node = graph.add_node(registry.instantiate("flograph.util.constant"))
         graph.set_label(node.id, label)
         cache.set(node.id, {"value": value}, 0.0)
+        graph.mark_clean(node.id)
         return node
 
     add("Sales", pd.DataFrame({"region": ["North", "South"],
@@ -748,6 +749,7 @@ class TestDuplicateLabels:
                 registry.instantiate("flograph.util.constant"))
             graph.set_label(node.id, "Sales")
             cache.set(node.id, {"value": 1}, 0.0)
+            graph.mark_clean(node.id)
         return graph, cache
 
     def test_it_refuses_to_guess(self, env):

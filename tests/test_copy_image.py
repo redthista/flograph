@@ -131,6 +131,19 @@ class TestNodeMenu:
         window.graph.add_node(node)
         assert window._node_picture(node.id) is None
 
+    def test_an_out_of_date_chart_is_copied_with_a_word(self, window):
+        """On the clipboard it has left the light that says so behind."""
+        node = window.registry.instantiate(
+            "flograph.viz.show_plot", pos=(0, 0))
+        window.graph.add_node(node)
+        window.engine.cache.set(node.id, {"figure": _figure()}, 0.1)
+        window.graph.mark_clean(node.id)
+        window._copy_node_picture(node.id)
+        assert window.status_message() == "Copied the image"
+        window.engine.refresh([node.id])
+        window._copy_node_picture(node.id)
+        assert "out of date" in window.status_message()
+
 
 class TestDashboardTile:
     def test_an_image_tile_offers_its_picture(self, window, png_file):

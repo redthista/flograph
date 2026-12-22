@@ -67,6 +67,46 @@ data ([[Dashboards and Reports|cards]]) keep their own size.
   **selection** — run, freeze, bypass, lock, deactivate, *Run only when
   asked*, appearance, add to a page — one undo step each.
 
+### What Run does
+
+**Run All** brings the whole flow up to date and runs only what needs it: a
+node you changed, everything below it, and a node whose **file has changed**.
+Each time you press Run, flograph looks at the files and folders your nodes
+read. One that was replaced, or a folder with a file added, edited or taken
+away, is read again, and what is below it follows.
+
+- **Nothing to do?** The line at the bottom says so: *Everything is up to
+  date. Sources last read 09:12.*
+- **A file that isn't there** doesn't stop the run. The node keeps its last
+  result, and the line at the bottom names it.
+- **A refresh that fails** leaves the last results on show, marked as out of
+  date, until a later run replaces them, and the line at the bottom says what
+  could not be read. That is still so after saving and reopening the project.
+  On the canvas the mark is a **hollow green** light, on the minimap a green
+  outline, on a dashboard the word STALE, and in a report a note beside the
+  figure saying when it is from.
+- **A moved slider or slicer** runs what it feeds by itself, on the data the
+  last Run read. It doesn't go looking for new files. If a source could not
+  be read, a control works on the last data that was, and the result is
+  marked as out of date. Moved while the flow is running, it isn't lost: the
+  nodes that had already used the old setting run again.
+- **A node that runs every time**, such as **Watch Folder**, looks once in
+  each run. A file that lands after it has looked waits for the next Run.
+- **Any other setting** you change marks its node, and everything below it, as
+  out of date. They wait for the next Run, also when you change it while the
+  flow is running.
+- On a slow network drive the line says *Checking source files…* and the
+  window stays usable. **Stop** calls it off.
+
+flograph can't tell that a **database** or a **web address** has something
+new, or a file whose path is written inside a node's code or a **DuckDB SQL**
+query. Reset the node (**Reset Selected Caches**) to ask it again. A query that
+takes its password from **Secrets** is never saved, so it runs again, with
+everything below it, the first time you press Run after opening the project.
+
+A slow or paid-for step doesn't have to follow every change above it: see
+**Freeze** and **Run only when asked** below.
+
 ### Skipping a node for a while
 
 Four right-click switches take a node out of the normal run. A node is in
@@ -79,9 +119,11 @@ one of them at a time: picking one clears the other three.
 | **Run only when asked** | runs only when you run it | run on its last result |
 | **Bypass** (**Ctrl+B**) | doesn't run | run on its *inputs*, as if it weren't there |
 
-**Freeze** keeps its last result even if its inputs change. An affected pin
-is flagged as stale, including when you swap input wires or choose another
-output from the same source. Unfreeze and run the node to refresh it.
+**Freeze** keeps its last result even if its inputs change. The pin then
+turns **amber**, including when you swap input wires or choose another output
+from the same source, and stays amber after saving and reopening. The line at
+the bottom says so when you press Run. Unfreeze and run the node to refresh
+it.
 
 **Bypass** keeps the node's wires and settings and hands each input straight
 on to an output: the one with the same name, or else the first of the same
@@ -170,6 +212,10 @@ node's name in the Log to jump to that node.
 **Ctrl+G** wraps the selection in a comment frame. Drag a frame by its
 **title bar** and its contents come with it. Frames can also gate execution
 (*run only when asked*, *run on its own*) from their right-click menu.
+
+What is inside a frame that is switched off, or runs only when asked, is saved
+with the project, so [[Running Headless|`flograph run`]] holds back the same
+steps as the app.
 
 ## More canvas tabs
 

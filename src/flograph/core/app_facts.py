@@ -65,6 +65,9 @@ class AppState:
     file_path: str = ""
     running: bool = False
     last_run: Optional[LastRun] = None
+    #: Whether a node runs only when asked. The frame it sits in may say so
+    #: for it, and what a frame holds is the canvas's to know.
+    held: Optional[Callable[[str], bool]] = None
 
 
 _providers: "weakref.WeakKeyDictionary" = weakref.WeakKeyDictionary()
@@ -116,7 +119,7 @@ def status(graph, state: Optional[AppState] = None,
         return Status("never", UNKNOWN)
     state = state or AppState()
     run = state.last_run
-    when = f"last run {_clock(run.finished, now)}" if run else ""
+    when = f"last run {clock(run.finished, now)}" if run else ""
     if state.running:
         return Status("running", "Running…")
     failed = _failed(graph)
@@ -151,13 +154,49 @@ def _runnable(graph) -> list:
             if getattr(node, "active", True) and node.spec.outputs]
 
 
+def _status(node) -> str:
+    return getattr(node.status, "value", node.status)
+
+
+def failed(node) -> bool:
+    return _status(node) == "error"
+
+
 def _out_of_date(graph) -> int:
-    return sum(1 for node in _runnable(graph) if node.dirty)
+    # a frozen node with a result is on the one it was told to keep, and a
+    # report shows that without a word (ui.report.render)
+    return sum(1 for node in _runnable(graph) if node.dirty
+               and not (node.frozen and _status(node) == "done"))
 
 
 def _failed(graph) -> int:
-    return sum(1 for node in _nodes(graph)
-               if getattr(node.status, "value", node.status) == "error")
+    return sum(1 for node in _nodes(graph) if failed(node))
+
+
+def held(graph, node) -> bool:
+    """Whether this node runs only when asked: its last result stays on show
+    by choice, however old it is."""
+    ask = state_for(graph).held
+    return bool(ask(node.id) if ask is not None else node.manual)
+
+
+def result_from(graph, cache, node) -> Optional[float]:
+    """When an out-of-date node's result is from: the oldest of it and the
+    out-of-date results it was made from. A total worked out this minute from
+    rows read yesterday is yesterday's total."""
+    times, seen, stack = [], {node.id}, [node.id]
+    while stack:
+        node_id = stack.pop()
+        entry = cache.get(node_id) if cache is not None else None
+        if entry is not None:
+            times.append(entry.timestamp)
+        for above in (graph.predecessors(node_id) if graph is not None
+                      else ()):
+            source = graph.nodes[above]
+            if above not in seen and source.dirty and not source.frozen:
+                seen.add(above)
+                stack.append(above)
+    return min(times, default=None)
 
 
 # ------------------------------------------------------------- the values
@@ -178,7 +217,7 @@ def value(name: str, graph, state: Optional[AppState] = None,
     if name == "time":
         return datetime.fromtimestamp(now).strftime("%H:%M")
     if name == "last_run":
-        return _clock(run.finished, now) if run else "not run yet"
+        return clock(run.finished, now) if run else "not run yet"
     if name == "run_time":
         return duration(run.seconds) if run else UNKNOWN
     if name == "run_result":
@@ -202,7 +241,7 @@ def value(name: str, graph, state: Optional[AppState] = None,
         return file_size(size) if size is not None else UNKNOWN
     if name == "saved":
         saved = _stat(path, "st_mtime")
-        return _clock(saved, now) if saved is not None else "not saved yet"
+        return clock(saved, now) if saved is not None else "not saved yet"
     if name == "memory":
         rss = _rss()
         return file_size(rss) if rss else UNKNOWN
@@ -229,13 +268,21 @@ def _rss() -> Optional[int]:
         return None
 
 
-def _clock(stamp: float, now: Optional[float] = None) -> str:
+def clock(stamp: float, now: Optional[float] = None) -> str:
     """10:42 today, `4 Oct 10:42` another day, with the year if not this
     one."""
     when = datetime.fromtimestamp(stamp)
     today = datetime.fromtimestamp(time.time() if now is None else now)
     if when.date() == today.date():
         return when.strftime("%H:%M")
+    return dated(stamp, now)
+
+
+def dated(stamp: float, now: Optional[float] = None) -> str:
+    """`4 Oct 10:42`, today too: for words that go into a file, which may be
+    read on another day."""
+    when = datetime.fromtimestamp(stamp)
+    today = datetime.fromtimestamp(time.time() if now is None else now)
     if when.year == today.year:
         return f"{when.day} {when.strftime('%b %H:%M')}"
     return f"{when.day} {when.strftime('%b %Y %H:%M')}"

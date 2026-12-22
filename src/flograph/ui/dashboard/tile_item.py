@@ -1470,17 +1470,22 @@ class TileItem(QGraphicsObject):
     # ------------------------------------------------------------- painting
 
     def _is_stale(self) -> bool:
-        """Dirty node while the tile still shows the previous output — the
-        engine evicts the cache on dirtying, but our content widgets hold
-        the last-rendered data by reference until the next run."""
+        """Dirty node while the tile still shows the previous output: an
+        edit evicts it from the cache, but our content widgets hold the
+        last-rendered data by reference until the next run, and a refresh
+        that could not be done leaves it there to go on with."""
         node = self._node()
-        # a Table node tile shows the cells the user is typing, and a
-        # control tile shows the value being set — both are input, not a
-        # rendered output, so "STALE" would be wrong on either
+        # a control tile shows the value being set, and a Table node tile
+        # the cells the user is typing — both are input, not a rendered
+        # output, so "STALE" would be wrong on either. Not on a Table with a
+        # wire into it, which shows what came down the wire.
         # an image tile draws the node's own source, not a computed output,
         # so a dirty node does not make the picture out of date either
         if node is None or not node.dirty \
-                or self._kind() in ("button", "sheet", "control", "image", "pdf"):
+                or self._kind() in ("button", "control", "image", "pdf"):
+            return False
+        if self._kind() == "sheet" and self._graph.input_connection(
+                node.id, "table") is None:
             return False
         if self._kind() == "kpi":  # painted, not widget-backed
             return self._kpi_has_value

@@ -48,6 +48,26 @@ class TestModel:
         loaded = graph_from_dict(graph_to_dict(graph), registry)
         assert loaded.frames["f1"].collapsed is True
 
+    def test_what_a_save_writes_down_follows_the_canvas(self, env, registry):
+        """Which nodes a flagged frame reaches is geometry, and nested frames
+        count. `flograph run` has only the file to go by."""
+        graph, _stack, scene = env
+        inside, nested, outside = (
+            graph.add_node(registry.instantiate("flograph.util.constant", pos))
+            for pos in ((40, 60), (440, 100), (2000, 0)))
+        graph.add_frame(Frame(id="outer", title="Outer", active=False,
+                              rect=(0, 0, 1000, 600)))
+        graph.add_frame(Frame(id="inner", title="Inner",
+                              rect=(400, 40, 500, 500)))
+        for fold in (False, True):
+            graph.frame_holds = scene.flagged_frame_members()
+            restored = graph_from_dict(graph_to_dict(graph), registry)
+            assert set(restored.frame_holds) == {"outer"}
+            assert set(restored.frame_holds["outer"]) == {inside.id, nested.id}
+            assert outside.id not in restored.frame_holds["outer"]
+            if not fold:
+                collapse(scene, "inner")
+
     def test_old_files_without_the_key_load_expanded(self, registry):
         graph = Graph()
         graph.add_frame(Frame(id="f1", title="Stage"))
@@ -2281,6 +2301,69 @@ class TestANodeBelongsToOneFrame:
         direct = scene._frame_member_frames(scene.frame_items["third"])
         assert "inner" not in direct
         assert "owner" in direct
+
+    def _folded_inside_another(self, env, registry):
+        """An open frame, switched off, folded away inside a second one that
+        is folded away inside a third."""
+        graph, stack, scene = env
+        graph.add_frame(Frame(id="off", active=False,
+                              rect=(100, 100, 300, 200)))
+        script_node(graph, registry, "inside", (140.0, 150.0))
+        graph.add_frame(Frame(id="middle", rect=(80, 80, 700, 300)))
+        script_node(graph, registry, "beside", (500.0, 150.0))
+        graph.add_frame(Frame(id="outer", rect=(40, 40, 1400, 500)))
+        script_node(graph, registry, "far", (1000.0, 150.0))
+        return graph, stack, scene
+
+    def test_a_flagged_one_keeps_its_nodes_when_it_is_folded_away(
+            self, env, registry):
+        """The outer frame writes them down as well, and the flag must not
+        let go of them for that: they would run."""
+        graph, stack, scene = self._folded_inside_another(env, registry)
+        for frame_id in ("middle", "outer"):
+            assert scene.flagged_frame_members() == {"off": ["inside"]}
+            collapse(scene, frame_id)
+        assert scene.flagged_frame_members() == {"off": ["inside"]}
+        assert scene.node_items["inside"].opacity() < 1.0
+        graph.set_frame_run_flag("outer", "manual", True)
+        members = scene.flagged_frame_members()
+        assert members["off"] == ["inside"]
+        assert set(members["outer"]) == {"inside", "beside", "far"}
+        for frame_id in ("outer", "middle"):
+            expand(scene, frame_id)
+            assert scene.flagged_frame_members()["off"] == ["inside"]
+
+    def test_nothing_put_where_it_stood_becomes_its_own(self, env, registry):
+        """Its rectangle is still recorded where it was, and that part of the
+        canvas is empty to look at."""
+        graph, stack, scene = self._folded_inside_another(env, registry)
+        collapse(scene, "outer")
+        script_node(graph, registry, "newcomer", (250.0, 160.0))
+        assert scene.flagged_frame_members() == {"off": ["inside"]}
+        carried, frames = scene.frame_items["outer"].carried_items()
+        assert {item.node.id for item, _off in carried} == {
+            "inside", "beside", "far"}
+        assert {item.frame.id for item, _off in frames} == {"off", "middle"}
+
+        before = {n: node.pos for n, node in graph.nodes.items()}
+        rects = {f: frame.rect for f, frame in graph.frames.items()}
+        outer = scene.frame_items["outer"]
+        start = outer.pos()
+        outer.setSelected(True)
+        starts = scene.begin_group_drag()
+        outer.setPos(start + QPointF(200.0, 100.0))
+        by = outer.pos() - start
+        scene.commit_group_move(starts)
+        assert graph.nodes["newcomer"].pos == before["newcomer"]
+        for node_id in ("inside", "beside", "far"):
+            x, y = before[node_id]
+            assert graph.nodes[node_id].pos == (x + by.x(), y + by.y())
+        for frame_id, (x, y, *_size) in rects.items():
+            assert graph.frames[frame_id].rect[:2] == (x + by.x(), y + by.y())
+        assert scene.flagged_frame_members() == {"off": ["inside"]}
+        stack.undo()
+        assert {n: node.pos for n, node in graph.nodes.items()} == before
+        assert {f: fr.rect for f, fr in graph.frames.items()} == rects
 
     def test_everything_comes_back_when_it_is_all_opened(self, env, registry):
         """The end-to-end version: whatever the sequence, opening every frame

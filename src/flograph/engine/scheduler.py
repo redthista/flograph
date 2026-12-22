@@ -16,10 +16,12 @@ from __future__ import annotations
 import operator
 import os
 import sys
+import threading
 import time
 from collections import deque
+from contextlib import contextmanager
 from dataclasses import dataclass, field
-from typing import Iterable, Optional
+from typing import Callable, Iterable, Optional
 
 from PySide6.QtCore import QObject, QThreadPool, QTimer, Signal
 
@@ -31,7 +33,8 @@ from flograph.core.drop_output import readers
 from flograph.core.links import from_problem
 from flograph.core.node import NodeInstance, NodeStatus
 from flograph.core.reportlinks import is_reader, report_problem, saves_anyway
-from flograph.core.varlinks import VariableError, var_problem
+from flograph.core.varlinks import VariableError, uses_env, var_problem
+from flograph import sources
 
 from . import pressure, varsubst
 from .cache import OutputCache
@@ -64,6 +67,18 @@ PRESSURE_POLL_MS = 1000
 def default_workers() -> int:
     """How many nodes run at once when nobody has said."""
     return max(1, min(os.cpu_count() or 1, MAX_AUTO_WORKERS))
+
+
+# How long pressing Run waits, on the spot, for the look at the source files
+# (see _FileCheck). Local files answer in well under this, so a run starts as
+# it always did; a network drive that has gone away can take half a minute,
+# and that wait must not be the window's. The test suite raises it, so that a
+# busy machine cannot turn "at once" into "in a moment".
+CHECK_PATIENCE_S = float(os.environ.get("FLOGRAPH_CHECK_PATIENCE", "0.05"))
+
+
+# How many files that look asks the disk about at a time.
+LOOK_AT_ONCE = 8
 
 
 def _memory_adapt_default() -> bool:
@@ -108,11 +123,168 @@ class _InFlight:
     # (see _input_token) tells it from a node that wrote into that input.
     handed_in: dict[int, tuple[str, str, object]] = field(default_factory=dict)
     run: Optional[NodeRun] = None
-    # The params this node was dispatched with. Compared against the node's
-    # own when it finishes: a slicer ticked or a slider dragged *while it
-    # was running* means the result coming back answers a question nobody
-    # is asking any more. See _on_node_finished.
-    params: dict = field(default_factory=dict)
+    # NodeInstance.changes as it was dispatched. Compared with the node's own
+    # when it finishes: a slicer ticked or a slider dragged *while it was
+    # running*, here or anywhere above, means the result coming back answers
+    # a question nobody is asking any more. See _answered_the_question.
+    changes: int = 0
+    # What the run is reading from disk, filled in on the worker thread.
+    reading: "Optional[sources.Reading]" = None
+    # A Table's: how many of its columns come in by its wire. Kept with the
+    # result, for a grid that must show it again with nothing above it to ask
+    # (introspect.linked_table_source).
+    wired_columns: int = 0
+
+
+@dataclass
+class SourceCheck:
+    """What a look at the source files found before a run."""
+    #: nodes whose files are not what they read last time
+    changed: list[str] = field(default_factory=list)
+    #: those of them whose files are the same, and only the date is not
+    dated: list[str] = field(default_factory=list)
+    #: (node id, path) for a file that is not there; the last result stands
+    missing: list[tuple[str, str]] = field(default_factory=list)
+    #: records for results saved before nodes kept one, to go on with
+    adopted: dict[str, dict] = field(default_factory=dict)
+
+
+@dataclass
+class NothingToRun:
+    """Run was pressed and there was nothing to do. Why, for the status line.
+
+    Silence here was read as "it ran" (flograph issue #144).
+    """
+    #: nothing the run covers is waiting to be run
+    up_to_date: bool = True
+    #: what it was aimed at, by name; empty for the whole flow
+    aimed: list[str] = field(default_factory=list)
+    #: The nodes in it that a run leaves alone, whether or not they have work
+    #: to do: whoever is told "up to date" ought to know what was not asked.
+    switched_off: int = 0
+    waiting_to_be_asked: int = 0
+    #: proposed by the Flo Assistant, and neither kept nor discarded yet
+    proposed: int = 0
+    #: frozen on a result its settings or inputs have moved on from
+    frozen_behind: int = 0
+    #: nodes with work to do that sat it out for what is above them
+    below: int = 0
+    #: when the oldest of the sources was read, as a clock time
+    last_read: Optional[float] = None
+    missing: list[tuple[str, str]] = field(default_factory=list)
+
+
+class _FileCheck:
+    """One look at the files behind some nodes' results, on a thread of its
+    own.
+
+    A plain daemon thread rather than a job in the pool: a stat on a drive
+    that is not answering cannot be interrupted, and in the pool it would
+    hold up closing the app for as long as the drive took. `notify` is only
+    called if whoever asked has stopped waiting.
+    """
+
+    def __init__(self, request: tuple, ask: list, notify) -> None:
+        self.request = request
+        #: runs asked for while this look was going on
+        self.queued: list[tuple] = []
+        self.result = SourceCheck()
+        self.late = False
+        self._ask = ask
+        self._notify = notify
+        self._lock = threading.Lock()
+        self._done = threading.Event()
+
+    def start(self) -> None:
+        threading.Thread(target=self._look, daemon=True,
+                         name="flograph-source-check").start()
+
+    def settle(self, patience: float) -> bool:
+        """Wait up to `patience`. False means `notify` will be called."""
+        if self._done.wait(patience):
+            return True
+        with self._lock:
+            if self._done.is_set():
+                return True
+            self.late = True
+        return False
+
+    def _look(self) -> None:
+        memo: dict = {}
+        self._look_ahead(memo)
+        found = self.result
+        for node_id, node, record, ran, wired in self._ask:
+            try:
+                if record is None:
+                    state, adopt = sources.from_before(node, ran, memo, wired)
+                    missing = (_paths_of(node) if state == sources.MISSING
+                               else [])
+                    # not a missing one: with nothing written down, it would
+                    # never be looked for again
+                    if state == sources.SAME:
+                        found.adopted[node_id] = adopt
+                else:
+                    state, missing = sources.compare(record, memo)
+                dated = (state == sources.CHANGED and record is not None
+                         and sources.only_the_date(record, memo))
+            except Exception:
+                # Could not tell. Running it again is the safe answer, and
+                # the node itself will say what is wrong with the file.
+                state, missing, dated = sources.CHANGED, [], False
+            if state == sources.CHANGED:
+                found.changed.append(node_id)
+                if dated:
+                    found.dated.append(node_id)
+            else:
+                found.missing.extend((node_id, path) for path in missing)
+        with self._lock:
+            self._done.set()
+            late = self.late
+        if late:
+            try:
+                self._notify(self)
+            except RuntimeError:
+                pass        # the engine went away while the drive slept
+
+
+    def _look_ahead(self, memo: dict) -> None:
+        """Ask the disk about several files at a time, into `memo`.
+
+        A drive that takes a second to answer takes it for each file, and a
+        flow can read dozens. Each file once, however many nodes read it.
+        """
+        asks: dict = {}
+        for _node_id, _node, record, _ran, _wired in self._ask:
+            for read in (record or {}).get("reads", ()):
+                asks.setdefault(repr(sorted(
+                    (k, v) for k, v in read.items() if k != "sig")), read)
+        if len(asks) < 2:
+            return
+        waiting = deque(asks.values())
+
+        def work() -> None:
+            while True:
+                try:
+                    read = waiting.popleft()
+                except IndexError:
+                    return
+                try:
+                    sources.state(read, memo)
+                except Exception:
+                    pass        # asked again, and dealt with, one at a time
+
+        threads = [threading.Thread(target=work, daemon=True,
+                                    name="flograph-source-check")
+                   for _ in range(min(LOOK_AT_ONCE, len(asks)) - 1)]
+        for thread in threads:
+            thread.start()
+        work()
+        for thread in threads:
+            thread.join()
+
+
+def _paths_of(node) -> list[str]:
+    return [read["path"] for read in sources.planned(node, node.params, {})]
 
 
 # Values a node cannot change in place at all, so there is nothing to guard.
@@ -137,7 +309,8 @@ def _read_only_view(value, _nested: bool = False):
     - pandas: a copy-on-write shallow copy. It shares every block with the
       original (fifty of them over a 16 MB frame cost 0.09 MB), and the first
       write through it copies only the block being touched. Free, and silent
-      — writing to a frame input just works.
+      — writing to a frame input just works. pandas 2 has to be told to
+      (worker.guard_tables).
     - list, dict, set, bytearray: the container itself is rebuilt, so append,
       pop, sort, `d[k] = v` and friends land on the node's own copy. The
       items inside are the same objects, not copies; rebuilding those too
@@ -366,12 +539,60 @@ class RunFlags:
         return bool(node and node.manual) or node_id in self.held
 
 
+def runs_every_time(node: NodeInstance) -> bool:
+    """Whether this node is to run on every Run, changed or not: its script
+    says so, or it offers an "always run" tick box and that is ticked (Run
+    Flow's "Always run child")."""
+    if node.spec.always_run:
+        return True
+    box = node.spec.param("always_run")
+    return (box is not None and box.type == "bool"
+            and bool(node.params.get("always_run")))
+
+
+# Builtins that give the same answer whenever they are asked, so running one
+# only because its result could not be saved is no reason to run what is below
+# it. LLM Config above all: with its key in the .env file it is never saved, so
+# it runs on the first Run after every open, and what hangs below it is paid
+# for by the call. See ExecutionEngine._out_of_step.
+_SAME_EVERY_TIME = ("flograph.ai.llm_config", "flograph.input.",
+                    "flograph.io.table", "flograph.transform.",
+                    "flograph.util.", "flograph.viz.")
+
+
+def _same_every_time(node: NodeInstance) -> bool:
+    """See `_SAME_EVERY_TIME`. Not once its code has been edited, which can
+    ask anything of anybody, nor when an `${env:...}` is part of its answer.
+    One in a password box is a way in, and not what is found there."""
+    return (node.type_id.startswith(_SAME_EVERY_TIME)
+            and not node.code_override
+            and not uses_env(node, passwords=False))
+
+
+def _closure(graph: Graph, targets: Iterable[str]) -> set:
+    """The targets and everything above them."""
+    seen = {t for t in targets if t in graph.nodes}
+    stack = list(seen)
+    while stack:
+        for above in graph.predecessors(stack.pop()):
+            if above not in seen:
+                seen.add(above)
+                stack.append(above)
+    return seen
+
+
 def touch_always_run(graph: Graph, targets: Iterable[str],
                      cache: "Optional[OutputCache]" = None,
                      asked: "Optional[Iterable[str]]" = None,
-                     flags: "Optional[RunFlags]" = None) -> list[str]:
-    """Dirty each `NODE["always_run"]` node this run would reach, so it and
-    everything below it run again. Returns the ids it dirtied.
+                     flags: "Optional[RunFlags]" = None,
+                     but: "Iterable[str]" = (),
+                     mark: "Optional[Callable[[str], None]]" = None
+                     ) -> list[str]:
+    """Dirty each node this run would reach that is to run every time (see
+    `runs_every_time`), so it and everything below it run again. Returns the
+    ids it dirtied. `but` names nodes to leave: the ones that have had their
+    turn already in a run that is being added to. `mark` is what to dirty one
+    with, `graph.mark_dirty` unless the caller has its own.
 
     Such a node reads something outside the flow -- a folder on disk -- so
     nothing in the graph can say it changed, and a clean one would otherwise
@@ -384,13 +605,12 @@ def touch_always_run(graph: Graph, targets: Iterable[str],
     """
     flags = flags if flags is not None else RunFlags(graph)
     aimed = _aimed_at(targets, asked)
-    wanted = set(targets)
-    for target in list(wanted):
-        wanted |= graph.upstream(target)
+    wanted = graph.with_upstream(targets)
     touched = []
     for node_id in graph.topo_order():
         node = graph.nodes[node_id]
-        if node_id not in wanted or not node.spec.always_run or node.dirty:
+        if (node_id not in wanted or node.dirty or node_id in but
+                or not runs_every_time(node)):
             continue
         if not flags.active(node_id) or node.bypassed:
             continue
@@ -398,9 +618,38 @@ def touch_always_run(graph: Graph, targets: Iterable[str],
             continue
         if node.frozen and cache is not None and cache.has(node_id):
             continue
-        graph.mark_dirty(node_id)
+        (mark or graph.mark_dirty)(node_id)
         touched.append(node_id)
     return touched
+
+
+def taken_along(graph: Graph, node_id: str, cache: "Optional[OutputCache]",
+                aimed: set, flags: RunFlags) -> set:
+    """A node waiting to be asked that has nothing to serve, and what can't
+    run without it.
+
+    That is everything below it, up to any node that answers with a result
+    it already has: up to date, frozen, or waiting to be asked itself. A held
+    frame is where that shows. Its first step reads a password, so its result
+    is never saved, while its last step's is, and that last one is all the
+    rest of the flow needs.
+    """
+    taken = {node_id}
+    stack = [node_id]
+    while stack:
+        for below in graph.successors(stack.pop()):
+            if below in taken:
+                continue
+            node = graph.nodes[below]
+            if (cache is not None and cache.has(below)
+                    and flags.active(below)
+                    and (not node.dirty or not node.bypassed
+                         and (node.frozen or (flags.manual(below)
+                                              and below not in aimed)))):
+                continue
+            taken.add(below)
+            stack.append(below)
+    return taken
 
 
 def build_plan(graph: Graph, targets: Iterable[str],
@@ -419,9 +668,7 @@ def build_plan(graph: Graph, targets: Iterable[str],
     """
     flags = flags if flags is not None else RunFlags(graph)
     aimed = _aimed_at(targets, asked)
-    wanted = set(targets)
-    for target in list(wanted):
-        wanted |= graph.upstream(target)
+    wanted = graph.with_upstream(targets)
     # A deactivated node never runs, and nor does anything that would have
     # consumed its output. Dropping the descendants here rather than letting
     # them start and fail matters: they would each report a missing upstream
@@ -448,7 +695,7 @@ def build_plan(graph: Graph, targets: Iterable[str],
             if cache is not None and cache.has(node_id):
                 wanted.discard(node_id)
             else:
-                wanted -= {node_id} | graph.downstream(node_id)
+                wanted -= taken_along(graph, node_id, cache, aimed, flags)
         elif node.frozen and cache is not None and cache.has(node_id):
             # The opposite of deactivating: the node itself is skipped but
             # everything below it stays, running off the value it is
@@ -493,6 +740,29 @@ def _with_released(graph: Graph, order: list[str], plan: list[str],
     return [nid for nid in order if nid in needed]
 
 
+def _held_back(graph: Graph, cache: "Optional[OutputCache]", aimed: set,
+               flags: RunFlags) -> tuple[set, set]:
+    """`(blocked, held)`: the nodes a run leaves out because one is switched
+    off, and because one is waiting to be asked. Each with what goes with it.
+    """
+    blocked: set = set()
+    held: set = set()
+    for node_id, node in graph.nodes.items():
+        if not flags.active(node_id):
+            blocked |= {node_id} | graph.downstream(node_id)
+        elif node.bypassed:
+            pass        # see build_plan: a bypassed node is never held
+        elif flags.manual(node_id) and node_id not in aimed:
+            # The same split build_plan makes: a manual node with nothing to
+            # serve takes its branch with it, and those descendants were
+            # left out on its authority, not their own.
+            if cache is not None and cache.has(node_id):
+                held.add(node_id)
+            else:
+                held |= taken_along(graph, node_id, cache, aimed, flags)
+    return blocked, held
+
+
 def skipped_summary(graph: Graph, targets: Iterable[str],
                     cache: "Optional[OutputCache]",
                     plan: Iterable[str],
@@ -508,24 +778,8 @@ def skipped_summary(graph: Graph, targets: Iterable[str],
     """
     flags = flags if flags is not None else RunFlags(graph)
     aimed = _aimed_at(targets, asked)
-    considered = set(targets)
-    for target in list(considered):
-        considered |= graph.upstream(target)
-    blocked: set = set()
-    held: set = set()
-    for node_id, node in graph.nodes.items():
-        if not flags.active(node_id):
-            blocked |= {node_id} | graph.downstream(node_id)
-        elif graph.nodes[node_id].bypassed:
-            pass        # see build_plan: a bypassed node is never held
-        elif flags.manual(node_id) and node_id not in aimed:
-            # The same split build_plan makes: a manual node with nothing to
-            # serve takes its branch with it, and those descendants were
-            # left out on its authority, not their own.
-            if cache is not None and cache.has(node_id):
-                held.add(node_id)
-            else:
-                held |= {node_id} | graph.downstream(node_id)
+    considered = _closure(graph, targets)
+    blocked, held = _held_back(graph, cache, aimed, flags)
     running = set(plan)
     clean = frozen = inactive = manual = 0
     for node_id in considered - running:
@@ -574,6 +828,22 @@ class ExecutionEngine(QObject):
     # Nodes Stop walked away from are still running on their thread; this
     # fires when that set grows or shrinks (see `abandoned_nodes`).
     abandoned_changed = Signal()
+    # Run looked at the source files first and something is worth saying:
+    # some have changed, or some are missing. A SourceCheck. Comes before
+    # run_started, or before nothing_to_run.
+    sources_checked = Signal(object)
+    # That look is taking long enough to notice (True), and is over (False):
+    # by then the run it was for is `active`, or there is none.
+    sources_checking = Signal(bool)
+    # Run was pressed and nothing needed to run. A NothingToRun. Instead of
+    # run_started and run_finished, and never for a reactive re-run.
+    nothing_to_run = Signal(object)
+    # From the checking thread, only when nobody is still waiting for it.
+    _files_looked_at = Signal(object)
+    # From the confirming thread: there is something to say. See _confirm.
+    _confirm_failed = Signal()
+    # From whichever thread asked the cache for it: see _on_could_not_load.
+    _could_not_load = Signal(str)
 
     def __init__(self, graph: Graph, parent: Optional[QObject] = None) -> None:
         super().__init__(parent)
@@ -620,6 +890,30 @@ class ExecutionEngine(QObject):
         # that has since changed — see _answered_the_question. Lives
         # for the run only; cleared in _finish.
         self._stale: set[str] = set()
+        # Those of them that answer the question as it stands, only with
+        # older data. See _work_from_what_is_there.
+        self._older: set[str] = set()
+        # node_id -> what to call once everything below it has finished too
+        # (sources.when_finished). Asked at the end of every run until it
+        # has, or until the node is to run again. See _confirm.
+        self._unconfirmed: dict[str, list] = {}
+        # (node_id, what went wrong) for the ones that could not be told
+        self._confirm_words: deque[tuple[str, str]] = deque()
+        # The run flags of the plan in flight, and whether a frame has been
+        # changed since they were taken. See _can_be_read and _stood_aside.
+        self._flags_now: Optional[RunFlags] = None
+        self._flags_moved = False
+        # Every node the run in flight has started. See _touch.
+        self._started: set[str] = set()
+        #: and the ones asked for by name that have run, and are up to date
+        self._answered: set[str] = set()
+        #: asked again for a node that failed last time: _comes_to_nothing
+        self._on_trial: set[str] = set()
+        # The look at the source files a run is waiting on, if one is taking
+        # its time. See _FileCheck.
+        self._checking: Optional[_FileCheck] = None
+        # True while a run marks nodes out of date itself. See _refreshing.
+        self._keep_results = False
         # Drop Output on: node_id -> the readers still to finish this run.
         # The value is dropped when the set empties (see _hold / _consumed),
         # and anything left over when the run ends is dropped then.
@@ -649,6 +943,8 @@ class ExecutionEngine(QObject):
         # second warm for the additions, and the first one finishing must
         # not dispatch the plan while the second is still out.
         self._warm_remaining: dict[int, int] = {}
+        # generation -> {node_id: the CacheEntry it is being read for}
+        self._warm_for: dict[int, dict] = {}
         # Bumped per warm so a warm still in flight from a cancelled one
         # cannot decrement the new one's counter and dispatch it early.
         self._warm_generation = 0
@@ -690,20 +986,40 @@ class ExecutionEngine(QObject):
         # collect here rather than each calling run_targets. Insertion-ordered
         # so a plan built from them is reproducible. See request_run.
         self._requested: dict[str, None] = {}
+        # Those of them that somebody had asked for by name: a node waiting
+        # to be asked has been. See _go_again.
+        self._requested_aimed: set[str] = set()
         self._request_timer = QTimer(self)
         self._request_timer.setSingleShot(True)
         self._request_timer.setInterval(REACTIVE_DELAY_MS)
         self._request_timer.timeout.connect(self._fire_request)
 
         graph.events.dirty_changed.connect(self._on_dirty_changed)
+        graph.events.dirtied_again.connect(self._on_dirtied_again)
         graph.events.drop_output_changed.connect(self._on_drop_output_changed)
-        graph.events.node_removed.connect(self.cache.evict)
+        graph.events.node_removed.connect(self._on_node_removed)
+        graph.events.disconnected.connect(self._on_disconnected)
+        graph.events.frame_changed.connect(self._on_frame_changed)
+        self.cache.could_not_load.connect(self._could_not_load.emit)
+        self._could_not_load.connect(self._on_could_not_load)
+        self._files_looked_at.connect(self._on_files_looked_at)
+        self._confirm_failed.connect(self._on_confirm_failed)
 
     # ------------------------------------------------------------ public API
 
     @property
     def active(self) -> bool:
+        return self._active or self._checking is not None
+
+    @property
+    def running(self) -> bool:
+        """Whether nodes are being run, and not only their files looked at."""
         return self._active
+
+    @property
+    def checking(self) -> bool:
+        """Whether a run is waiting to hear about its source files."""
+        return self._checking is not None
 
     @property
     def _warming(self) -> bool:
@@ -730,24 +1046,178 @@ class ExecutionEngine(QObject):
         return RunFlags(self.graph, members)
 
     def run_targets(self, targets: list[str],
-                    asked: "Optional[Iterable[str]]" = None) -> None:
+                    asked: "Optional[Iterable[str]]" = None, *,
+                    reactive: bool = False) -> None:
+        """Bring these nodes up to date.
+
+        A run somebody pressed first looks at the files behind the results it
+        would otherwise reuse, since nothing in the graph can say that a file
+        was replaced (see `flograph.sources`). `reactive` is a control moved
+        or a cell typed: that answers from what the last Run read, so a
+        slider neither waits for a folder nor changes numbers it has nothing
+        to do with.
+        """
+        request = (list(targets), None if asked is None else list(asked),
+                   reactive)
+        if not reactive:
+            self._look_again(targets)
+        ask = self._files_to_look_at(*request)
+        if self._checking is not None:
+            if reactive and not ask:
+                # A slider has nothing to wait for on somebody's slow drive.
+                # What the look is for joins this run when it is over.
+                self._begin(request, SourceCheck())
+            else:
+                self._checking.queued.append(request)
+            return
+        if not ask:
+            self._begin(request, SourceCheck())
+            return
+        check = _FileCheck(request, ask, self._files_looked_at.emit)
+        self._checking = check
+        check.start()
+        if check.settle(CHECK_PATIENCE_S):
+            self._on_files_looked_at(check)
+        else:
+            self.sources_checking.emit(True)
+
+    def _files_to_look_at(self, targets: list[str],
+                          asked: "Optional[list[str]]",
+                          reactive: bool) -> list[tuple]:
+        """`[(node id, node, its record or None, when it last ran, the ports
+        something is wired to)]` for the clean nodes this run would reuse.
+        The last two are for one with no record. Not the ones the run leaves alone
+        whatever their files say: frozen, switched off, bypassed, or waiting
+        to be asked.
+
+        A reactive run only asks about a node whose value Drop Output let go
+        of, because it may be about to read that file again: a new table for
+        the one chart that needs it, beside charts still drawn from the old.
+        """
+        graph = self.graph
+        nodes = graph.nodes
+        # in the order they were made, which is how a message will name them
+        closure = _closure(graph, targets)
+        wanted = [nid for nid in nodes if nid in closure
+                  and not nodes[nid].dirty
+                  and (nid in self.cache.reads or sources.tracks(nodes[nid])
+                       or sources.may_go_by_date(nodes[nid]))
+                  and (not reactive or nodes[nid].released)]
+        if not wanted:
+            return []
+        flags = self.run_flags()
+        aimed = _aimed_at(targets, asked)
+        ask = []
+        for nid in wanted:
+            node = nodes[nid]
+            if (not flags.active(nid) or node.bypassed
+                    or runs_every_time(node)
+                    or (flags.manual(nid) and nid not in aimed)
+                    or (node.frozen and self.cache.has(nid))):
+                continue
+            record = self.cache.reads.get(nid)
+            if record is not None and not record["reads"]:
+                continue
+            wired = [port.name for port in node.spec.inputs
+                     if record is None and self.graph.input_connection(
+                         nid, port.name) is not None]
+            if (record is None and not wired and not _paths_of(node)
+                    and not sources.may_go_by_date(node)):
+                continue
+            ask.append((nid, node, record,
+                        self.history.last_started(nid)
+                        if record is None else None, wired))
+        return ask
+
+    def _on_files_looked_at(self, check: "_FileCheck") -> None:
+        if self._checking is not check:
+            return          # stopped, or already dealt with
+        self._checking = None
+        self._begin(check.request, check.result)
+        if check.late:
+            # after the run has begun, so that whoever is listening can tell
+            # "over, and running" from "over, and that was all"
+            self.sources_checking.emit(False)
+        for request in check.queued:
+            targets, asked, reactive = request
+            self.run_targets(targets, asked, reactive=reactive)
+        if self._requested and not self._active:
+            self._request_timer.start()     # as _finish does after a run
+
+    def refresh(self, node_ids: Iterable[str]) -> None:
+        """Mark these to run again without throwing their last results away:
+        somebody asked for newer data, and nothing here is wrong."""
+        flags = self.run_flags()
+        node_ids = [nid for nid in node_ids if nid in self.graph.nodes]
+        # A frozen one goes on serving what it has, so what is below it gets
+        # nothing newer.
+        pinned = {nid for nid in node_ids if self.graph.nodes[nid].frozen
+                  and self.cache.has(nid)}
+        with self._refreshing():
+            for nid in pinned:
+                self.graph.mark_behind(nid)
+        self._put_behind([nid for nid in node_ids if nid not in pinned], flags)
+
+    def _begin(self, request: tuple, check: SourceCheck) -> None:
+        """Build the plan and start it, or join the run in flight."""
+        targets, asked, reactive = request
+        nodes = self.graph.nodes
+        # the look may have taken a while, and the flow stays open to edits
+        targets = [nid for nid in targets if nid in nodes]
+        for node_id, record in check.adopted.items():
+            if node_id in nodes:
+                self.cache.reads.setdefault(node_id, record)
+        flags = self.run_flags()
+        # Not what has been frozen, switched off or set to wait meanwhile:
+        # it goes on serving what it has.
+        still = self._left_alone(targets, asked, flags) if check.changed else ()
+        check.changed = [nid for nid in check.changed if nid in nodes
+                         and not nodes[nid].dirty and nid not in still]
+        for node_id in check.changed:
+            reached = self._put_behind([node_id], flags)
+            # Not for a new day or minute: a slider is no reason to run what
+            # else reads this. It is marked, and the next Run runs it.
+            if reactive and node_id not in check.dated:
+                targets.extend(n for n in reached
+                               if n != node_id and n not in targets)
+        if check.changed or check.missing:
+            self.sources_checked.emit(check)
+        for node_id, path in check.missing:
+            if node_id in nodes:
+                self.node_log.emit(
+                    node_id, f"{path} is not there now, so this is still the "
+                             "result from the last time it was read", "stderr")
         if self._active:
             # The pool already runs independent branches side by side, so a
             # second click while one run is going does not wait for it: the
             # nodes join the plan in flight, waiting only on ancestors that
             # are genuinely still to finish. Building the plan fresh here
             # means everything dirtied meanwhile is picked up too.
+            self._flags_now = flags
+            self._flags_moved = False
+            if not reactive:
+                self._touch(targets, asked)
             self._join_targets(targets, asked)
             return
         self._token = CancellationToken()
-        flags = self.run_flags()
-        touch_always_run(self.graph, targets, self.cache, asked, flags)
-        plan = build_plan(self.graph, targets, self.cache, asked, flags)
+        self._flags_now = flags
+        self._flags_moved = False
+        self._started.clear()
+        self._answered.clear()
+        self._on_trial.clear()
+        self._stale.clear()
+        self._older.clear()
+        if not reactive:
+            self._touch(targets, asked)
+        plan = self._plan_in_step(targets, asked, flags, reactive)
         self._run_aimed = _aimed_at(targets, asked)
         self._plan_total = len(plan)
         self._plan_done = 0
         self._had_failure = False
         if not plan:
+            if not reactive:
+                self.nothing_to_run.emit(
+                    self._why_nothing(targets, asked, flags, check))
             return
         self._active = True
         # Read the machine before the first node starts, not a second into
@@ -764,6 +1234,282 @@ class ExecutionEngine(QObject):
         if not self._warm_plan(plan):
             self._dispatch()
 
+    def _touch(self, targets: list[str],
+               asked: "Optional[Iterable[str]]") -> None:
+        """`touch_always_run`, for a run somebody pressed. Not for a control
+        that moved: a folder being watched is looked at when somebody presses
+        Run, not on every step of a slider."""
+        flags = self._flags_now
+        touch_always_run(self.graph, targets, self.cache, asked, flags,
+                         but=self._started,
+                         mark=lambda nid: self._put_behind([nid], flags))
+
+    def _left_alone(self, targets: list[str],
+                    asked: "Optional[Iterable[str]]", flags: RunFlags) -> set:
+        """The nodes a run hands on the last result of, or leaves out,
+        whatever has changed: frozen, bypassed, switched off, or waiting to
+        be asked."""
+        aimed = _aimed_at(targets, asked)
+        return {nid for nid, node in self.graph.nodes.items()
+                if not flags.active(nid) or node.bypassed
+                or (node.frozen and self.cache.has(nid))
+                or (flags.manual(nid) and nid not in aimed)}
+
+    def _reached(self, node_ids: Iterable[str], flags: RunFlags) -> list[str]:
+        """These nodes and what newer data in them gets to.
+
+        That is everything below, as far as one that goes on serving its last
+        result, frozen or waiting to be asked. What is below that one has been
+        given nothing new, and may be a step that is paid for by the call.
+        """
+        nodes = self.graph.nodes
+        stack = list(node_ids)
+        start = set(stack)
+        seen = dict.fromkeys(stack)
+        while stack:
+            nid = stack.pop()
+            node = nodes[nid]
+            if (nid not in start and not node.bypassed
+                    and (node.frozen or flags.manual(nid))
+                    and self.cache.has(nid)):
+                continue
+            for below in self.graph.successors(nid):
+                if below not in seen:
+                    seen[below] = None
+                    stack.append(below)
+        return list(seen)
+
+    def _put_behind(self, node_ids: Iterable[str], flags: RunFlags,
+                    but: str = "") -> list[str]:
+        """Mark nodes out of date, and what is reached from them, keeping
+        their results. Returns the ones that were up to date."""
+        nodes = self.graph.nodes
+        fresh = []
+        with self._refreshing():
+            for nid in self._reached(node_ids, flags):
+                if nid == but:
+                    continue
+                if not nodes[nid].dirty:
+                    fresh.append(nid)
+                self.graph.mark_behind(nid)
+        return fresh
+
+    def _look_again(self, targets: list[str]) -> None:
+        """Run was pressed while these were being read: what they were given
+        may have been replaced since, so they look once more as they finish
+        (sources.Reading). Said at once, and not when the other files have
+        been looked at: one that finished meanwhile would slip between."""
+        if not any(flight.reading is not None
+                   for flight in self._running.values()):
+            return
+        for node_id in _closure(self.graph, targets) & self._running.keys():
+            reading = self._running[node_id].reading
+            if reading is not None:
+                reading.look_again = True
+                if reading.looked and reading.read_something:
+                    reading.moved_on = True     # it may not have seen that
+
+    def _work_from_what_is_there(self, targets: list[str],
+                                 flags: RunFlags) -> set:
+        """For a control that moved: what is above it and could not be brought
+        up to date serves the result it still has.
+
+        A file that cannot be read is read by pressing Run, not by every step
+        of a slider, and the last good numbers are what is on show meanwhile.
+        What is made from them stays marked out of date, and is as good for
+        the next step of the slider as they are (`_older`). Returns the nodes
+        the run has any business with.
+        """
+        nodes = self.graph.nodes
+        seen = {nid for nid in targets if nid in nodes}
+        stack = list(seen)
+        while stack:
+            for above in self.graph.predecessors(stack.pop()):
+                if above in seen:
+                    continue
+                seen.add(above)
+                node, entry = nodes[above], self.cache.get(above)
+                if (node.dirty and entry is not None and not entry.stale
+                        and flags.active(above) and not node.bypassed):
+                    if not (node.frozen or flags.manual(above)):
+                        flags.held.add(above)
+                        self._stale.add(above)
+                        self._older.add(above)
+                    continue
+                stack.append(above)
+        return seen
+
+    @contextmanager
+    def _refreshing(self):
+        """Nodes marked out of date in here keep their last result.
+
+        An edit throws away what it made wrong. A refresh has made nothing
+        wrong yet: the flow is as it was and somebody asked for newer data.
+        Should the database be out of reach, the last good numbers are still
+        what there is to show, marked out of date, and each is replaced as
+        its own new one arrives.
+        """
+        self._keep_results = True
+        try:
+            yield
+        finally:
+            self._keep_results = False
+
+    def _plan_in_step(self, targets: list[str],
+                      asked: "Optional[Iterable[str]]", flags: RunFlags,
+                      reactive: bool = False) -> list[str]:
+        """`build_plan`, with whatever `_out_of_step` finds brought into it."""
+        plan = self._plan_from(targets, asked, flags, reactive)
+        late = self._out_of_step(plan, _aimed_at(targets, asked), flags,
+                                 reactive)
+        if not late:
+            return plan
+        with self._refreshing():
+            for node_id in late:
+                self.graph.mark_behind(node_id)
+        if reactive:
+            targets.extend(n for n in late if n not in targets)
+        return self._plan_from(targets, asked, flags, reactive)
+
+    def _plan_from(self, targets: list[str],
+                   asked: "Optional[Iterable[str]]", flags: RunFlags,
+                   reactive: bool) -> list[str]:
+        if not reactive:
+            return build_plan(self.graph, targets, self.cache, asked, flags)
+        wanted = self._work_from_what_is_there(targets, flags)
+        return [nid for nid in build_plan(self.graph, targets, self.cache,
+                                          asked, flags) if nid in wanted]
+
+    def _out_of_step(self, plan: list[str], aimed: set, flags: RunFlags,
+                     reactive: bool = False) -> list[str]:
+        """The clean nodes below one that is about to run afresh.
+
+        Editing a node dirties everything under it, so there are normally
+        none. Three things make them. Opening a project: a node that reads a
+        secret is never saved, while what hangs below it is. The query then
+        ran again on the first Run, and the total under it kept the old figure
+        with a green light. And a node that runs only when asked: it sat out
+        the Run that brought in a new file, and what is below it was drawn
+        from its last result, as it should be, until somebody does ask. And a
+        node with Drop Output on that asks a database again for a new reader:
+        the one beside it was drawn from what the database said before. Not
+        when a control moved, which would leave a page out of date at every
+        step of a slider.
+
+        The first kind may be left alone when the answer can only be the same
+        one: nothing above it moved, and the node only works on what it is
+        given. A last result still being kept, or one that was out of date
+        when it was saved, says that something did move. And a report that is
+        saved with gaps in it always follows: what is about to run may be what
+        was missing.
+        """
+        nodes = self.graph.nodes
+        planned = set(plan)
+        moving: set = set()
+        late = []
+        for nid in self.graph.topo_order():
+            node = nodes[nid]
+            above = self.graph.predecessors(nid)
+            follows = any(p in moving for p in above) or (
+                any(p in planned for p in above) and saves_anyway(node))
+            if node.dirty:
+                # One that is not in the plan is switched off or waiting to
+                # be asked: it hands nothing new on, so the walk ends there.
+                if nid in planned and (
+                        follows or self.cache.has(nid)
+                        or nid in self.cache.behind
+                        or not _same_every_time(node)):
+                    moving.add(nid)
+            elif follows:
+                late.append(nid)
+                serves = (node.frozen
+                          or (flags.manual(nid) and nid not in aimed))
+                if node.bypassed or not serves or not self.cache.has(nid):
+                    moving.add(nid)
+            elif (nid in planned and not reactive
+                    and not _same_every_time(node)
+                    and not self.cache.reads.get(nid, {}).get("reads")):
+                # Not one whose files were just looked at. And not yet, if
+                # what it comes back for could not run last time.
+                if self._comes_to_nothing(nid, planned):
+                    self._on_trial.add(nid)
+                else:
+                    moving.add(nid)
+        return late
+
+    def _comes_to_nothing(self, node_id: str, planned: set) -> bool:
+        """Whether every node this one is asked again for failed last time,
+        or stands below one that did, and so may well not run now either."""
+        nodes = self.graph.nodes
+        for reader in readers(self.graph, node_id) & planned:
+            if not any(nodes[nid].status is NodeStatus.ERROR
+                       for nid in {reader, *self.graph.upstream(reader)}
+                       & planned):
+                return False
+        return True
+
+    def _drawn_from_newer(self, node_id: str) -> None:
+        """This ran on a value that was asked for again without much hope of
+        it being used (`_comes_to_nothing`). It was, so what else was made
+        from the older one is out of date, and joins the run."""
+        used = self._on_trial.intersection(self.graph.predecessors(node_id))
+        if not used:
+            return
+        self._on_trial -= used
+        flags = self.run_flags()
+        newest = self._started | self._pending | self._running.keys()
+        below = [nid for nid in self._reached(used, flags)
+                 if nid not in used and nid not in newest]
+        with self._refreshing():
+            for nid in below:
+                self.graph.mark_behind(nid)
+        self._join_targets([nid for nid in below if not flags.manual(nid)],
+                           asked=())
+
+    def _why_nothing(self, targets: list[str],
+                     asked: "Optional[list[str]]", flags: RunFlags,
+                     check: SourceCheck) -> NothingToRun:
+        considered = _closure(self.graph, targets)
+        blocked, held = _held_back(self.graph, self.cache,
+                                   _aimed_at(targets, asked), flags)
+        nodes = self.graph.nodes
+        aimed = set() if asked is not None and not asked else (
+            _aimed_at(targets, asked) & nodes.keys())
+        why = NothingToRun(aimed=[nid for nid in nodes if nid in aimed],
+                           missing=list(check.missing))
+        read_at = []
+        for nid in considered:
+            node = nodes[nid]
+            if nid in self.graph.proposed_new:
+                why.proposed += 1
+            elif not flags.active(nid):
+                why.switched_off += 1
+            elif node.bypassed:
+                pass
+            elif flags.manual(nid) and nid not in aimed:
+                why.waiting_to_be_asked += 1
+            elif node.frozen:
+                why.frozen_behind += node.dirty and self.cache.has(nid)
+            elif node.dirty and (nid in blocked or nid in held):
+                why.below += 1
+            if (node.dirty and not node.frozen
+                    and (nid in blocked or nid in held)):
+                why.up_to_date = False
+            record = self.cache.reads.get(nid)
+            if record is not None and any(
+                    read["kind"] != sources.CLOCK for read in record["reads"]):
+                read_at.append(record["when"])
+            elif (node.spec.category in ("IO", "Connect")
+                    and not sources.reads_nothing(node.spec)
+                    and not any(True for _ in self.graph.predecessors(nid))):
+                # a database or a web address: nothing can say whether it has
+                # changed, so when it was read is the one thing to tell
+                entry = self.cache.get(nid)
+                if entry is not None:
+                    read_at.append(entry.timestamp)
+        why.last_read = min(read_at) if read_at else None
+        return why
+
     def _join_targets(self, targets: list[str],
                       asked: "Optional[Iterable[str]]" = None) -> None:
         """Add these nodes to the run in flight.
@@ -779,14 +1525,39 @@ class ExecutionEngine(QObject):
         completion that releases its planned successors releases this one
         too, and a failure upstream prunes it exactly as it would have.
 
+        What is still waiting in this run counts as a target again. The look
+        at the files may have marked something above it out of date that
+        nobody on this click was after, and it would find that it could not
+        be read. Not a report that is saved with its gaps marked: that one
+        runs whatever is missing.
+
         Warming joins the same way: the additions' spilled inputs are read
         back under their own generation, and dispatch stays held until
         every warm is in.
         """
-        plan = build_plan(self.graph, targets, self.cache, asked,
-                          self.run_flags())
+        nodes = self.graph.nodes
+        # What was asked for by name and has been answered was not asked for
+        # again by whoever pressed Run All since.
+        self._run_aimed -= self._answered
         self._run_aimed |= _aimed_at(targets, asked)
+        self._answered -= self._run_aimed
+        targets = list(dict.fromkeys(
+            [*targets, *(nid for nid in self._pending
+                         if not saves_anyway(nodes[nid]))]))
+        plan = self._plan_in_step(targets, self._run_aimed, self._flags_now)
         busy = self._running.keys() | self._pending
+        # Running already, and below something that is about to go again: it
+        # was given the old result of that, so it has been overtaken as well.
+        with self._refreshing():
+            for nid in self._reached([n for n in plan if n not in busy],
+                                     self._flags_now):
+                if nid in self._running:
+                    self.graph.mark_behind(nid)
+        # Running already, but on something that has moved on since: it will
+        # finish with an old answer, so it and what follows it go again.
+        self._go_again([nid for nid, flight in self._running.items()
+                        if nid in nodes and flight.changes
+                        != nodes[nid].changes], set(plan) | busy)
         additions = [nid for nid in plan if nid not in busy]
         if not additions:
             return
@@ -812,6 +1583,18 @@ class ExecutionEngine(QObject):
         if not self._warm_plan(additions, planned=planned):
             self._dispatch()
 
+    def _go_again(self, node_ids: Iterable[str], planned: set) -> None:
+        """These will finish this run with an answer that is out of date, so
+        they are to run once more when it is over, with whatever in `planned`
+        is below them."""
+        node_ids = list(node_ids)
+        if not node_ids:
+            return
+        self._requested_aimed.update(self._run_aimed.intersection(node_ids))
+        self.request_run(dict.fromkeys(
+            n for nid in node_ids for n in (nid, *self.graph.downstream(nid))
+            if n in planned))
+
     def _warm_plan(self, plan: list[str],
                    planned: "Optional[set[str]]" = None) -> bool:
         """Read back any spilled entries this plan will consume. True if that
@@ -829,20 +1612,28 @@ class ExecutionEngine(QObject):
         """
         planned = set(plan) if planned is None else set(planned)
         wanted: dict[str, str] = {}          # blob owner -> project path
+        reads: dict[str, None] = {}
         for node_id in plan:
             node = self.graph.nodes.get(node_id)
             if node is None:
                 continue
             for port in node.spec.inputs:
                 conn = self.graph.input_connection(node_id, port.name)
-                if conn is None or conn.src_node in planned:
-                    continue
-                root = self.cache.blob_source(conn.src_node)
-                if root is None or root in wanted:
-                    continue
-                entry = self.cache.get(root)
-                if entry is not None and entry.blob:
-                    wanted[root] = entry.blob
+                if conn is not None:
+                    reads[conn.src_node] = None
+        # a ${name} is read without a wire
+        reads.update(dict.fromkeys(
+            conn.src_node for conn in self.graph.var_links.values()
+            if conn.dst_node in planned))
+        for src in reads:
+            if src in planned:
+                continue
+            root = self.cache.blob_source(src)
+            if root is None or root in wanted:
+                continue
+            entry = self.cache.get(root)
+            if entry is not None and entry.blob:
+                wanted[root] = entry.blob
         if not wanted:
             return False
         return self._start_warm(wanted)
@@ -862,13 +1653,16 @@ class ExecutionEngine(QObject):
         # A join mid-warm starts its own generation; the flag reads the
         # dict, so dispatch stays held until every warm is in.
         self._warm_remaining[generation] = len(by_project)
+        self._warm_for[generation] = {nid: self.cache.get(nid)
+                                      for nid in wanted}
         for project, node_ids in by_project.items():
             signals = CacheWarmSignals()     # GUI thread, before pool.start
             signals.warmed.connect(self._on_entry_warmed)
             signals.finished.connect(self._on_warm_finished)
             self._warm_signals.append(signals)
-            self.pool.start(
-                CacheWarmRunnable(project, node_ids, signals, generation))
+            self.pool.start(CacheWarmRunnable(
+                {nid: self.cache.get(nid) for nid in node_ids},
+                signals, generation))
         return True
 
     def warm_entries(self, node_ids: list[str]) -> bool:
@@ -907,25 +1701,25 @@ class ExecutionEngine(QObject):
             return False
         return self._start_warm(wanted)
 
-    def _on_entry_warmed(self, node_id: str, outputs: object) -> None:
+    def _on_entry_warmed(self, node_id: str, outputs: object,
+                         generation: int) -> None:
         """One spilled entry came back — or didn't."""
+        waited_for = self._warm_for.get(generation, {})
+        meant_for = waited_for.pop(node_id, None)
+        if not waited_for:
+            self._warm_for.pop(generation, None)
         aliases = self._warm_aliases.pop(node_id, set())
+        if meant_for is None or self.cache.get(node_id) is not meant_for:
+            # It took its time, and the project it was read from has been
+            # closed, or the node has run again since. Two projects made
+            # from one another have the same node ids. One that handed the
+            # old value on may hold it still, with a card waiting for it.
+            self.warm_entries(list(aliases))
+            return
         if outputs is None:
-            # Unreadable blob. Drop it and dirty the node so it recomputes:
-            # the alternative is handing the flow a missing input and calling
-            # the result an answer. _blocking_problem now sees no entry and
-            # takes the branch out of this run without calling it an error.
-            self.cache.evict(node_id)
-            if node_id in self.graph.nodes:
-                self.graph.mark_dirty(node_id)
-            self.cache_load_failed.emit(node_id)
-            # Every alias that was re-serving this blob has lost its source:
-            # drop it too so its card stops waiting and the node recomputes.
-            for alias_id in aliases:
-                self.cache.evict(alias_id)
-                if alias_id in self.graph.nodes:
-                    self.graph.mark_dirty(alias_id)
-                self.cache_load_failed.emit(alias_id)
+            self._on_could_not_load(node_id)
+            # one with a copy of its own is here still, its card waiting
+            self.warm_entries(list(aliases))
             return
         self.cache.mark_resident(node_id, outputs)
         # The warm only marked the blob owner; unwind the chain so each
@@ -934,6 +1728,30 @@ class ExecutionEngine(QObject):
             alias_entry = self.cache.get(alias_id)
             if alias_entry is not None and not alias_entry.resident:
                 self.cache.materialize(alias_id)
+
+    def _on_could_not_load(self, node_id: str) -> None:
+        """A result is no longer where it was saved. Drop it, with those that
+        went by the same copy, and have the nodes run again: the alternative
+        is handing the flow a missing input and calling what comes of it an
+        answer.
+
+        Those nodes alone. What was made from the result is as good as it was,
+        and is still here. `_out_of_step` says whether it has to follow.
+        """
+        # none, if it was dealt with already or the node has run again since
+        old = {nid for nid in self.graph.nodes if self.graph.nodes[nid].dirty}
+        gone = [nid for nid in self.cache.lose(node_id)
+                if nid in self.graph.nodes]
+        self.cache.behind.update(old.intersection(gone))
+        for nid in gone:
+            self.cache_load_failed.emit(nid)
+        # one that is running has its replacement on the way
+        gone = [nid for nid in gone if nid not in self._running]
+        for nid in gone:
+            self.graph.mark_behind(nid)
+        if gone and self._active:
+            # whatever was about to read it is refused in this run
+            self._go_again(gone, {*gone, *self._pending})
 
     def _on_warm_finished(self, generation: int) -> None:
         outstanding = self._warm_remaining.get(generation)
@@ -1035,12 +1853,9 @@ class ExecutionEngine(QObject):
         ways that only show up on a flow big enough to take a while.
 
         It waits for the editing to settle, so typing across a row costs one
-        run rather than one per cell. And it never drops a request:
-        run_targets is a no-op while a run is in flight, which for a reactive
-        caller meant the edits made *during* a run silently never ran at all.
-        The graph stayed dirty, the visuals stayed stale, and nothing said
-        so. A request made under a running run survives it and fires when it
-        finishes.
+        run rather than one per cell. And it waits for the run in flight,
+        where run_targets would join it: what was edited is as likely as not
+        running at this moment, on what was there before the edit.
         """
         before = len(self._requested)
         self._requested.update(dict.fromkeys(targets))
@@ -1073,22 +1888,25 @@ class ExecutionEngine(QObject):
     def clear_request(self) -> None:
         """Forget any pending reactive re-run."""
         self._request_timer.stop()
+        self._requested_aimed.clear()
         if self._requested:
             self._requested.clear()
             self.request_changed.emit()
 
     def _fire_request(self) -> None:
         if self._active:
-            return          # _finish re-arms the timer for us
+            return          # whatever ends it re-arms the timer for us
         targets = [nid for nid in self._requested if nid in self.graph.nodes]
         self._requested.clear()
+        asked, self._requested_aimed = self._requested_aimed, set()
         if targets:
             # the plan takes over from here: its nodes go QUEUED, which is
             # what the views paint from once a run is actually under way.
-            # Nothing here was asked for by name — a slider moved and this
-            # is the subgraph below it — so a manual node in the way stays
-            # where it is rather than being fired by a drag.
-            self.run_targets(targets, asked=())
+            # A slider moved and this is the subgraph below it, so a manual
+            # node in the way stays where it is rather than being fired by a
+            # drag — unless it was asked for by name, and is to run again
+            # because it was asked with something that then changed.
+            self.run_targets(targets, asked=asked, reactive=True)
         self.request_changed.emit()
 
     def cancel(self) -> None:
@@ -1102,6 +1920,13 @@ class ExecutionEngine(QObject):
         for as long as it took (AE5). Its result, when it comes, is thrown
         away; the node stays dirty, so the next run computes it properly.
         """
+        checking, self._checking = self._checking, None
+        if checking is not None:
+            # The look at the files is left to finish on its own thread with
+            # nobody listening; what it was for does not start.
+            self.clear_request()
+            if checking.late:
+                self.sources_checking.emit(False)
         if not self._active or self._token is None:
             return
         # "stop" means stop: a queued reactive re-run would otherwise start
@@ -1110,9 +1935,7 @@ class ExecutionEngine(QObject):
         self._token.cancel()
         if self._record is not None:
             self._record.cancelled = True
-        for node_id in self._pending:
-            self.graph.set_status(node_id, NodeStatus.IDLE)
-        self._clear_pending()
+        self._stand_down()
         for node_id, inflight in list(self._running.items()):
             self._abandon(node_id, inflight)
         self._running.clear()
@@ -1156,22 +1979,73 @@ class ExecutionEngine(QObject):
         if node_id not in self._abandoned:
             return
         self._abandoned.discard(node_id)
-        # unless a newer run has already queued it again
-        if (node_id in self.graph.nodes and node_id not in self._running
-                and node_id not in self._pending):
+        # unless a newer run has already queued it again, or it is in another
+        # project by now
+        node = self.graph.nodes.get(node_id)
+        if (node is not None and node.status is NodeStatus.RUNNING
+                and node_id not in self._running):
             if message:
                 self.graph.set_status(node_id, NodeStatus.ERROR, message)
             else:
-                self.graph.set_status(node_id, NodeStatus.IDLE)
+                self._put_to_rest(node_id)
         self.abandoned_changed.emit()
         # its worker slot is free, and a run may have been waiting for this
         # very node to be startable again
         self._dispatch()
 
-    def _clear_pending(self) -> None:
+    def _stand_down(self) -> None:
+        """Everything still waiting leaves the plan."""
+        for node_id in self._pending:
+            if node_id in self.graph.nodes:
+                self._put_to_rest(node_id)
         self._pending.clear()
         self._ready.clear()
         self._remaining_preds.clear()
+
+    def _put_to_rest(self, node_id: str) -> None:
+        """The light of a node this run leaves as it was. One that still has
+        a result keeps the done light, which is drawn hollow while the node
+        is out of date. Grey says there is nothing to see."""
+        self.graph.set_status(
+            node_id, NodeStatus.DONE if self.cache.has(node_id)
+            else NodeStatus.IDLE)
+
+    def _on_frame_changed(self, _frame) -> None:
+        self._flags_moved = True
+
+    def _on_node_removed(self, node_id: str) -> None:
+        """Deleted, which can happen while it waits its turn in a run. Left in
+        the plan it would be waited for until the app was closed."""
+        self.cache.forget(node_id)
+        self._unconfirmed.pop(node_id, None)
+        self._requested.pop(node_id, None)
+        self._requested_aimed.discard(node_id)
+        self._stale.discard(node_id)
+        self._older.discard(node_id)
+        self._holding.pop(node_id, None)
+        self._pending_readers.discard(node_id)
+        if node_id in self._pending:
+            self._pending.discard(node_id)
+            self._remaining_preds.pop(node_id, None)
+            if node_id in self._ready:
+                self._ready.remove(node_id)
+        self._consumed(node_id)
+
+    def _on_disconnected(self, conn) -> None:
+        """A wire gone from a node that is waiting its turn: it may have
+        nothing left to wait for. The next node to finish starts it."""
+        node_id = conn.dst_node
+        if node_id in self._pending and node_id not in self._ready:
+            waiting = self._waiting_on(node_id)
+            self._remaining_preds[node_id] = waiting
+            if not waiting:
+                self._ready.append(node_id)
+
+    def _waiting_on(self, node_id: str) -> int:
+        """How many of the nodes right above this one the run has still to
+        finish."""
+        return sum(1 for p in self.graph.predecessors(node_id)
+                   if p in self._pending or p in self._running)
 
     # ------------------------------------------------------------- dispatch
 
@@ -1208,9 +2082,18 @@ class ExecutionEngine(QObject):
                 self._ready.appendleft(ahead)
             node_id = self._ready[0]
             node = self.graph.nodes.get(node_id)
-            if node is None:
+            if node is None or node_id not in self._pending:
                 self._ready.popleft()
                 self._pending.discard(node_id)
+                continue
+            waiting = self._waiting_on(node_id)
+            if waiting:
+                # Ready once, and not any more. Another click has queued a
+                # node above it a second time, or a wire was drawn to it from
+                # one still running. There is an older result up there that it
+                # could read, and it would be marked up to date on that.
+                self._ready.popleft()
+                self._remaining_preds[node_id] = waiting
                 continue
             if is_exclusive(node) and (self._running or self._abandoned):
                 # It gets the process to itself, so it waits for the floor to
@@ -1220,6 +2103,20 @@ class ExecutionEngine(QObject):
 
             self._ready.popleft()
             self._pending.discard(node_id)
+
+            if self._stood_aside(node_id):
+                continue
+            if node_id in self._requested and any(
+                    p in self._stale and p not in self._older
+                    for p in self.graph.predecessors(node_id)):
+                # It would work from an answer that is out of date already,
+                # and it is down to run again for that reason. Once will do:
+                # it may be a step that is paid for by the call. One that was
+                # asked for by name still is when that comes.
+                self._requested_aimed.update(
+                    self._run_aimed.intersection(self._requested))
+                self._refuse(node_id, "upstream has moved on")
+                continue
 
             # _start_node can refuse too — a ${name} that cannot be resolved
             # is found there, where the values are — so both answers go
@@ -1250,15 +2147,46 @@ class ExecutionEngine(QObject):
         # reason it breaks early needs a node already running — so _ready is
         # empty here and the run is over bar the bookkeeping.
         if self._pending:
-            # Unreachable over a DAG: a pending node whose predecessors have
-            # all finished is in _ready by construction. Releasing them rather
-            # than returning is deliberate insurance — the alternative to a
-            # wrong status here is a run that never ends, with Run disabled
-            # and Cancel the only way out.
+            # The flow was rewired under the run and the counts have lost
+            # touch with it. Count again: over a DAG somebody can start.
             for node_id in self._pending:
-                self.graph.set_status(node_id, NodeStatus.IDLE)
-            self._clear_pending()
+                waiting = self._waiting_on(node_id)
+                self._remaining_preds[node_id] = waiting
+                if not waiting:
+                    self._ready.append(node_id)
+            if self._ready:
+                self._dispatch()
+                return
+            # Not over a DAG. The alternative to a wrong status here is a run
+            # that never ends, with Run disabled and Stop the only way out.
+            self._stand_down()
         self._finish()
+
+    def _stood_aside(self, node_id: str) -> bool:
+        """Whether a node whose turn has come sits it out after all, because
+        it was switched off, frozen or set to wait after the plan was made.
+
+        It does what it would have done had it been so when Run was pressed:
+        hands on the result it has, or takes what is below it out with it.
+        """
+        if self._flags_moved:
+            self._flags_moved = False
+            self._flags_now = self.run_flags()
+        flags, node = self._flags_now, self.graph.nodes[node_id]
+        if not flags.active(node_id):
+            self._refuse(node_id, "upstream is switched off")
+            return True
+        held = flags.manual(node_id) and node_id not in self._run_aimed
+        if node.bypassed or not (node.frozen or held):
+            return False
+        if not self.cache.has(node_id):
+            if held:
+                self._refuse(node_id, "upstream is waiting to be asked")
+            return held         # a frozen one runs once, to fill the pin
+        self._put_to_rest(node_id)
+        self._consumed(node_id)
+        self._release_successors(node_id)
+        return True
 
     def _refuse(self, node_id: str, problem: str) -> None:
         """A node that cannot start: report it and take its subtree with it.
@@ -1267,7 +2195,7 @@ class ExecutionEngine(QObject):
         not fail, it never got the chance to run.
         """
         if problem.startswith("upstream"):
-            self.graph.set_status(node_id, NodeStatus.IDLE)
+            self._put_to_rest(node_id)
         else:
             self.graph.set_status(node_id, NodeStatus.ERROR, problem)
             self._had_failure = True
@@ -1303,7 +2231,7 @@ class ExecutionEngine(QObject):
                     return (from_problem(self.graph, node_id)
                             or f"not configured: input {port.name!r} is not connected")
                 continue
-            if not self.cache.has(conn.src_node):
+            if not self._can_be_read(conn.src_node):
                 return f"upstream node did not produce output"
         if node.bypassed:
             # its params, variables and report go unread, so what they lack
@@ -1319,7 +2247,7 @@ class ExecutionEngine(QObject):
         if problem is not None:
             return problem
         for src in self.graph.var_sources(node_id):
-            if not self.cache.has(src):
+            if not self._can_be_read(src):
                 return f"upstream node did not produce output"
         # A report's embeds are the same kind of portless dependency: saving
         # a report with a hole where a failed chart should be is worse than
@@ -1336,10 +2264,26 @@ class ExecutionEngine(QObject):
                 label = self.graph.nodes[src].label
                 if self.graph.nodes[src].status == NodeStatus.ERROR:
                     return f"the report embeds {label!r}, which failed"
-                if not self.cache.has(src):
+                if not self._can_be_read(src):
                     return (f"the report embeds {label!r}, which did not "
                             f"produce output")
         return None
+
+    def _can_be_read(self, node_id: str) -> bool:
+        """Whether what this node holds may be handed on in this run.
+
+        Having a result used to be enough. A node that failed to refresh now
+        keeps its last one on show, and that is not an answer to work from:
+        what read it would be marked up to date. One that is pinned is, out of
+        date or not: that is what freezing it, or having it wait to be asked,
+        is for.
+        """
+        if not self.cache.has(node_id):
+            return False
+        node = self.graph.nodes[node_id]
+        return (not node.dirty or node_id in self._stale or node.frozen
+                or (self._flags_now is not None
+                    and self._flags_now.manual(node_id)))
 
     def _prune_downstream(self, node_id: str) -> None:
         """Drop everything below a node that failed or could not start.
@@ -1356,7 +2300,7 @@ class ExecutionEngine(QObject):
         self._pending.difference_update(dropped)
         for nid in dropped:
             self._remaining_preds.pop(nid, None)
-            self.graph.set_status(nid, NodeStatus.IDLE)
+            self._put_to_rest(nid)
             self._consumed(nid)
         # A reader set to save anyway was spared, but it may have been
         # waiting on what just went: what it waits for now is only what is
@@ -1435,10 +2379,9 @@ class ExecutionEngine(QObject):
                 alias_of, alias_port = sources[src]
         self._plan_done += 1
         self.node_started.emit(node_id, self._plan_done, self._plan_total)
-        self.cache.set(node_id, outputs, 0.0,
-                       alias_of=alias_of, alias_port=alias_port)
-        self.graph.set_released(node_id, False)
-        self.graph.mark_clean(node_id)
+        # nothing of its own can have moved in no time at all, but what it is
+        # handing on may be out of date already
+        self._keep(node_id, None, outputs, 0.0, alias_of, alias_port)
         self.graph.set_status(node_id, NodeStatus.DONE, "bypassed")
         self.node_succeeded.emit(node_id)
         self._hold(node_id)
@@ -1459,14 +2402,19 @@ class ExecutionEngine(QObject):
             params, variables = varsubst.resolve(self.graph, node_id, self.cache)
         except VariableError as exc:
             return f"not configured: {exc}"
-        inflight = _InFlight(node_id=node_id, params=dict(node.params))
+        inflight = _InFlight(node_id=node_id, changes=node.changes)
         inputs = {}
         for port in node.spec.inputs:
             conn = self.graph.input_connection(node_id, port.name)
             if conn is None:
                 inputs[port.name] = None
                 continue
-            value = self.cache.outputs_for(conn.src_node).get(conn.src_port)
+            held = self.cache.outputs_for(conn.src_node)
+            if conn.src_port not in held:
+                # Down as having a result, and there is none to be had. Run
+                # on nothing, a total would leave it out and show green.
+                return "upstream result could not be read"
+            value = held[conn.src_port]
             guarded = _read_only_view(value)
             inputs[port.name] = guarded
             if guarded is not value:
@@ -1474,6 +2422,10 @@ class ExecutionEngine(QObject):
                     conn.src_node, conn.src_port,
                     _input_token(guarded, value))
 
+        if node.type_id == "flograph.io.table":
+            inflight.wired_columns = len(getattr(
+                inputs.get("table"), "columns", ()))
+        inflight.reading = self._reading_for(node, params, inputs)
         signals = WorkerSignals()  # created on the GUI thread, before pool.start
         signals.finished.connect(self._on_node_finished)
         signals.failed.connect(self._on_node_failed)
@@ -1481,6 +2433,7 @@ class ExecutionEngine(QObject):
         signals.progressed.connect(self._on_node_progress)
 
         self._running[node_id] = inflight
+        self._started.add(node_id)
         if is_exclusive(node):
             self._exclusive_running = True
         inflight.run = self._open_node_run(node_id)
@@ -1496,8 +2449,18 @@ class ExecutionEngine(QObject):
             output_ports=list(node.spec.outputs),
             token=self._token,
             signals=signals,
+            reading=inflight.reading,
         ))
         return None
+
+    def _reading_for(self, node: NodeInstance, params: dict,
+                     inputs: dict) -> "sources.Reading":
+        """What will keep account of the files this run reads."""
+        above = [(nid, read) for nid in self.graph.upstream(node.id)
+                 for read in self.cache.reads.get(nid, {}).get("reads", ())
+                 if read["kind"] != sources.CLOCK
+                 ] if sources.may_write(node, params) else ()
+        return sources.reading_for(node, params, inputs, above)
 
     # ------------------------------------------- worker results (GUI thread)
 
@@ -1582,17 +2545,27 @@ class ExecutionEngine(QObject):
                     alias_of, alias_port = self._alias_source(
                         node_id, outputs,
                         inflight.handed_in if inflight is not None else {})
-                    with perf.timed("engine: cache set"):
-                        self.cache.set(node_id, outputs, wall_time,
-                                       alias_of=alias_of, alias_port=alias_port)
-                    self.graph.set_released(node_id, False)
-                    if self._answered_the_question(node_id, inflight):
-                        self.graph.mark_clean(node_id)
-                    else:
-                        self._stale.add(node_id)
+                    self._read_again(node_id, inflight)
+                    dropped = self.graph.nodes[node_id].released
+                    before = self.cache.reads.get(node_id, {}).get("reads")
+                    if inflight is not None and inflight.wired_columns:
+                        getattr(outputs.get("table"), "attrs", {})[
+                            "from_input"] = inflight.wired_columns
+                    self._keep(node_id, inflight, outputs, wall_time,
+                               alias_of, alias_port)
+                    self._keep_reads(node_id, inflight)
+                    if (dropped and before != self.cache.reads.get(
+                            node_id, {}).get("reads")):
+                        # It only ran to have its value back, for a new
+                        # reader, and the file moved on after it was looked
+                        # at. The other readers were given the older one.
+                        self._put_behind([node_id], self.run_flags(),
+                                         but=node_id)
                     self.graph.set_status(node_id, NodeStatus.DONE)
                     self.node_succeeded.emit(node_id)
                     self._hold(node_id)
+                    if self._on_trial:
+                        self._drawn_from_newer(node_id)
                 self._close_node_run(inflight, "ok", wall_time)
             except Exception as exc:
                 # The body ran; keeping what it returned is what failed. Its
@@ -1616,6 +2589,108 @@ class ExecutionEngine(QObject):
                 self._release_successors(node_id)
                 self._dispatch()
 
+    def _keep(self, node_id: str, inflight: "Optional[_InFlight]",
+              outputs: dict, wall_time: float, alias_of: "Optional[str]",
+              alias_port: "Optional[str]") -> None:
+        """Store what a node produced, and say what it is worth."""
+        answered = self._answered_the_question(inflight, node_id)
+        from_stale = {src for src in self.graph.predecessors(node_id)
+                      if src in self._stale}
+        with perf.timed("engine: cache set"):
+            self.cache.set(node_id, outputs, wall_time,
+                           alias_of=alias_of, alias_port=alias_port,
+                           stale=not answered or not from_stale <= self._older)
+        self.graph.set_released(node_id, False)
+        # it may have run twice in this run, and the first time on something
+        # that then moved
+        self._stale.discard(node_id)
+        self._older.discard(node_id)
+        if answered and not from_stale:
+            self.graph.mark_clean(node_id)
+            if node_id in self._run_aimed:
+                self._answered.add(node_id)
+            return
+        self._stale.add(node_id)
+        if answered and from_stale <= self._older:
+            self._older.add(node_id)
+
+    def _read_again(self, node_id: str,
+                    inflight: "Optional[_InFlight]") -> None:
+        """Have a node read its file once more, if somebody pressed Run
+        while it was reading and it has been replaced (_look_again)."""
+        reading = inflight.reading if inflight is not None else None
+        if reading is not None and reading.moved_on:
+            self._go_again([node_id], {node_id} | self._pending
+                           | self._started | self._running.keys())
+
+    def _keep_reads(self, node_id: str,
+                    inflight: "Optional[_InFlight]") -> None:
+        """Take over what the run noted on its worker thread."""
+        reading = inflight.reading if inflight is not None else None
+        record = reading.record() if reading is not None else None
+        if record is None:
+            self.cache.reads.pop(node_id, None)
+        else:
+            self.cache.reads[node_id] = record
+        self._unconfirmed.pop(node_id, None)
+        if reading is None:
+            return
+        if reading.confirmations:
+            self._unconfirmed[node_id] = reading.confirmations
+        for above, read, now in reading.written_over:
+            reads = self.cache.reads.get(above, {}).get("reads", [])
+            for kept in [each for each in reads if each == read]:
+                if now is None:
+                    reads.remove(kept)
+                else:
+                    kept["sig"] = now
+
+    def _confirm(self) -> None:
+        """The run is over: tell the nodes that asked (sources.when_finished)
+        that everything below them got what they handed out.
+
+        Not when anything there is still to run, because it failed, was
+        stopped or lay outside this run. What an ordinary Run would leave out
+        anyway, switched off or waiting to be asked, does not hold it up. One
+        that has to wait is asked about again as the next run ends: a slider
+        moved while the last step worked, and it was the slider's own run that
+        finished the job. What it had put by for this run it lets go of now
+        (sources.give_up).
+
+        On a thread of its own, because telling them means looking at the
+        folder they watch, and that may be on a drive that has gone away.
+        """
+        if not self._unconfirmed:
+            return
+        flags = self.run_flags()
+        jobs = []
+        for node_id in list(self._unconfirmed):
+            node = self.graph.nodes.get(node_id)
+            if node is None or node.dirty:
+                del self._unconfirmed[node_id]      # it is to run again
+                continue
+            below = set(self.graph.downstream(node_id))
+            if below & set(build_plan(self.graph, below, self.cache, (),
+                                      flags)):
+                calls = sources.give_up(self._unconfirmed[node_id])
+            else:
+                calls = self._unconfirmed.pop(node_id)
+            jobs.extend((node_id, call) for call in calls)
+        if not jobs:
+            return
+
+        def report(node_id: str, words: str) -> None:
+            self._confirm_words.append((node_id, words))
+            self._confirm_failed.emit()
+
+        sources.confirm(jobs, report).wait(CHECK_PATIENCE_S)
+        self._on_confirm_failed()       # before the run is called over
+
+    def _on_confirm_failed(self) -> None:
+        while self._confirm_words:
+            node_id, words = self._confirm_words.popleft()
+            self.node_log.emit(node_id, words, "stderr")
+
     def _on_node_failed(self, node_id: str, error: NodeError) -> None:
         if self._not_ours(node_id, error):
             return
@@ -1625,6 +2700,7 @@ class ExecutionEngine(QObject):
             self._close_node_run(
                 inflight, "cancelled" if error.cancelled else "failed", None)
             if node_id in self.graph.nodes:
+                self._read_again(node_id, inflight)     # it may work now
                 self.graph.set_status(node_id, NodeStatus.ERROR, error.message)
                 # Everything below it leaves the plan, so there is nothing
                 # left for _release_successors to release.
@@ -1652,10 +2728,11 @@ class ExecutionEngine(QObject):
             return True
         return node_id not in self._running
 
-    def _answered_the_question(self, node_id: str,
-                               inflight: "Optional[_InFlight]") -> bool:
+    def _answered_the_question(self, inflight: "Optional[_InFlight]",
+                               node_id: str) -> bool:
         """Whether the result just handed back still answers what the node
-        is being asked, so the node can be marked clean.
+        is being asked. If so, and nothing it was given was out of date, the
+        node can be marked clean (_keep).
 
         **Marking clean is a claim**: "this cached value is what these
         params and these inputs produce". A node dispatched with the filter
@@ -1666,22 +2743,30 @@ class ExecutionEngine(QObject):
         `build_plan` skips the node for being clean. The chart keeps
         April's numbers, nothing is dirty, and nothing ever says so.
 
-        Two ways to fail it. The node's own params changed under it, which
-        is the slicer, the slider, the typed cell. Or something it read is
-        itself stale, which walks the staleness down the branch as each
-        node completes — they finish in topological order, so a direct look
-        at the predecessors is enough to carry it the whole way.
+        Two ways to fail it. Something changed under it while it ran: its
+        own params, which is the slicer, the slider, the typed cell, or
+        anything above it, however far (`NodeInstance.changes` counts both).
+        The node above may well have finished, been changed and even run
+        again by now, so asking whether it is dirty at this moment would miss
+        it. Or the file it read has been replaced, and Run was pressed again
+        to say so.
+
+        Something it read may also have been stale when it was handed over,
+        which walks the staleness down the branch as each node completes:
+        they finish in topological order, so a direct look at the
+        predecessors is enough to carry it the whole way.
 
         A stale node's outputs are still cached: the nodes below it in this
         run have to read *something*, and the honest something is the value
         its inputs actually produced. It stays **dirty**, so the deferred
         re-run picks it up along with everything under it.
         """
-        if inflight is not None and inflight.params != self.graph.nodes[
-                node_id].params:
+        node = self.graph.nodes[node_id]
+        if inflight is not None and (
+                inflight.changes != node.changes
+                or inflight.reading is not None and inflight.reading.moved_on):
             return False
-        return not any(src in self._stale
-                       for src in self.graph.predecessors(node_id))
+        return True
 
     def _retire(self, node_id: str) -> "Optional[_InFlight]":
         """Take a node off the floor, whatever it finished as."""
@@ -1702,12 +2787,14 @@ class ExecutionEngine(QObject):
         self._warm_remaining.clear()
         self._warm_signals.clear()
         self._stale.clear()
+        self._older.clear()
         # a reader that never came — cancelled, or pruned by a failure the
         # bookkeeping did not see — has no claim left on anything
         for node_id in list(self._holding):
             del self._holding[node_id]
             self._release(node_id)
         self._pressure_timer.stop()
+        self._confirm()
         self._close_record()
         self.run_finished.emit(not self._had_failure)
         if self._requested:
@@ -1842,18 +2929,27 @@ class ExecutionEngine(QObject):
         node = self.graph.nodes.get(node_id)
         if node is None or not node.drop_output or not self.cache.has(node_id):
             return
-        self.cache.evict(node_id)
+        self._let_go(node_id)
         self.graph.set_released(node_id, True)
         self.output_released.emit(node_id)
 
+    def _let_go(self, node_id: str) -> None:
+        """Drop a result, and remember it if that was an old one: something
+        moved, and what is below has yet to hear of it (_out_of_step)."""
+        old = self.graph.nodes[node_id].dirty
+        self.cache.evict(node_id)
+        if old:
+            self.cache.behind.add(node_id)
+
     def _on_drop_output_changed(self, node_id: str, drop: bool) -> None:
-        """Turned off on a node already holding a value: drop it now,
-        unless a run is still to read it (then _hold's bookkeeping will)."""
-        if not drop or node_id in self._holding:
+        """Turned on for a node already holding a value: drop it now, or
+        after the last reader in the run in flight."""
+        if not drop or node_id in self._pending or node_id in self._running:
             return
-        if node_id in self._pending or node_id in self._running:
-            return
-        self._release(node_id)
+        if self._active:
+            self._hold(node_id)
+        else:
+            self._release(node_id)
 
     def _on_dirty_changed(self, node_id: str, dirty: bool) -> None:
         if dirty and node_id in self.graph.nodes:
@@ -1869,4 +2965,21 @@ class ExecutionEngine(QObject):
                 # upstream marking it dirty is exactly the case being
                 # defended against, not an exception to it.
                 return
+            if self._keep_results:
+                return      # until its replacement arrives: see _refreshing
             self.cache.evict(node_id)
+
+    def _on_dirtied_again(self, node_id: str) -> None:
+        """An edit reached a node that was out of date already.
+
+        It may still have its last result on show, kept through a refresh that
+        failed. That was the answer to the settings as they were. It goes now,
+        as it would from any other node: kept, it would be saved as the answer
+        to the new ones.
+        """
+        node = self.graph.nodes.get(node_id)
+        entry = self.cache.get(node_id)
+        if (entry is None or node is None or node.frozen or self._keep_results
+                or (entry.stale and self._active)):   # the run still reads it
+            return
+        self.graph.events.dirty_changed.emit(node_id, True)

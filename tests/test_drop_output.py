@@ -196,6 +196,13 @@ class TestReopen:
         graph, (src, mid, tail), engine, ran = chain
         assert settled_on_open(graph, [tail.id]) == []
 
+    def test_not_if_it_reads_a_secret(self, chain):
+        """The file cannot say which one it was run with, so it runs again
+        after opening, as it does without Drop Output."""
+        graph, (src, mid, tail), engine, ran = chain
+        graph.set_param(src.id, "value", "${env:MY_KEY}")
+        assert settled_on_open(graph, [mid.id, tail.id]) == []
+
     def test_a_chain_settles_through(self, chain):
         graph, (src, mid, tail), engine, ran = chain
         graph.set_drop_output(mid.id, True)

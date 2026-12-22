@@ -15,8 +15,8 @@ exists. A reader declares itself with NODE["reads_report"], naming its
 `page_ref` param.
 
 Rebuilt whole on every change that can move it — a node added, removed or
-renamed, the reader's page param, the page's text — and cheap when there are
-no readers, which is almost every project.
+renamed, the reader's page param, the page's text or a report card's — and
+cheap when there are no readers, which is almost every project.
 """
 from __future__ import annotations
 
@@ -68,29 +68,80 @@ def readers_of(graph: "Graph", page_id: str) -> list[str]:
             if str(n.params.get(n.spec.reads_report) or "") == page_id]
 
 
+def _embeds(text) -> list[tuple[str, str]]:
+    """The (name, port) of each embed in what is saved of a text."""
+    saved = app_only_lines(str(text or ""), in_app=False)
+    return [(e.ref.strip(), e.port.strip()) for e in find_embeds(saved)]
+
+
 def embed_refs(body: str) -> frozenset:
     """What a page's text can make edges from: the labels its saved form
     embeds. Two bodies with the same set give the same report edges, so a
     keystroke that leaves it alone — almost every one — need not re-derive
     them across the whole graph."""
-    saved = app_only_lines(body or "", in_app=False)
-    return frozenset(e.ref.strip().casefold() for e in find_embeds(saved))
+    return frozenset(ref.casefold() for ref, _port in _embeds(body))
 
 
-def embedded_nodes(graph: "Graph", body: str) -> list[str]:
-    """Every node a page's text embeds, by label, in first-seen order. A
-    label two nodes share names both: the page shows a warning for it, and
-    depending on both is the answer that can never be stale.
+def card_text(node) -> Optional[str]:
+    """A report card's own text, which is set as part of any page that
+    embeds the card — or None for any other node."""
+    if getattr(node.spec, "card", None) != "report":
+        return None
+    return str(node.params.get("text", "") or "")
+
+
+def moves_edges(graph: "Graph", node, before) -> bool:
+    """Whether a report card's text, which was `before`, now embeds something
+    else, and there is a reader for that to matter to."""
+    text = card_text(node)
+    return (text is not None and _embeds(text) != _embeds(before)
+            and bool(readers(graph)))
+
+
+def nodes_by_label(graph: "Graph") -> dict[str, list]:
+    """Every node, filed under its label as an embed is matched to it."""
+    filed: dict[str, list] = {}
+    for node in graph.nodes.values():
+        filed.setdefault(node.label.casefold(), []).append(node)
+    return filed
+
+
+def embedded_nodes(graph: "Graph", body: str, card=None,
+                   labels: Optional[dict] = None) -> list[str]:
+    """Every node a page's text embeds, by label. A label two nodes share
+    names both: the page shows a warning for it, and depending on both is the
+    answer that can never be stale.
+
+    A report card among them is set on the page as its text, so what that
+    embeds is on the page as well, and so on down. `card` is given when
+    `body` is itself the text of one: there, a name that is one of the
+    card's inputs is whatever is wired to it. `labels` (nodes_by_label)
+    saves going through the whole flow again for each of many texts.
 
     What a saved report shows, that is: an `apponly::` line never reaches
     the file, and an Action Button is drawn only in the app's preview, so
     neither is something a saver has to wait for or be dirtied by."""
-    wanted = embed_refs(body)
-    if not wanted:
-        return []
-    return [node_id for node_id, node in graph.nodes.items()
-            if node.label.casefold() in wanted
-            and getattr(node.spec, "card", None) != "button"]
+    found: dict[str, None] = {}
+    waiting = [(body, card)]
+    while waiting:
+        body, card = waiting.pop()
+        inputs = {port.name for port in card.spec.inputs} if card else ()
+        for ref, port in _embeds(body):
+            if (port or ref) in inputs:
+                wire = graph.input_connection(card.id, port or ref)
+                named = [graph.nodes[wire.src_node]] if wire else []
+            else:
+                if labels is None:
+                    labels = nodes_by_label(graph)
+                named = labels.get(ref.casefold(), [])
+            for node in named:
+                if (node.id in found
+                        or getattr(node.spec, "card", None) == "button"):
+                    continue
+                found[node.id] = None
+                if card_text(node):
+                    waiting.append((card_text(node), node))
+    return list(found)
 
 
 def resolve_report_links(graph: "Graph") -> dict[str, "Connection"]:

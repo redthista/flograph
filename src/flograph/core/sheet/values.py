@@ -103,7 +103,7 @@ def format_number(value: float) -> str:
     rounded = round(value, 10)  # hide binary-float noise like 31.500000000000004
     if rounded == int(rounded) and abs(rounded) < 1e16:
         return str(int(rounded))
-    return repr(rounded)
+    return repr(float(rounded))     # a numpy one's repr names its type too
 
 
 def format_value(value) -> str:

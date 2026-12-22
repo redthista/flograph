@@ -15,6 +15,8 @@ from __future__ import annotations
 
 from collections import deque
 
+from . import clock
+
 UNITS = ("days", "hours", "weeks")
 CALENDAR_DAYS = "calendar days"
 WORKING_DAYS = "working days (Mon-Fri)"
@@ -291,7 +293,10 @@ def _origin(project_start, starts, pd):
             raise ValueError(
                 f"Project start is not a date: {project_start!r}") from None
     pinned = [s for s in (starts or []) if s is not None]
-    return min(pinned) if pinned else pd.Timestamp.now().normalize()
+    if pinned:
+        return min(pinned)
+    clock.note_day()            # tomorrow it starts tomorrow
+    return pd.Timestamp.now().normalize()
 
 
 def _roll(when, pd):

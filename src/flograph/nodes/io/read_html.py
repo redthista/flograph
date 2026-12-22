@@ -12,11 +12,14 @@ says which row holds the column names.
 
 `count` reports how many tables matched, so you can wire a check on it. Needs
 `lxml` (or `beautifulsoup4` + `html5lib`).
+
+Run reads a local file again when it has changed. It can't tell for a web
+page: reset the node (**Reset Selected Caches**) to fetch it again.
 """
 NODE = {
     "label": "Read HTML Tables",
     "category": "IO",
-    "version": "1.0",
+    "version": "1.1",
     "inputs": [("html", "any", {"optional": True})],
     "outputs": [("table", "dataframe"), ("count", "number")],
 }
@@ -43,6 +46,8 @@ def run(ctx, html=None):
 
     import pandas as pd
 
+    from flograph.sources import look, note_reads
+
     p = ctx.params
     url = (p.get("url") or "").strip()
     if html is None and not url:
@@ -64,6 +69,8 @@ def run(ctx, html=None):
     source = html if html is not None else url
     if isinstance(source, str) and "<" in source and ">" in source:
         source = _io.StringIO(source)
+    elif isinstance(source, str):
+        note_reads(look(source))
 
     try:
         tables = pd.read_html(source, **kwargs)

@@ -67,6 +67,35 @@ def test_bundle_assets_and_workflow_export(registry, tmp_path):
     assert ManagedFolder.from_params(serialization.load(export, registry).node(node.id).params) == folder
 
 
+def test_only_a_flow_with_stored_files_is_closed_to_older_versions(
+        registry, tmp_path):
+    """Before 0.1.31 a flow with stored files opened without a word and lost
+    them at the next save. Those versions do refuse a schema they don't know,
+    so a flow gets the newer one for as long as it holds files, and no
+    longer (flograph issue #148)."""
+    graph = Graph()
+    node = graph.add_node(registry.instantiate("flograph.io.managed_folder"))
+    bundle, export = tmp_path / "flow.flograph", tmp_path / "flow.flowf"
+
+    def schemas():
+        write_project(bundle, plan_project_save(graph, OutputCache()))
+        serialization.save(graph, export)
+        with zipfile.ZipFile(bundle) as archive:
+            saved = json.loads(archive.read("project.json"))
+        return (saved["schema"],
+                json.loads(export.read_text(encoding="utf-8"))["schema"])
+
+    assert schemas() == (1, 1)
+    folder = ManagedFolder().with_file("lookup.csv", b"id,price\n1,20\n")
+    graph.set_param(node.id, FILES_PARAM, folder.to_param())
+    assert schemas() == (2, 2)
+    for path in (bundle, export):
+        restored = serialization.load(path, registry)
+        assert ManagedFolder.from_params(restored.node(node.id).params) == folder
+    graph.set_param(node.id, FILES_PARAM, ManagedFolder().to_param())
+    assert schemas() == (1, 1)
+
+
 def test_visual_import_and_undo(qapp, registry, tmp_path):
     graph = Graph()
     stack = QUndoStack()

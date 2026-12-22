@@ -40,13 +40,19 @@ def _state_color(item) -> QColor:
     if node.bypassed:
         # like a pin, its "done" says nothing about the node's own work
         return theme.BYPASS
-    if node.status != NodeStatus.IDLE:
+    if node.status != NodeStatus.IDLE and not _is_hollow(node):
         return theme.status_color(node.status)
     if node.color:
         # same tint as the card header, so a node reads as the same colour
         # in the minimap as it does on the canvas
         return theme.tint(theme.NODE_HEADER, node.color, theme.TINT_STRONG)
     return theme.NODE_HEADER.lighter(150)
+
+
+def _is_hollow(node) -> bool:
+    """Done, but out of date: only outlined in green, as its light is."""
+    return (node.status == NodeStatus.DONE and node.dirty
+            and not node.frozen and not node.bypassed)
 
 
 def _node_brush(item) -> QColor:
@@ -69,7 +75,8 @@ def _node_brush(item) -> QColor:
 
 
 def _node_pen(item):
-    """The border: an outline on a locked node, nothing otherwise.
+    """The border: an outline on a locked node or an out-of-date result,
+    nothing otherwise.
 
     Locking says nothing about the run — it is about editing — so it must
     not take the one channel that does. Putting it on the border instead
@@ -78,6 +85,8 @@ def _node_pen(item):
     """
     if item.node.locked:
         return QPen(theme.NODE_TEXT, 1)
+    if _is_hollow(item.node):
+        return QPen(theme.status_color(NodeStatus.DONE), 1)
     return Qt.NoPen
 
 
@@ -133,6 +142,7 @@ class Minimap(QWidget):
         self._stale = True
         self._watched = None
         self._stale_since = 0.0
+        self._settle_from = 0.0
         self._settle = QTimer(self)
         self._settle.setSingleShot(True)
         self._settle.setInterval(self.SETTLE_MS)
@@ -170,7 +180,11 @@ class Minimap(QWidget):
             if not self._settle.isActive():
                 self._settle.start(0)
             return
-        self._settle.start(self.SETTLE_MS)
+        # one edit can be hundreds of these, and starting a timer is the dear
+        # part: once is enough for all that arrive together
+        if now - self._settle_from > 0.02 or not self._settle.isActive():
+            self._settle_from = now
+            self._settle.start(self.SETTLE_MS)
 
     def _retake(self) -> None:
         if self._stale and self.isVisible() and not self._collapsed:

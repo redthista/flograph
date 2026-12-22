@@ -47,6 +47,7 @@ class TestListsRenderAsStacks:
         node = graph.add_node(registry.instantiate("flograph.util.constant"))
         graph.set_label(node.id, "Per Region")
         cache.set(node.id, {"value": figures(3)}, 0.0)
+        graph.mark_clean(node.id)
 
         rendered = render_report("![[Per Region]]", graph, cache)
         html = rendered.document.toHtml()
@@ -68,6 +69,7 @@ class TestListsRenderAsStacks:
         node = graph.add_node(registry.instantiate("flograph.util.constant"))
         graph.set_label(node.id, "Nothing")
         cache.set(node.id, {"value": []}, 0.0)
+        graph.mark_clean(node.id)
         rendered = render_report("![[Nothing]]", graph, cache)
         assert rendered.problems == ["“Nothing” produced an empty list"]
 

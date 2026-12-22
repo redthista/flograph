@@ -1025,7 +1025,10 @@ class TitleBar(QWidget):
         self._set_running(False)
         self.on_selection(0)
         window.engine.run_started.connect(lambda: self._set_running(True))
-        window.engine.run_finished.connect(lambda ok: self._set_running(False))
+        window.engine.run_finished.connect(
+            lambda ok: self._set_running(window.engine.active))
+        window.engine.sources_checking.connect(
+            lambda looking: self._set_running(looking or window.engine.active))
 
         # the Flo Assistant: opens and closes its dock, lit while it is open
         self._flo_btn = QToolButton()

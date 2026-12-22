@@ -1,12 +1,17 @@
 """The Run Flow node uses the headless runner and returns a named output."""
+import json
+import os
+import pickle
 import subprocess
 import sys
 
 import pytest
 
 from flograph.core import Graph, NodeRegistry, compile_run, serialization
+from flograph.engine import ExecutionEngine
 from flograph.engine.cache import OutputCache
 from flograph.engine.cache_persistence import save_cache
+from flograph.sources import Reading
 from tests.conftest import FakeContext
 
 
@@ -41,6 +46,8 @@ def _save_cached_output(project, graph, producer, output, value):
     cache.set(producer.id, {"result": value}, 0.0)
     cache.set(output.id, {"value": value}, 0.0,
               alias_of=producer.id, alias_port="result")
+    graph.mark_clean(producer.id)
+    graph.mark_clean(output.id)
     save_cache(graph, cache, project)
 
 
@@ -58,7 +65,6 @@ def test_headless_runner_captures_a_named_flow_output(tmp_path, registry):
         capture_output=True, text=True, timeout=30)
 
     assert result.returncode == 0, result.stderr
-    import pickle
     with captured.open("rb") as stream:
         assert pickle.load(stream) == 42
 
@@ -179,3 +185,150 @@ def test_flow_output_requires_a_name(registry):
 
     assert run(FakeContext(params={"name": "answer"}), value=42) == {
         "value": 42}
+
+
+# -- when the child runs again (flograph issue #144) ------------------------
+
+def _child_that_answers(monkeypatch, said):
+    """Stand in for the child process: it captures 7 and leaves `said` (text,
+    or None for nothing) as its account of what it read."""
+    class Child:
+        returncode = 0
+
+        def __init__(self, command, **_options):
+            captured = command[command.index("--capture-file") + 1]
+            with open(captured, "wb") as stream:
+                pickle.dump(7, stream)
+            if said is not None:
+                with open(captured + ".reads", "w", encoding="utf-8") as out:
+                    out.write(said)
+
+        def poll(self):
+            return self.returncode
+    monkeypatch.setattr(subprocess, "Popen", Child)
+
+
+READ = {"kind": "file", "path": os.path.abspath("prices.csv"), "sig": [3, 4]}
+
+
+@pytest.mark.parametrize("said, noted", [
+    (json.dumps({"when": 1.0, "reads": [READ]}), [READ]),
+    (None, []),
+    ("{half a fi", []),
+    (json.dumps({"when": 1.0, "reads": "none"}), []),
+    (json.dumps([1, 2]), []),
+], ids=["said", "nothing", "cut short", "not reads", "not a record"])
+def test_what_the_child_read_counts_as_read_here(
+        tmp_path, registry, monkeypatch, said, noted):
+    project, _, _, _ = _child_project(tmp_path, registry)
+    params = registry.get("flograph.scripting.run_flow").default_params()
+    params.update(project=str(project), output="answer")
+    _child_that_answers(monkeypatch, said)
+
+    with Reading([]) as reading:
+        assert _run_node(registry, FakeContext(params=params)) == {"value": 7}
+
+    record = reading.record()
+    assert (record["reads"] if record else []) == noted
+
+
+class Parent:
+    """A parent flow whose one step runs a child that adds up a CSV."""
+
+    def __init__(self, qtbot, tmp_path, registry):
+        self.qtbot = qtbot
+        self.csv = tmp_path / "numbers.csv"
+        self.csv.write_text("n\n1\n2\n")
+        self.child = Graph()
+        read = self.child.add_node(
+            registry.instantiate("flograph.io.read_csv"))
+        self.child.set_param(read.id, "path", str(self.csv))
+        self.total = self.child.add_node(
+            registry.instantiate("flograph.scripting.python_script"))
+        self.add_up(1)
+        output = self.child.add_node(
+            registry.instantiate("flograph.scripting.flow_output"))
+        self.child.set_param(output.id, "name", "answer")
+        self.child.connect(read.id, read.spec.outputs[0].name,
+                           self.total.id, "df")
+        self.child.connect(self.total.id, "result", output.id, "value")
+        self.project = tmp_path / "child.flograph"
+        serialization.save(self.child, self.project)
+
+        self.graph = Graph()
+        self.node = self.graph.add_node(
+            registry.instantiate("flograph.scripting.run_flow"))
+        self.graph.set_param(self.node.id, "project", str(self.project))
+        self.graph.set_param(self.node.id, "output", "answer")
+        self.engine = ExecutionEngine(self.graph)
+        self.started = []
+        self.over = []
+        self.engine.node_started.connect(
+            lambda node_id, *_: self.started.append(node_id))
+        self.engine.run_finished.connect(self.over.append)
+        self.engine.nothing_to_run.connect(lambda _info: self.over.append(None))
+
+    def add_up(self, times):
+        self.child.set_code(self.total.id, '''
+NODE = {"label": "Add up", "category": "Scripting", "version": "1.0",
+        "inputs": [("df", "dataframe")], "outputs": [("result", "number")]}
+def run(ctx, df):
+    return {"result": int(df["n"].sum()) * %d}
+''' % times)
+
+    def run(self):
+        """`(the value now, how many times the child was started)`."""
+        self.started.clear()
+        self.over.clear()
+        self.engine.run_all()
+        self.qtbot.waitUntil(lambda: bool(self.over), timeout=60000)
+        assert self.over != [False]
+        entry = self.engine.cache.get(self.node.id)
+        return entry.outputs["value"], len(self.started)
+
+
+@pytest.fixture
+def parent(qtbot, tmp_path, registry, monkeypatch):
+    monkeypatch.setenv("FLOGRAPH_USER_DIR", str(tmp_path / "user"))
+    return Parent(qtbot, tmp_path, registry)
+
+
+def test_a_file_that_changes_behind_the_child_gives_the_new_number(parent):
+    assert parent.run() == (3, 1)
+    assert parent.run() == (3, 0)
+    parent.csv.write_text("n\n10\n20\n30\n")
+    assert parent.run() == (60, 1)
+    assert parent.run() == (60, 0)
+
+
+def test_a_child_flow_that_changes_gives_the_new_number(parent):
+    assert parent.run() == (3, 1)
+    parent.add_up(100)
+    serialization.save(parent.child, parent.project)
+    assert parent.run() == (300, 1)
+    assert parent.run() == (300, 0)
+
+
+def test_always_run_child_means_every_run(parent):
+    parent.graph.set_param(parent.node.id, "always_run", True)
+    assert parent.run() == (3, 1)
+    assert parent.run() == (3, 1)
+
+
+def test_a_saved_child_answer_still_brings_its_files_along(parent, tmp_path):
+    """The child hands back its saved result without running, and what that
+    result was made from counts all the same."""
+    engine = ExecutionEngine(parent.child)
+    over = []
+    engine.run_finished.connect(over.append)
+    engine.run_all()
+    parent.qtbot.waitUntil(lambda: bool(over), timeout=60000)
+    save_cache(parent.child, engine.cache, parent.project)
+
+    lines = []
+    parent.engine.node_log.connect(lambda _n, line, _s: lines.append(line))
+    assert parent.run() == (3, 1)
+    assert any("using saved output" in line for line in lines)
+    assert parent.run() == (3, 0)
+    parent.csv.write_text("n\n10\n20\n30\n")
+    assert parent.run() == (60, 1)

@@ -87,6 +87,32 @@ class TestReportEdges:
         graph.set_label(headline.id, "Headline")
         assert graph.report_sources(saver.id) == [headline.id]
 
+    def test_a_report_card_on_the_page_brings_what_it_shows(
+            self, flow, registry):
+        """Its text is set on the page too: the nodes that names, the ones
+        wired to it, and the same of a card shown in it."""
+        graph, headline, saver = flow
+        costs = graph.add_node(echo("Costs"))
+        rate = graph.add_node(echo("Rate"))
+        graph.add_node(echo("a"))       # an input's name is its wire
+        outer, inner = (graph.add_node(registry.instantiate(
+            "flograph.viz.report_card")) for _ in range(2))
+        graph.set_label(outer.id, "Summary")
+        graph.connect(inner.id, "text", outer.id, "a")
+        graph.connect(rate.id, "value", inner.id, "a")
+        graph.set_param(outer.id, "text", "![[a]] and ![[costs]]")
+        # each shows the other: that has to end somewhere
+        graph.set_param(inner.id, "text", "![[Headline]] ![[a]] ![[Summary]]")
+        graph.set_page_body("r1", "![[Summary]]")
+        assert set(graph.report_sources(saver.id)) == {
+            outer.id, inner.id, headline.id, costs.id, rate.id}
+
+        graph.mark_clean(saver.id)
+        graph.set_param(inner.id, "text", "Nothing here")
+        assert set(graph.report_sources(saver.id)) == {
+            outer.id, inner.id, costs.id}
+        assert saver.dirty
+
     def test_a_page_embedding_something_downstream_is_a_loop(self, flow):
         graph, headline, saver = flow
         after = graph.add_node(echo("After"))
@@ -204,6 +230,49 @@ class TestSaving:
         assert saver.dirty
         assert wait_run(qtbot, engine, engine.run_all)
         assert "flat" in target.read_text(encoding="utf-8")
+
+    @pytest.mark.parametrize("wired", [False, True])
+    def test_so_does_one_inside_a_report_card(self, qtbot, exporting, registry,
+                                              tmp_path, wired):
+        """The file kept the old figure, and Save Report stayed green. One
+        wired to the card, with Drop Output on, had gone before the page was
+        drawn."""
+        graph, engine, headline, saver = exporting
+        card = graph.add_node(registry.instantiate("flograph.viz.report_card"))
+        graph.set_label(card.id, "Summary")
+        graph.set_param(card.id, "text",
+                        "So: ![[a]]" if wired else "So: ![[Headline]]")
+        if wired:
+            graph.connect(headline.id, "value", card.id, "a")
+            graph.set_drop_output(headline.id, True)
+        graph.set_page_body("r1", "![[Summary]]")
+        target = tmp_path / "r.html"
+        graph.set_param(saver.id, "path", str(target))
+        assert wait_run(qtbot, engine, engine.run_all)
+        assert "Sales are" in target.read_text(encoding="utf-8")
+        graph.set_param(headline.id, "text", "Sales are flat")
+        assert saver.dirty
+        assert wait_run(qtbot, engine, engine.run_all)
+        assert "flat" in target.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("where", ["page", "card", "card in a card"])
+def test_a_page_with_the_date_on_it_is_saved_again_the_next_day(
+        qtbot, exporting, registry, tmp_path, where):
+    from flograph import sources
+    graph, engine, _headline, saver = exporting
+    text = "As of ![[Flograph.date]]"
+    for label in {"page": [], "card": ["A"], "card in a card": ["A", "B"]}[
+            where]:
+        card = graph.add_node(registry.instantiate("flograph.viz.report_card"))
+        graph.set_label(card.id, label)
+        graph.set_param(card.id, "text", text)
+        text = f"![[{label}]]"
+    graph.set_page_body("r1", text)
+    graph.set_param(saver.id, "path", str(tmp_path / "r.html"))
+    assert wait_run(qtbot, engine, engine.run_all)
+    assert [r["path"] for r in engine.cache.reads[saver.id]["reads"]
+            if r["kind"] == sources.CLOCK] == ["day"]
 
 
 def test_headless_says_why(qtbot, flow, tmp_path):

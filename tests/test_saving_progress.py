@@ -353,6 +353,9 @@ class TestSaveBeforeProjectSwitch:
         window._project_path = str(outgoing)
         window.undo_stack.push(SetParamCommand(
             window.graph, cached_constant.id, "value", "changed"))
+        # something for the background to write: the edit dropped it
+        window.engine.cache.set(cached_constant.id, {"value": "changed"},
+                                wall_time=0.01)
         monkeypatch.setattr(mod.QMessageBox, "question",
                             lambda *a, **k: mod.QMessageBox.Save)
         original_write = cache_persistence.write_project

@@ -16,26 +16,10 @@ from pathlib import Path
 
 from PySide6.QtCore import QObject, Signal
 
+from flograph.core.page_setup import shows_date
+from flograph.core.reportlinks import card_text, embedded_nodes
 from flograph.engine import report_export
 from flograph.engine.report_export import ExportRequest, ReportExportError
-
-
-def stale_embeds(graph, body: str) -> list[str]:
-    """Embeds whose cached output is not what the flow makes now — a node
-    that failed keeps its last good result, and one that was skipped
-    because something above it failed keeps an older one. The render draws
-    either without complaint, so they are named here."""
-    from flograph.core.node import NodeStatus
-    from flograph.core.reportlinks import embedded_nodes
-
-    problems = []
-    for node_id in embedded_nodes(graph, body):
-        node = graph.nodes[node_id]
-        if node.status == NodeStatus.ERROR:
-            problems.append(f"“{node.label}” failed")
-        elif node.dirty:
-            problems.append(f"“{node.label}” is out of date")
-    return problems
 
 
 class ReportNodeExporter(QObject):
@@ -108,6 +92,12 @@ class ReportNodeExporter(QObject):
         if page is None or page.kind != "report":
             raise ReportExportError("choose the report page to save")
         report_export.prepare_path(request, page.title)
+        # a Report card on the page is set there as its text
+        texts = [page.body, *(card_text(graph.nodes[node_id]) or ""
+                              for node_id in embedded_nodes(graph, page.body))]
+        request.dated = request.fmt != "Markdown" and (
+            any("[[flograph.date" in text.casefold() for text in texts)
+            or shows_date(page.setup))
         if request.fmt == "Markdown":
             # the page as written: nothing to render, so nothing can be
             # missing from it — embeds stay as the ![[…]] they are
@@ -122,8 +112,7 @@ class ReportNodeExporter(QObject):
                                  page_break_rule=False,
                                  live=request.fmt == "HTML"
                                  or request.want_html)
-        request.problems = [*stale_embeds(graph, page.body),
-                            *rendered.problems]
+        request.problems = [*rendered.out_of_date, *rendered.problems]
         if request.abandoned:
             return
         if request.problems and not request.save_anyway:

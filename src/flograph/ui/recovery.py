@@ -73,7 +73,10 @@ class RecoveryKeeper(QObject):
 
     def _write(self) -> Future:
         began = time.perf_counter()
-        project = serialization.graph_to_dict(self._window.graph)
+        graph = self._window.graph
+        # as a save does, or the copy would say what the frames held then
+        graph.frame_holds = self._window.scene.flagged_frame_members()
+        project = serialization.graph_to_dict(graph)
         here = time.perf_counter() - began
         turn, path = self._copy.next_turn(), self._window._project_path
 

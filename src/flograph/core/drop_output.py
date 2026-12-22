@@ -16,6 +16,7 @@ from __future__ import annotations
 from typing import Iterable
 
 from .ports import is_flow
+from .varlinks import uses_env
 
 
 def readers(graph, node_id: str) -> set[str]:
@@ -42,7 +43,8 @@ def can_drop_output(graph, node) -> bool:
     return bool(node.spec.outputs) and not shows_output(graph, node)
 
 
-def settled_on_open(graph, restored: Iterable[str]) -> list[str]:
+def settled_on_open(graph, restored: Iterable[str],
+                    behind: Iterable[str] = ()) -> list[str]:
     """The dropping nodes a reopened project can count as having run.
 
     Nothing of theirs is saved, so the cache cannot vouch for them. Their
@@ -51,12 +53,16 @@ def settled_on_open(graph, restored: Iterable[str]) -> list[str]:
     A dropping node whose every reader was restored (or is itself settled —
     a chain of them) is clean, and a Run All does not run it for nothing.
     One with no readers at all has nothing to vouch for it, and stays dirty.
+    So does one that reads a secret: like any other that does, it runs again
+    after opening, since nothing in the file says which secret it was run with.
+    And one that was out of date when its value was let go (`behind`).
     """
     done = set(restored)
     settled: list[str] = []
     for node_id in reversed(graph.topo_order()):
         node = graph.nodes[node_id]
-        if not node.drop_output or node_id in done:
+        if (not node.drop_output or node_id in done or uses_env(node)
+                or node_id in behind):
             continue
         mine = readers(graph, node_id)
         if mine and mine <= done:

@@ -98,8 +98,11 @@ def test_bad_json_rejected(registry, tmp_path):
 
 
 def test_newer_schema_rejected(registry):
-    with pytest.raises(GraphError, match="newer than this flograph"):
-        graph_from_dict({"schema": SCHEMA_VERSION + 1, "graph": {}}, registry)
+    with pytest.raises(GraphError, match="newer than this flograph") as said:
+        graph_from_dict({"schema": SCHEMA_VERSION + 1, "graph": {},
+                         "flograph_version": "9.8.7"}, registry)
+    assert "saved by a newer flograph (9.8.7). Update flograph to open it" \
+        in str(said.value)
 
 
 def test_unknown_type_becomes_broken_placeholder(registry):
@@ -239,3 +242,122 @@ class TestAWireThatNoLongerFits:
         save(restored, tmp_path / "p.json")
         again = load(tmp_path / "p.json", registry)
         assert again.connections == {} and again.dropped_connections == []
+
+
+def test_a_node_says_which_edition_it_was_saved_with(registry):
+    graph = build_project_graph(registry)
+    entries = graph_to_dict(graph)["graph"]["nodes"]
+    for entry in entries:
+        assert entry["version"] == graph.nodes[entry["id"]].spec.version
+
+    # a script need not declare one, and then the file says nothing
+    script = next(n for n in graph.nodes.values()
+                  if n.type_id == "flograph.scripting.python_script")
+    graph.set_code(script.id, '''
+NODE = {"label": "Mine", "category": "Test", "inputs": [("in1", "any")],
+        "outputs": [("out1", "any")]}
+def run(ctx, in1):
+    return {"out1": in1}
+''')
+    entry = next(e for e in graph_to_dict(graph)["graph"]["nodes"]
+                 if e["id"] == script.id)
+    assert "version" not in entry
+
+
+def test_the_edition_in_the_file_is_not_read_back(registry):
+    graph = build_project_graph(registry)
+    data = graph_to_dict(graph)
+    before = json.loads(json.dumps(data))
+    for entry in data["graph"]["nodes"]:
+        entry["version"] = "99.0"
+    restored = graph_from_dict(data, registry)
+    assert not any(n.spec.broken for n in restored.nodes.values())
+    assert graph_to_dict(restored) == before
+
+
+def test_a_node_that_is_not_installed_keeps_its_edition(registry):
+    """Whoever has the node needs to know which one the flow was made with."""
+    data = {"schema": 1, "graph": {"nodes": [
+        {"id": "a", "type": "pack.sap.read_orders", "version": "2.3",
+         "params": {"x": 1}, "code": None},
+        {"id": "b", "type": "pack.sap.read_orders", "code": None}]}}
+    graph = graph_from_dict(data, registry)
+    assert all(node.spec.broken for node in graph.nodes.values())
+    first, second = graph_to_dict(graph)["graph"]["nodes"]
+    assert first["version"] == "2.3" and first["params"] == {"x": 1}
+    assert "version" not in second
+
+
+class TestWhatAFrameHoldsBack:
+    def _frame(self, graph, registry, **flags):
+        node = graph.add_node(registry.instantiate("flograph.util.constant"))
+        graph.add_frame(Frame(id="f1", title="Stage", **flags))
+        graph.frame_holds["f1"] = [node.id, "deleted-since"]
+        return node
+
+    @pytest.mark.parametrize("flags", [{"active": False}, {"manual": True}])
+    def test_it_survives_a_round_trip(self, registry, flags):
+        graph = Graph()
+        node = self._frame(graph, registry, **flags)
+        data = json.loads(json.dumps(graph_to_dict(graph)))
+        assert data["graph"]["frames"][0]["holds"] == [node.id]
+        restored = graph_from_dict(data, registry)
+        assert restored.frame_holds == {"f1": [node.id]}
+        assert graph_to_dict(restored) == data
+
+    @pytest.mark.parametrize("change, still_true", [
+        (lambda g: g["nodes"][0].update(pos=[900, 0]), False),
+        (lambda g: g["nodes"][0].update(canvas="tab"), False),
+        (lambda g: g["nodes"].append({**g["nodes"][0], "id": "added"}), False),
+        (lambda g: g["frames"][0].update(rect=[0, 0, 9000, 9000]), False),
+        (lambda g: g["frames"][1].update(collapsed=True), False),
+        (lambda g: g["frames"][0].pop("holds_layout"), False),
+        (lambda g: g["frames"][0].update(rect="wide"), False),
+        # and what has nothing to do with where things are
+        (lambda g: g["nodes"][0].update(label="Renamed", locked=True), True),
+        (lambda g: g["nodes"].reverse(), True),
+        (lambda g: g["frames"][0].update(rect=[0, 0, 300, 200]), True),
+    ], ids=["moved", "other canvas", "added", "wider frame", "other frame",
+            "no mark", "nonsense", "renamed", "reordered", "whole numbers"])
+    def test_it_is_only_true_of_the_layout_it_was_saved_with(
+            self, registry, change, still_true):
+        """A script that moves a node into the frame, or adds one there, has
+        no canvas to ask what the frame holds now."""
+        graph = Graph()
+        node = self._frame(graph, registry, active=False)
+        graph.add_node(registry.instantiate("flograph.util.constant"))
+        graph.add_frame(Frame(id="f2", title="Other"))
+        data = json.loads(json.dumps(graph_to_dict(graph)))
+        change(data["graph"])
+        if data["graph"]["frames"][0]["rect"] == "wide":
+            from flograph.core.serialization import _saved_holds
+            assert _saved_holds(data["graph"]) == {}
+            return
+        assert graph_from_dict(data, registry).frame_holds == (
+            {"f1": [node.id]} if still_true else {})
+
+    def test_a_script_that_loads_moves_and_saves_is_noticed_too(self, registry):
+        graph = Graph()
+        node = self._frame(graph, registry, active=False)
+        loaded = graph_from_dict(graph_to_dict(graph), registry)
+        loaded.move_node(node.id, (900.0, 0.0))
+        assert graph_from_dict(graph_to_dict(loaded), registry).frame_holds == {}
+        # with a canvas to ask, it is an answer again
+        loaded.frame_holds = {"f1": []}
+        assert graph_from_dict(graph_to_dict(loaded),
+                               registry).frame_holds == {"f1": []}
+
+    def test_a_frame_that_holds_nothing_back_says_nothing(self, registry):
+        graph = Graph()
+        self._frame(graph, registry)
+        data = graph_to_dict(graph)
+        assert "holds" not in data["graph"]["frames"][0]
+        assert graph_from_dict(data, registry).frame_holds == {}
+
+    def test_nothing_in_it_is_not_the_same_as_not_known(self, registry):
+        graph = Graph()
+        graph.add_frame(Frame(id="empty", title="E", manual=True))
+        graph.add_frame(Frame(id="older", title="O", manual=True))
+        graph.frame_holds["empty"] = []
+        restored = graph_from_dict(graph_to_dict(graph), registry)
+        assert restored.frame_holds == {"empty": []}

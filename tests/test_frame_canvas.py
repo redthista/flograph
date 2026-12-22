@@ -11,6 +11,7 @@ from PySide6.QtCore import QPointF, QRectF, QSettings
 from flograph.core import Frame, FramePort
 from flograph.core.page_nav import CANVAS_KIND
 from flograph.core.serialization import graph_from_dict, graph_to_dict
+from flograph.engine.headless import frame_members
 from flograph.ui import mainwindow as mw
 from flograph.ui.commands import SetFrameCanvasCommand
 from flograph.ui.mainwindow import MainWindow
@@ -207,6 +208,107 @@ class TestTurningItBack:
         assert frame.rect == (0.0, 0.0, 600.0, 400.0)
         assert window.graph.nodes[inside_a.id].canvas == ""
         assert not window.graph.pages
+
+
+class TestSwitchedOffOrHeld:
+    """What a box holds back is what is on its canvas, and it is still that
+    after a save, for `flograph run` to go by."""
+
+    def _flag(self, window, frame_id="f1"):
+        window.graph.set_frame_run_flag(frame_id, "active", False)
+
+    def _held(self, window, frame_id="f1"):
+        return set(window.scene.flagged_frame_members()[frame_id])
+
+    def _without_a_canvas(self, window, registry):
+        """The answer for the same file from a flograph that did not write
+        down what its frames hold."""
+        data = graph_to_dict(window.graph)
+        for entry in data["graph"]["frames"]:
+            entry.pop("holds", None)
+        known, unknown = frame_members(graph_from_dict(data, registry))
+        return {k: set(v) for k, v in known.items()}, [f.id for f in unknown]
+
+    def test_a_box_keeps_hold_of_what_the_frame_had(self, window, registry,
+                                                    flow):
+        _source, inside_a, inside_b, _after = flow
+        inside = {inside_a.id, inside_b.id}
+        self._flag(window)
+        assert self._held(window) == inside
+        window._frame_to_canvas("f1")
+        assert self._held(window) == inside
+        assert window.scene.node_items[inside_a.id].held_by_frame() is False
+        window._capture_view_state()
+        saved = graph_from_dict(graph_to_dict(window.graph), registry)
+        assert set(saved.frame_holds["f1"]) == inside
+        assert self._without_a_canvas(window, registry) == ({"f1": inside}, [])
+        window._canvas_to_frame("f1")
+        assert self._held(window) == inside
+        window.undo_stack.undo()
+        assert self._held(window) == inside
+
+    def test_run_frame_runs_what_is_on_its_canvas(self, window, flow):
+        source, inside_a, inside_b, _after = flow
+        inside = {inside_a.id, inside_b.id}
+        window._frame_to_canvas("f1")
+        window.graph.move_node(source.id, tuple(
+            window.graph.frames["f1"].rect[:2]))
+        assert set(window._frame_node_ids_by_id("f1")) == inside
+        assert set(window._frame_node_ids("Cleaning")) == inside
+
+    def test_what_the_box_is_parked_over_is_not_in_it(self, window, registry,
+                                                      flow):
+        source, inside_a, inside_b, _after = flow
+        self._flag(window)
+        window._frame_to_canvas("f1")
+        window.graph.move_node(source.id, tuple(
+            window.graph.frames["f1"].rect[:2]))
+        assert self._held(window) == {inside_a.id, inside_b.id}
+
+    def test_dragging_the_box_leaves_its_canvas_alone(self, window, flow):
+        source, _inside_a, _inside_b, _after = flow
+        graph, scene = window.graph, window.scene
+        window._frame_to_canvas("f1")
+        box = scene.frame_items["f1"]
+        start = box.pos()
+        graph.move_node(source.id, (start.x() + 20, start.y() + 20))
+        before = {n: node.pos for n, node in graph.nodes.items()}
+        assert box.carried_items() == ([], [])
+        box.setSelected(True)
+        starts = scene.begin_group_drag()
+        box.setPos(start + QPointF(200.0, 100.0))
+        assert box.pos() != start
+        scene.commit_group_move(starts)
+        assert tuple(graph.frames["f1"].rect[:2]) == (box.pos().x(),
+                                                      box.pos().y())
+        assert {n: node.pos for n, node in graph.nodes.items()} == before
+
+    @pytest.mark.parametrize("fold", [False, True])
+    def test_a_frame_around_the_box_reaches_into_it(self, window, registry,
+                                                    flow, fold):
+        source, inside_a, inside_b, after = flow
+        graph = window.graph
+        deeper = graph.add_node(registry.instantiate(FILTER, pos=(170, 420)))
+        graph.add_frame(Frame(id="deep", title="Deeper",
+                              rect=(100, 380, 300, 200)))
+        graph.update_frame("f1", rect=(0, 0, 600, 700))
+        window._frame_to_canvas("deep")     # a box inside the box
+        window._frame_to_canvas("f1")
+        graph.add_frame(Frame(id="outer", title="Outer",
+                              rect=(-700, -100, 1200, 900)))
+        self._flag(window, "outer")
+        if fold:
+            window.scene.frame_items["outer"].toggle_collapsed()
+        reach = {source.id, inside_a.id, inside_b.id, deeper.id}
+        assert self._held(window, "outer") == reach
+        assert after.id not in reach
+        known, unknown = self._without_a_canvas(window, registry)
+        # an open frame can only be answered for by the canvas
+        assert (known, unknown) == (({"outer": reach}, []) if fold
+                                    else ({}, ["outer"]))
+        if fold:    # and what a drag of it takes is on this canvas only
+            carried, _frames = window.scene.frame_items["outer"].carried_items()
+            assert [item.node.id for item, _off in carried] == [source.id]
 
 
 class TestSaving:

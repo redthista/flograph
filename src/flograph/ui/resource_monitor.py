@@ -44,10 +44,10 @@ _WARN_LABEL_STYLE = "color: #eab308; font-size: 8pt; padding: 0 4px;"
 # When to say the project is the reason the machine is filling up. Both have
 # to hold: a machine at 90% is not this flow's fault if the flow is holding
 # 200 MB, and a flow holding 12 GB on a 128 GB box is not a problem yet.
-# Nothing is ever evicted on the strength of this -- the cache invariant is
-# "a node is clean iff its outputs are cached", so dropping an entry behind
-# the user's back marks the node dirty and it silently re-runs later. Saying
-# so and leaving the choice with them is the honest half of that trade.
+# Nothing is ever evicted on the strength of this -- a node whose result has
+# gone has to run again to give it back, so dropping one behind the user's
+# back is a re-run they did not ask for. Saying so and leaving the choice
+# with them is the honest half of that trade.
 # "Is the machine short of memory" lives in the engine (engine.pressure) —
 # the scheduler acts on the same reading, and one definition acting in two
 # places beats two definitions drifting apart. Re-exported here because this

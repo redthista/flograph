@@ -11,6 +11,8 @@ from __future__ import annotations
 
 from typing import Any, Optional
 
+from . import clock
+
 
 def lines_to_values(raw: Any) -> list[str]:
     """A newline-separated param as a list of values: blanks dropped,
@@ -71,6 +73,9 @@ def preset_date(preset: str, days: int = 0, today=None) -> str:
     "" for "fixed", which is no preset at all."""
     import datetime
 
+    if preset in DATE_PRESETS[1:]:
+        clock.note({"start of week": clock.WEEK, "start of month": clock.MONTH,
+                    "start of year": clock.YEAR}.get(preset, clock.DAY))
     today = today or datetime.date.today()
     if preset == "today":
         day = today
@@ -120,6 +125,7 @@ def date_value(raw: Any, preset: str = "fixed", days: int = 0,
         return relative
     if allow_blank:
         return ""
+    clock.note_day()
     return datetime.date.today().isoformat()
 
 
@@ -327,22 +333,15 @@ def date_range_values(raw: Any, low: str = "", high: str = "",
     fresh control starts on — the window most dashboards open with.
     """
     import datetime
-    import json
 
     today = today or datetime.date.today()
     text = str(raw or "").strip()
-    preset, pair = "", None
-    if text in RANGE_PRESETS:
-        preset = text
-    elif text:
-        try:
-            parsed = json.loads(text)
-            if isinstance(parsed, list) and len(parsed) == 2:
-                pair = [as_iso_date(parsed[0]), as_iso_date(parsed[1])]
-        except ValueError:
-            pass
-    if pair is None or not all(pair):
+    preset = text if text in RANGE_PRESETS else ""
+    pair = _range_pair(text)
+    if pair is None:
         preset = preset or "last 30 days"
+        if not (preset == "whole range" and low and high):
+            clock.note(clock.MONTH if preset == "last month" else clock.DAY)
         start, end = _preset_window(preset, today, low, high)
     else:
         start, end = sorted(pair)
@@ -351,6 +350,26 @@ def date_range_values(raw: Any, low: str = "", high: str = "",
     if high:
         start, end = min(start, high), min(end, high)
     return (preset or CUSTOM_RANGE), start, end
+
+
+def _range_pair(text: str) -> "Optional[list[str]]":
+    """The two dates of a `["2026-01-01", "2026-12-31"]`, or None."""
+    import json
+
+    try:
+        parsed = json.loads(text)
+    except ValueError:
+        return None
+    if not isinstance(parsed, list) or len(parsed) != 2:
+        return None
+    pair = [as_iso_date(parsed[0]), as_iso_date(parsed[1])]
+    return pair if all(pair) else None
+
+
+def is_range(text: str) -> bool:
+    """Whether a Date Range takes this for what it says, and not for the
+    window a new one starts on."""
+    return text in RANGE_PRESETS or _range_pair(text) is not None
 
 
 def _preset_window(preset: str, today, low: str, high: str) -> tuple:
@@ -414,13 +433,24 @@ def datetime_value(raw: Any) -> str:
     a fixed point in the day, so the card and the run agree on it."""
     import datetime
 
-    text = str(raw or "").strip().replace(" ", "T")
-    try:
-        moment = datetime.datetime.fromisoformat(text[:16])
-    except ValueError:
+    moment = as_moment(raw)
+    if moment is None:
+        clock.note_day()
         moment = datetime.datetime.combine(datetime.date.today(),
                                            datetime.time())
     return moment.strftime("%Y-%m-%dT%H:%M")
+
+
+def as_moment(raw: Any):
+    """A date-and-time param as a `datetime`, or None if it is blank or can't
+    be read."""
+    import datetime
+
+    text = str(raw or "").strip().replace(" ", "T")
+    try:
+        return datetime.datetime.fromisoformat(text[:16])
+    except ValueError:
+        return None
 
 
 def colour_value(raw: Any, fallback: str = "#3b82f6") -> str:

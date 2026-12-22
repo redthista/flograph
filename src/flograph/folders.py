@@ -110,6 +110,24 @@ def discover(folder: str, extensions: Sequence[str], include: str = "",
              exclude: str = "", skip_prefixes: Sequence[str] = ("~",),
              recursive: bool = False, include_dirs: str = "",
              exclude_dirs: str = "") -> list[str]:
+    """`search`, noting what it found against the node that asked, so that
+    Run can tell when the same search would find something else (see
+    `flograph.sources`)."""
+    from .sources import note_found
+
+    args = {"extensions": list(extensions), "include": include,
+            "exclude": exclude, "skip_prefixes": list(skip_prefixes),
+            "recursive": recursive, "include_dirs": include_dirs,
+            "exclude_dirs": exclude_dirs}
+    files = search(folder, **args)
+    note_found(folder, args, files)
+    return files
+
+
+def search(folder: str, extensions: Sequence[str], include: str = "",
+           exclude: str = "", skip_prefixes: Sequence[str] = ("~",),
+           recursive: bool = False, include_dirs: str = "",
+           exclude_dirs: str = "") -> list[str]:
     """The files to read, in a stable order.
 
     `skip_prefixes` defaults to Excel's `~$…` lock files, which look like

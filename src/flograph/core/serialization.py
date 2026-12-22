@@ -1,6 +1,7 @@
 """Graph <-> JSON (.flograph project files).
 
-Versioned via an integer `schema` and a MIGRATIONS chain. Builtin nodes
+Versioned via an integer `schema` and a MIGRATIONS chain (see
+`SCHEMA_VERSION` for which one a file gets). Builtin nodes
 serialize by type_id only; a non-null "code" means the instance carries a
 script — a fork the user edited, or (see `_portable_code`) the library
 text of a `user.*` node, embedded so a project that uses custom nodes is
@@ -29,6 +30,7 @@ the cache too, lives in cache_persistence.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import zipfile
@@ -41,6 +43,7 @@ from . import dotenv, packs
 from .datatypes import PortType
 from .graph import (Connection, Frame, FramePort, Graph, GraphError, Page,
                     Shape, Tile)
+from .managed_folder import FILES_PARAM
 from .node import NodeInstance, NodeSpec, NodeStatus
 from .page_setup import PageSetup
 from .web_layout import WebSettings
@@ -56,7 +59,16 @@ from .user_nodes import USER_PREFIX
 # happens to share the interpreter (see flograph.version)
 FLOGRAPH_VERSION = _running_version("0.0.0+unknown")
 
-SCHEMA_VERSION = 1
+#: The newest schema this flograph reads. A file is *written* with the oldest
+#: one that holds everything in it (`_schema_for`), so what an older flograph
+#: can still open and save in full, it still opens.
+#:
+#: 2 is a flow with files stored in it. The versions before 0.1.31 know
+#: nothing of those: they open the flow without a word and drop the files at
+#: the next save (flograph issue #148). They do refuse a schema they have not
+#: heard of, so that is how the file says it is not for them.
+SCHEMA_VERSION = 2
+_PLAIN, _WITH_FILES = 1, 2
 
 
 def _preview_zoom(value) -> "Optional[float]":
@@ -77,8 +89,14 @@ def _preview_zoom(value) -> "Optional[float]":
     return zoom if math.isfinite(zoom) and zoom > 0 else None
 
 MIGRATIONS: dict[int, Callable[[dict], dict]] = {
-    # e.g. 1: _migrate_1_to_2
+    # nothing was laid out differently: 2 only says that there are files
+    _PLAIN: lambda data: {**data, "schema": _WITH_FILES},
 }
+
+
+def _schema_for(graph: Graph) -> int:
+    stored = any(n.params.get(FILES_PARAM) for n in graph.nodes.values())
+    return _WITH_FILES if stored else _PLAIN
 
 
 def _portable_code(node: NodeInstance) -> "str | None":
@@ -112,15 +130,19 @@ def _portable_code(node: NodeInstance) -> "str | None":
 def graph_to_dict(graph: Graph) -> dict[str, Any]:
     # only a flow that uses a node pack says so: every other file is as it was
     used_packs = packs.used_by(n.type_id for n in graph.nodes.values())
-    return {
+    data = {
         "flograph_version": FLOGRAPH_VERSION,
-        "schema": SCHEMA_VERSION,
+        "schema": _schema_for(graph),
         **({"packs": used_packs} if used_packs else {}),
         "graph": {
             "nodes": [
                 {
                     "id": n.id,
                     "type": n.type_id,
+                    # which edition of the node type this was saved with, for
+                    # whoever reads the file. Loading takes no notice of it:
+                    # the node here is whatever the library has.
+                    **({"version": n.spec.version} if n.spec.version else {}),
                     "pos": [n.pos[0], n.pos[1]],
                     "params": dict(n.params),
                     "code": _portable_code(n),
@@ -181,6 +203,7 @@ def graph_to_dict(graph: Graph) -> dict[str, Any]:
                     "z": f.z,
                     "active": f.active,
                     "manual": f.manual,
+                    **_holds_entry(graph, f),
                     "collapsed": f.collapsed,
                     "expanded_size": (list(f.expanded_size)
                                       if f.expanded_size else None),
@@ -277,6 +300,77 @@ def graph_to_dict(graph: Graph) -> dict[str, Any]:
             **_view_state_entry(graph),
         },
     }
+    _date_holds(graph, data["graph"])
+    return data
+
+
+def _holds_entry(graph: Graph, frame: Frame) -> dict[str, Any]:
+    """`{"holds": [node ids]}` for a frame that is switched off or runs only
+    when asked: the nodes that reaches, as the canvas last worked it out.
+
+    For `flograph run`, which has no canvas to ask (flograph issue #145). An
+    empty list is an answer, "nothing", and is written; a frame the canvas
+    has not been asked about has none, and says nothing.
+    """
+    if (frame.active and not frame.manual) or frame.id not in graph.frame_holds:
+        return {}
+    return {"holds": [node_id for node_id in graph.frame_holds[frame.id]
+                      if node_id in graph.nodes]}
+
+
+class _SavedHolds(dict):
+    """`Graph.frame_holds` as a file had it. A script that loads a project,
+    moves something and saves it has no canvas to ask again, so the answer
+    keeps the layout it was given for."""
+
+    layout = ""
+
+
+def _layout_mark(payload: dict[str, Any]) -> str:
+    """A short mark of what decides which nodes a frame reaches: where every
+    node and every frame is. "" if there is no telling."""
+    def numbers(values) -> list[float]:
+        return [float(value) for value in values]
+    try:
+        placed = [
+            sorted([str(n["id"]), numbers(n.get("pos") or ()),
+                    n.get("canvas") or ""] for n in payload.get("nodes", ())),
+            sorted([str(f["id"]), numbers(f.get("rect") or ()),
+                    f.get("canvas") or "", f.get("own_canvas") or "",
+                    bool(f.get("collapsed")), sorted(f.get("members") or ()),
+                    sorted(f.get("member_frames") or ())]
+                   for f in payload.get("frames", ()))]
+        text = json.dumps(placed)
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return ""
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
+
+
+def _date_holds(graph: Graph, payload: dict[str, Any]) -> None:
+    """Write beside each `holds` the layout it is the answer for, so that a
+    file whose nodes were moved or added by a script does not go on giving
+    the old one."""
+    told = [entry for entry in payload["frames"] if "holds" in entry]
+    if told:
+        layout = (getattr(graph.frame_holds, "layout", "")
+                  or _layout_mark(payload))
+        for entry in told:
+            entry["holds_layout"] = layout
+
+
+def _saved_holds(payload: dict[str, Any]) -> "_SavedHolds":
+    """What each frame holds back, by the file: only the answers that are for
+    the layout the file has now. A frame without one is not known about,
+    which is not the same as holding nothing."""
+    holds = _SavedHolds()
+    told = [entry for entry in payload.get("frames", ())
+            if isinstance(entry.get("holds"), list)]
+    layout = _layout_mark(payload) if told else ""
+    for entry in told:
+        if layout and entry.get("holds_layout") == layout:
+            holds[entry["id"]] = [str(n) for n in entry["holds"]]
+            holds.layout = layout
+    return holds
 
 
 def _view_state_entry(graph: Graph) -> dict[str, Any]:
@@ -404,6 +498,9 @@ def graph_from_dict(data: dict[str, Any], registry: NodeRegistry) -> Graph:
                 inputs=input_ports_needed.get(entry["id"], ()),
                 outputs=output_ports_needed.get(entry["id"], ()),
                 reason=broken_reason,
+                # nothing here can say which edition it is, so what the file
+                # says is kept for whoever has the node
+                version=str(entry.get("version") or ""),
             )
         node = NodeInstance(
             id=entry["id"],
@@ -521,6 +618,7 @@ def graph_from_dict(data: dict[str, Any], registry: NodeRegistry) -> Graph:
                                 else "input"))
                 for p in (entry.get("ports") or [])),
         ))
+    graph.frame_holds = _saved_holds(payload)
 
     for entry in payload.get("shapes", []):
         graph.add_shape(Shape(
@@ -610,7 +708,8 @@ def _tile_aspect(value) -> Optional[float]:
 
 def _broken_spec(type_id: str, inputs: Iterable[str],
                  outputs: Iterable[str],
-                 reason: "str | None" = None) -> NodeSpec:
+                 reason: "str | None" = None,
+                 version: str = "") -> NodeSpec:
     """A placeholder spec for a node whose real spec isn't available here —
     an unresolvable type_id, or a forked script that won't load on this
     machine.
@@ -634,6 +733,7 @@ def _broken_spec(type_id: str, inputs: Iterable[str],
         doc=reason or (f"Node type {type_id!r} is not available in this "
                        "build of flograph."),
         broken=True,
+        version=version,
     )
 
 
@@ -642,9 +742,12 @@ def migrate(data: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(version, int):
         raise GraphError("not a flograph project: missing integer 'schema'")
     if version > SCHEMA_VERSION:
+        saved_by = str(data.get("flograph_version") or "").strip()
         raise GraphError(
-            f"project schema {version} is newer than this flograph "
-            f"(supports up to {SCHEMA_VERSION})"
+            f"This project was saved by a newer flograph"
+            f"{f' ({saved_by})' if saved_by else ''}. Update flograph to "
+            f"open it. Its project schema {version} is newer than this "
+            f"flograph reads ({SCHEMA_VERSION})."
         )
     while version < SCHEMA_VERSION:
         data = MIGRATIONS[version](data)
@@ -671,7 +774,6 @@ def _project_text(read: "Callable[[str], bytes | None]") -> "str | None":
     if raw_project is None:
         return None
     import base64
-    from .managed_folder import FILES_PARAM
     try:
         payload = json.loads(raw_project.decode("utf-8"))
     except ValueError as exc:       # not JSON, or not even text

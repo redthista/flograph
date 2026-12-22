@@ -5,19 +5,23 @@ node contract). What is handed downstream is guarded wherever that is free:
 pandas values as copy-on-write shallow copies, containers rebuilt one level
 deep, numpy arrays as read-only views, so a node writing to its input cannot
 reach back into the entry cached here — see scheduler._read_only_view.
-Invariant maintained by the engine: a node is clean iff its outputs are
-cached; dirtying a node evicts its entry.
+
+Having an entry and being up to date are two things. An edit evicts what it
+puts out of date, but a refresh does not: a node goes on holding its last
+result, marked out of date, until there is a new one, and a frozen one or one
+waiting to be asked holds it for longer than that. The other way round, Drop
+Output lets go of a value once it is read, and its node stays clean.
 
 Some nodes hand their input straight back — Goto, From, Reroute — so several
 entries can end up serving one and the same object. Those entries record an
 `alias_of`, which is what keeps a single DataFrame from being counted, and
-later written to disk, once per hop.
+later written to disk, once per hop. It always names an entry that is here and
+holds that same value: see `_put` for what happens when one goes.
 
 An entry is *resident* (its values are in memory) or *spilled* (its values are
-on disk in the project's side-car and it knows how to get them back). Both are
-cached, which is what matters: the engine's invariant is "a node is clean iff
-its outputs are cached", so a value may never simply vanish, but it is free to
-be somewhere slower. A spilled entry carries an empty `outputs`, so the many
+on disk in the project file and it knows how to get them back). Both are
+cached, which is what matters: a value may never simply vanish, but it is free
+to be somewhere slower. A spilled entry carries an empty `outputs`, so the many
 readers that only want to show a preview see "nothing to show" and leave the
 disk alone; the engine calls `outputs_for`, which brings the value back.
 
@@ -30,9 +34,50 @@ from __future__ import annotations
 
 import time
 from dataclasses import dataclass, field
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Iterator, NamedTuple, Optional
 
 from flograph.core.events import Event
+
+
+class Stored(NamedTuple):
+    """Where the stored copy of a value is, and which value it has to be.
+
+    An alias goes by the one its value came from, unless a save has given it
+    one of its own. There may be other outputs in it: `port` is the one the
+    alias hands on, and `name` what it calls it.
+    """
+    path: str                       # the project file
+    node_id: str                    # the node it is filed under there
+    # Which of the values that node has had: a save gives each a new one.
+    # None for a copy from before they were given out, and then `made` has to
+    # say it: when the value was computed.
+    stamp: Optional[str] = None
+    made: Optional[float] = None
+    port: Optional[str] = None
+    name: Optional[str] = None
+
+    def handed_on(self, port: str, name: str) -> "Stored":
+        """The same copy, for an alias of the entry it belongs to."""
+        return self._replace(port=self.port or port, name=name)
+
+    def is_as_described(self, stamp: Optional[str],
+                        made: Optional[float]) -> bool:
+        """Whether what is filed there now, going by what the file says of it,
+        is still this copy. Another window may have saved over it. What the
+        node was set to says nothing: the same query can have another answer.
+        """
+        if stamp is not None and self.stamp is not None:
+            return stamp == self.stamp
+        return made == self.made
+
+    def shares_copy(self, other: Optional["Stored"]) -> bool:
+        return other is not None and self[:4] == other[:4]
+
+    def pick(self, outputs: dict[str, Any]) -> dict[str, Any]:
+        """This entry's outputs, given all that the copy holds."""
+        if self.port is None:
+            return outputs
+        return {self.name: outputs[self.port]}
 
 
 @dataclass
@@ -50,14 +95,22 @@ class CacheEntry:
     alias_of: Optional[str] = None
     alias_port: Optional[str] = None
     # Whether the values are on disk rather than in `outputs`. An explicit
-    # flag, not "blob is None": an alias has no blob of its own even when it
-    # is spilled, because it re-serves a value another entry owns.
+    # flag, not "stored is None": a value read back still has its copy.
+    # `memory_bytes` keeps describing the value while it is away, on the same
+    # principle as an alias — the value is real, it is just not here.
     spilled: bool = False
-    # Set while spilled and not an alias: the project whose side-car holds
-    # this entry's blob. `memory_bytes` keeps describing the value while it is
-    # away, on the same principle as an alias — the value is real, it is just
-    # not here.
-    blob: Optional[str] = None
+    # The stored copy of this very value, once there is one: set when a save
+    # writes it or when it is registered from a file, and kept when it is
+    # loaded. A save that finds that copy in the file it names takes those
+    # bytes instead of pickling the value again. It belongs to the entry, not
+    # the node: a node that runs again gets a new entry without one, so an old
+    # copy can never stand in for a new value. Replaced whole, never changed:
+    # a save does that from its own thread.
+    stored: Optional[Stored] = None
+    # Where the save that is going on has put the value, said before its file
+    # is in place: from that moment until `stored` says the same, the old
+    # place can hold another value.
+    next_stored: Optional[Stored] = None
     # Port names, which a spilled entry would otherwise not know: they come
     # from the value, and the value is on disk. Empty for pre-existing
     # side-cars written before the manifest recorded them.
@@ -72,18 +125,37 @@ class CacheEntry:
     # answer for an entry that carries no frame, while None means "nobody
     # wrote this down" and is the only case worth a disk read.
     column_names: Optional[dict[str, tuple[str, ...]]] = None
-    # The stamp of the stored copy of this very value, once there is one: set
-    # when a save writes it or when it is registered from a file, and kept
-    # when it is loaded. A save that finds the same stamp in the file it is
-    # replacing copies those bytes instead of pickling the value again. It
-    # belongs to the entry, not the node: a node that runs again gets a new
-    # entry with no stamp, so an old copy can never stand in for a new value.
-    blob_id: Optional[str] = None
+    # What the node was given had changed by the time it finished, so this is
+    # the answer to an older question. The nodes below it in that run still
+    # read it, and it stays on show until the re-run lands, but it must never
+    # be saved: the fingerprint it would be saved under is the new question's
+    # (flograph issue #143).
+    stale: bool = False
 
     @property
     def resident(self) -> bool:
         """Whether the values are in memory right now."""
         return not self.spilled
+
+    @property
+    def blob(self) -> Optional[str]:
+        """The project file a spilled entry has to be read from."""
+        return self.stored.path if self.spilled and self.stored else None
+
+    @property
+    def out_port(self) -> Optional[str]:
+        """What an alias calls the one value it hands on."""
+        return self.port_names[0] if self.port_names else self.alias_port
+
+    def fill(self, outputs: dict[str, Any]) -> None:
+        """Put the values in, for an entry that was only on disk. `spilled`
+        goes last: a save does this from its own thread."""
+        self.outputs = outputs
+        self.port_names = tuple(outputs)
+        self.column_names = column_map(outputs)
+        if not self.memory_bytes:
+            self.memory_bytes = sum(estimate_size(v) for v in outputs.values())
+        self.spilled = False
 
     def ports(self) -> tuple[str, ...]:
         return tuple(self.outputs) if self.resident else self.port_names
@@ -118,7 +190,22 @@ class CacheEntry:
 class OutputCache:
     def __init__(self) -> None:
         self._entries: dict[str, CacheEntry] = {}
-        self._loader: Optional[Callable[[str, str], dict[str, Any]]] = None
+        # {node id: the ids of its aliases}, in the order they came: every
+        # edit asks, and looking for them would be a walk of the whole flow
+        # for each node it reaches.
+        self._aliases: dict[str, dict[str, None]] = {}
+        self._loader: Optional[Callable[[CacheEntry], dict[str, Any]]] = None
+        # {node id: what it read from outside the flow}, in the form
+        # `flograph.sources` describes. Beside the entries rather than in
+        # them because it outlives the value: Drop Output lets go of what a
+        # node produced, and whether its file has changed since is still
+        # worth knowing.
+        self.reads: dict[str, dict] = {}
+        # The nodes whose result was out of date when the project was saved.
+        # Most have it back, and it says so by still being marked out of date;
+        # one whose result could not go into the file has nothing else to say
+        # it by. Until they next run.
+        self.behind: set[str] = set()
         # Fired (node_id) when a spilled entry comes back to life. This is
         # the notification the whole lazy-open design was missing: cards are
         # built against a cache where everything is on disk, and without it
@@ -126,12 +213,21 @@ class OutputCache:
         # placeholder had actually arrived. Fired on the GUI thread — every
         # path that reaches mark_resident ends there.
         self.became_resident = Event()
+        # Fired (node_id) each time `outputs_for` finds that a value cannot be
+        # read back: the file has been renamed, or saved over by another
+        # window. The id is that of the entry the copy belongs to, which for
+        # an alias is the one it goes by. Whoever listens is to `lose` it.
+        # Fired on the thread that asked. For the window's cache that is the
+        # window's: cards, the inspector, reports, Flo's tools and the engine
+        # all ask from there. A step that runs a flow of its own has a cache
+        # of its own, on its worker thread.
+        self.could_not_load = Event()
 
     def set_loader(
-        self, loader: Optional[Callable[[str, str], dict[str, Any]]],
+        self, loader: Optional[Callable[[CacheEntry], dict[str, Any]]],
     ) -> None:
-        """Supply the "read this node's blob back" function, as
-        `loader(project_path, node_id) -> outputs`.
+        """Supply the "read this value back" function, as
+        `loader(entry) -> outputs`: `entry.stored` says where it is.
 
         Injected rather than imported so this module does no I/O and the
         eviction/residency policy can be tested without a filesystem.
@@ -140,14 +236,68 @@ class OutputCache:
 
     def set(self, node_id: str, outputs: dict[str, Any], wall_time: float,
             alias_of: Optional[str] = None,
-            alias_port: Optional[str] = None) -> None:
+            alias_port: Optional[str] = None,
+            stale: bool = False) -> None:
         memory_bytes = sum(estimate_size(v) for v in outputs.values())
-        self._entries[node_id] = CacheEntry(
+        if alias_of not in self._entries:
+            alias_of = alias_port = None    # nothing there to share with
+        self.behind.discard(node_id)
+        self._put(node_id, CacheEntry(
             outputs=outputs, wall_time=wall_time, memory_bytes=memory_bytes,
             alias_of=alias_of, alias_port=alias_port,
             port_names=tuple(outputs),
             column_names=column_map(outputs),
-        )
+            stale=stale,
+        ))
+
+    def _put(self, node_id: str, entry: Optional[CacheEntry]) -> None:
+        """Give a node this entry, or none, in place of the one it has. What
+        re-served that one goes on holding the value it had.
+
+        It matters when the node below does not follow. A check that refused
+        the new figures keeps the last ones it let through, and as an alias it
+        was saved, and brought back, as the very figures it had refused. A
+        node waiting to be asked goes on handing on its last result after the
+        one above it was reset.
+
+        The last of them takes the old entry's place, and the others re-serve
+        that one from here on: an edit clears them in the order they came, and
+        so the place is handed on once and not once for each. If the old entry
+        was an alias too, they all go by what it went by. Each has the value
+        in memory or knows where it is stored, so nothing is read from disk
+        for this.
+        """
+        old = self._entries.pop(node_id, None)
+        arrived = {}
+        if old is not None:
+            if old.alias_of is not None:
+                del self._aliases[old.alias_of][node_id]
+            aliases = self._aliases.pop(node_id, {})
+            heirs = {self._entries[a].alias_port: a for a in aliases}
+            for alias_id in aliases:
+                alias = self._entries[alias_id]
+                port, heir = alias.alias_port, heirs[alias.alias_port]
+                if (old.resident and not alias.resident
+                        and port in old.outputs):
+                    arrived[alias_id] = {alias.out_port: old.outputs[port]}
+                if old.alias_of is not None:
+                    self._link(alias_id, alias, old.alias_of, old.alias_port)
+                elif alias_id != heir:
+                    self._link(alias_id, alias, heir,
+                               self._entries[heir].out_port)
+                else:
+                    alias.alias_of = alias.alias_port = None
+        if entry is not None:
+            self._entries[node_id] = entry
+            if entry.alias_of is not None:
+                self._link(node_id, entry, entry.alias_of, entry.alias_port)
+        for alias_id, outputs in arrived.items():
+            self.mark_resident(alias_id, outputs)
+
+    def _link(self, alias_id: str, entry: CacheEntry, node_id: str,
+              port: Optional[str]) -> None:
+        entry.alias_of, entry.alias_port = node_id, port
+        self._aliases.setdefault(node_id, {})[alias_id] = None
 
     def register_spilled(
         self, node_id: str, blob: Optional[str], wall_time: float,
@@ -155,6 +305,7 @@ class OutputCache:
         alias_of: Optional[str] = None, alias_port: Optional[str] = None,
         column_names: Optional[dict[str, tuple[str, ...]]] = None,
         blob_id: Optional[str] = None,
+        timestamp: Optional[float] = None,
     ) -> None:
         """Record that a node's outputs are cached, on disk, and not loaded.
 
@@ -162,19 +313,28 @@ class OutputCache:
         the node counts as clean, nothing is allocated, and the value comes
         back when something actually needs it.
 
-        `blob` is None for an alias, which owns no blob and resolves through
-        the entry named by `alias_of` instead.
+        `blob` is the project file it is in, under this node's id. None for an
+        alias, which owns no blob and goes by the entry named by `alias_of`:
+        that one has to be registered first.
 
         `column_names` stays None for a side-car that never recorded them —
         the one case where listing a spilled entry's columns still costs a
         read (see CacheEntry.columns).
         """
-        self._entries[node_id] = CacheEntry(
+        entry = CacheEntry(
             outputs={}, wall_time=wall_time, memory_bytes=memory_bytes,
             alias_of=alias_of, alias_port=alias_port,
-            spilled=True, blob=blob, port_names=tuple(port_names),
-            column_names=column_names, blob_id=blob_id,
+            spilled=True, port_names=tuple(port_names),
+            column_names=column_names,
+            # when the value was computed, not when the project was opened
+            **({"timestamp": timestamp} if timestamp else {}),
         )
+        source = self._entries.get(alias_of)
+        if source is not None and source.stored is not None:
+            entry.stored = source.stored.handed_on(alias_port, entry.out_port)
+        elif blob is not None:
+            entry.stored = Stored(blob, node_id, blob_id, timestamp)
+        self._put(node_id, entry)
 
     def mark_resident(self, node_id: str, outputs: dict[str, Any]) -> None:
         """Attach values loaded elsewhere (a pool thread) to a spilled entry.
@@ -187,13 +347,11 @@ class OutputCache:
         entry = self._entries.get(node_id)
         if entry is None or entry.resident:
             return
-        entry.outputs = outputs
-        entry.spilled = False
-        entry.blob = None
-        entry.port_names = tuple(outputs)
-        entry.column_names = column_map(outputs)
-        if not entry.memory_bytes:
-            entry.memory_bytes = sum(estimate_size(v) for v in outputs.values())
+        entry.fill(outputs)
+        self.arrived(node_id)
+
+    def arrived(self, node_id: str) -> None:
+        """Tell whoever is waiting for this node's value that it is here."""
         self.became_resident.emit(node_id)
         self._wake_aliases_of(node_id)
 
@@ -211,15 +369,13 @@ class OutputCache:
         source = self._entries.get(node_id)
         if source is None or not source.resident:
             return
-        for alias_id, entry in list(self._entries.items()):
-            if (entry.resident or entry.alias_of != node_id
-                    or entry.alias_port is None
+        for alias_id in list(self._aliases.get(node_id, ())):
+            entry = self._entries.get(alias_id)
+            if (entry is None or entry.resident
                     or entry.alias_port not in source.outputs):
                 continue
-            out_port = (entry.port_names[0] if entry.port_names
-                        else entry.alias_port)
             self.mark_resident(
-                alias_id, {out_port: source.outputs[entry.alias_port]})
+                alias_id, {entry.out_port: source.outputs[entry.alias_port]})
 
     def get(self, node_id: str) -> Optional[CacheEntry]:
         """The entry as it stands. Never touches the disk — a spilled entry
@@ -233,7 +389,8 @@ class OutputCache:
 
         Spilled has to count: this is what the engine asks before deciding a
         clean node needs no re-run, and what _blocking_problem asks before
-        declaring an upstream produced nothing.
+        declaring an upstream produced nothing. It is not a promise that the
+        value can still be read: only `outputs_for` finds that out.
         """
         return node_id in self._entries
 
@@ -252,24 +409,30 @@ class OutputCache:
         The engine's accessor: it needs the real value to hand to a node. The
         load is a blocking read, so callers on the GUI thread should have
         warmed the entry first (ExecutionEngine does); this remains correct
-        if they did not, just slower.
+        if they did not, just slower. Empty when the value cannot be read, and
+        then `could_not_load` says so.
         """
-        entry = self._entries.get(node_id)
-        if entry is None:
-            return {}
-        if not entry.resident:
-            self.materialize(node_id)
-            entry = self._entries.get(node_id)
-            if entry is None:
-                return {}
-        return entry.outputs
+        lost = None
+        while (entry := self._entries.get(node_id)) is not None:
+            if entry.resident:
+                return entry.outputs
+            if not self.materialize(node_id):
+                owner = self.blob_source(node_id) or node_id
+                if owner == lost:
+                    break           # and nobody has let go of it
+                lost = owner
+                self.could_not_load.emit(owner)
+                # An alias with a copy of its own is still here after that,
+                # and is read from there now.
+        return {}
 
     def materialize(self, node_id: str) -> bool:
         """Bring a spilled entry back into memory. True if it is now resident.
 
-        A failure here is not fatal and must not be silent: the caller drops
-        the entry and marks the node dirty, so the result gets recomputed
-        rather than reported as missing.
+        A failure here is not fatal and must not be silent, or the node stays
+        green with nothing to give. `outputs_for` reports it through
+        `could_not_load`; anyone else who asks here has to `lose` the entry and
+        see that its node runs again.
 
         An alias has no blob of its own — it is re-serving somebody else's
         value — so it resolves through its source, which both keeps the two
@@ -306,17 +469,19 @@ class OutputCache:
                 return False
             if entry.alias_port not in source.outputs:
                 return False
-            out_port = entry.port_names[0] if entry.port_names else entry.alias_port
-            self.mark_resident(alias_id, {out_port: source.outputs[entry.alias_port]})
+            self.mark_resident(
+                alias_id, {entry.out_port: source.outputs[entry.alias_port]})
         return True
 
     def _load_blob_into(self, node_id: str, entry: CacheEntry) -> bool:
-        if self._loader is None or entry.blob is None:
+        if self._loader is None or entry.stored is None:
             return False
         try:
-            outputs = self._loader(entry.blob, node_id)
+            outputs = self._loader(entry)
         except Exception:
-            return False
+            # A save may have read it back meanwhile, on its own thread, to
+            # keep it: it was not going into the new file.
+            return entry.resident
         if not isinstance(outputs, dict):
             return False
         self.mark_resident(node_id, outputs)
@@ -341,7 +506,7 @@ class OutputCache:
             if entry is None or entry.resident:
                 return None
             if entry.alias_of is None:
-                return current if entry.blob is not None else None
+                return current if entry.stored is not None else None
             if current in seen:
                 return None
             seen.add(current)
@@ -351,26 +516,20 @@ class OutputCache:
         """What the project is actually holding *in memory*, counted once.
 
         Spilled entries are excluded: they are cached but they are not held,
-        and this number is drawn as a slice of the process's own memory.
-
-        An alias is skipped only while the entry it shares with is still
-        here. That proviso is not pedantry: a frozen Goto keeps its value
-        when the node upstream is evicted, and at that point the link is the
-        only thing holding the object, so it is the one that has to be
-        counted.
+        and this number is drawn as a slice of the process's own memory. So
+        are aliases: the entry they share with is here and is counted. When
+        that one goes, one of them takes its place (`_put`).
         """
-        return sum(entry.memory_bytes for entry in self._entries.values()
-                   if entry.resident and self._counts_toward_total(entry))
+        return sum(entry.memory_bytes for _, entry in self._owners(True))
 
     def spilled_bytes(self) -> int:
         """What is cached on disk and not loaded — the memory *not* being
         spent, which is the number worth showing next to the one above."""
-        return sum(entry.memory_bytes for entry in self._entries.values()
-                   if not entry.resident and self._counts_toward_total(entry))
+        return sum(entry.memory_bytes for _, entry in self._owners(False))
 
-    def _counts_toward_total(self, entry: CacheEntry) -> bool:
-        return (entry.alias_of is None
-                or entry.alias_of not in self._entries)
+    def _owners(self, resident: bool) -> Iterator[tuple[str, CacheEntry]]:
+        return ((node_id, entry) for node_id, entry in self._entries.items()
+                if entry.resident is resident and entry.alias_of is None)
 
     def heaviest(self, limit: int = 3) -> list[tuple[str, int]]:
         """The nodes holding the most memory, largest first.
@@ -381,17 +540,51 @@ class OutputCache:
         once, to the entry that is really holding it.
         """
         sized = [(node_id, entry.memory_bytes)
-                 for node_id, entry in self._entries.items()
-                 if entry.resident and self._counts_toward_total(entry)
-                 and entry.memory_bytes]
+                 for node_id, entry in self._owners(True)
+                 if entry.memory_bytes]
         sized.sort(key=lambda pair: pair[1], reverse=True)
         return sized[:limit]
 
     def evict(self, node_id: str) -> None:
-        self._entries.pop(node_id, None)
+        """Let go of this node's result, and of no other's: what re-served it
+        keeps it, in memory or on disk as it was (`_put`)."""
+        self._put(node_id, None)
+
+    def lose(self, node_id: str) -> list[str]:
+        """The stored copy of this result cannot be read. Let go of it, and
+        of every result that is only on disk and goes by the same copy: with
+        that handed on to them, each would be found out one at a time. One
+        with a copy of its own, as a frozen alias has once it is saved, stays.
+        Returns whose results are gone; those nodes have to run again."""
+        entry = self._entries.get(node_id)
+        if entry is None or entry.resident:
+            return []
+        gone, stack = [], [node_id]
+        while stack:
+            current = stack.pop()
+            gone.append(current)
+            for alias_id in self._aliases.get(current, ()):
+                alias = self._entries[alias_id]
+                if not alias.resident and (
+                        alias.stored is None
+                        or alias.stored.shares_copy(entry.stored)):
+                    stack.append(alias_id)
+        for current in reversed(gone):
+            self.evict(current)
+        return gone
+
+    def forget(self, node_id: str) -> None:
+        """The node is gone, and with it what it read. Its result goes as in
+        `evict`."""
+        self.evict(node_id)
+        self.reads.pop(node_id, None)
+        self.behind.discard(node_id)
 
     def clear(self) -> None:
         self._entries.clear()
+        self._aliases.clear()
+        self.reads.clear()
+        self.behind.clear()
 
 
 def column_names_of(value: Any) -> tuple[str, ...]:
@@ -424,6 +617,10 @@ def column_map(outputs: dict[str, Any]) -> dict[str, tuple[str, ...]]:
     return found
 
 
+#: How much of a text `summarize` shows when it is too long to show whole.
+PREVIEW = 37
+
+
 def summarize(value: Any) -> str:
     """One-line description for the inspector header / tooltips."""
     if value is None:
@@ -442,7 +639,7 @@ def summarize(value: Any) -> str:
     if isinstance(value, (int, float, bool)):
         return f"{type_name} · {value!r}"
     if isinstance(value, str):
-        preview = value if len(value) <= 40 else value[:37] + "..."
+        preview = value if len(value) <= 40 else value[:PREVIEW] + "..."
         return f"str · {preview!r}"
     if isinstance(value, (list, tuple, dict, set)):
         return f"{type_name} · {len(value)} items"

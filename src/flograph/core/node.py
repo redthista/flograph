@@ -245,6 +245,10 @@ class NodeInstance:
     # pulse rather than an empty ring.
     progress: float = 0.0
     dirty: bool = True
+    # How many times something this node depends on has changed: its params,
+    # its code, its wires, or any of those above it. Runtime only. The engine
+    # notes it as the node starts and compares as it finishes.
+    changes: int = 0
     _temp_edit: bool = False  # transient — unsaved edits in editor panel
 
     @classmethod

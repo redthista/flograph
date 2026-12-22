@@ -1,9 +1,8 @@
 """Warning when the project is the reason the machine is filling up.
 
-Nothing here evicts anything: the cache invariant is "a node is clean iff
-its outputs are cached", so dropping an entry behind the user's back marks
-the node dirty and it re-runs later with no explanation. These tests pin the
-warning, and pin that it stays a warning.
+Nothing here evicts anything: a result dropped behind the user's back would
+leave a node that has to run again for no reason they can see. These tests
+pin the warning, and pin that it stays a warning.
 """
 import math
 

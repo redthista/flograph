@@ -34,8 +34,9 @@ from __future__ import annotations
 import json
 import re
 
+from .render import _table_span
+
 _IMG_RE = r'<img\b[^>]*\bsrc="embed:{}"[^>]*>'
-_TABLE_TAG_RE = re.compile(r"<\s*(/?)\s*table\b", re.IGNORECASE)
 
 
 def make_live(html: str, rendered, plotly_src: "str | None" = None) -> str:
@@ -61,7 +62,7 @@ def make_live(html: str, rendered, plotly_src: "str | None" = None) -> str:
         drawn += hit
     shares = dict(getattr(rendered, "table_widths", None) or ())
     for marker, build, search, rows in tables:
-        span = _enclosing_table(html, marker)
+        span = _table_span(html, marker)
         if span is None:
             continue
         try:
@@ -167,7 +168,7 @@ def size_tables(html: str, rendered) -> str:
     its columns, and its text wraps at the page's edge rather than at the
     paper column's 510 pixels."""
     for marker, share in getattr(rendered, "table_widths", None) or ():
-        span = _enclosing_table(html, marker)
+        span = _table_span(html, marker)
         if span is None:
             continue                    # live: replaced, and sized there
         start, _end = span
@@ -179,40 +180,6 @@ def size_tables(html: str, rendered) -> str:
             opening = opening[:-1] + f' width="{_css_share(share)}">'
         html = html[:start] + opening + html[tag.end():]
     return html
-
-
-def _enclosing_table(html: str, marker: str) -> "tuple | None":
-    """`(start, end)` of the table whose header holds `marker`, and the
-    "showing N of M" note under it.
-
-    The *innermost* table around the marker — render._table_span takes the
-    outermost, which is right for the tables it rebuilds but here would
-    replace a whole column layout or chart grid that the table sits in.
-    """
-    from .render import _with_note
-
-    at = html.find(marker)
-    if at == -1:
-        return None
-    stack: list = []
-    target = None           # depth of the table that holds the marker
-    for match in _TABLE_TAG_RE.finditer(html):
-        if target is None and match.start() > at:
-            if not stack:
-                return None
-            target = len(stack)
-        if match.group(1) != "/":
-            stack.append(match.start())
-            continue
-        if not stack:
-            continue
-        start = stack.pop()
-        if target is not None and len(stack) == target - 1:
-            end = html.find(">", match.end())
-            if end == -1:
-                return None
-            return start, _with_note(html, end + 1, marker)
-    return None
 
 
 def _plotly_script(src: "str | None") -> str:

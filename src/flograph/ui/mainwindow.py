@@ -23,6 +23,8 @@ from PySide6.QtWidgets import (
     QToolBar, QToolButton, QVBoxLayout, QWidget,
 )
 
+from flograph import sources
+from flograph.core.app_facts import clock
 from flograph.core import perf
 from flograph.core import (
     Graph, GraphError, NodeInstance, NodeRegistry, NodeStatus, Page,
@@ -30,6 +32,9 @@ from flograph.core import (
 )
 from flograph.core.bypass import can_bypass
 from flograph.core.drop_output import can_drop_output, settled_on_open
+from flograph.core.reportlinks import (
+    card_text, embedded_nodes, nodes_by_label,
+)
 from flograph.core import dotenv
 from flograph.core import serialization
 from flograph.core import user_nodes
@@ -86,6 +91,9 @@ RUN_TICK_MS = 500
 # Silence longer than this earns a mention. A node reporting progress or
 # writing to the log is never called quiet, however slow it is.
 QUIET_NODE_AFTER_S = 10.0
+# On the status line while Run waits for a slow drive to say whether the
+# source files have changed.
+CHECKING_SOURCES = "Checking source files…"
 
 from .stats_window import StatsWindow
 from .busy import busy
@@ -398,14 +406,16 @@ class MainWindow(QMainWindow):
         self._report_refresh = QTimer(self)
         self._report_refresh.setSingleShot(True)
         self._report_refresh.setInterval(120)
-        self._report_refresh.timeout.connect(
-            lambda: self._refresh_report_cards(self._take_report_changes()))
+        self._report_refresh.timeout.connect(self._refresh_changed_reports)
         # Nodes whose output or params changed since report cards last
         # looked — a card re-renders only when something it shows is in
         # here (see _report_card_affected). None means "assume everything".
         self._report_changes: "Optional[set]" = set()
         # nodes that finished during the current run
         self._ran_this_run: set = set()
+        # nodes that went out of date, or came back, since report cards last
+        # looked: a card says so beside what it shows of one
+        self._report_freshness: set = set()
 
         self._build_docks()
         self._build_actions()
@@ -468,7 +478,7 @@ class MainWindow(QMainWindow):
         # and a newer message always outlives an older one's countdown
         self._status_timer = QTimer(self)
         self._status_timer.setSingleShot(True)
-        self._status_timer.timeout.connect(self._status_label.clear)
+        self._status_timer.timeout.connect(lambda: self.show_status(""))
         self._update_title()
         # captured before any saved layout is applied, so "reset window
         # layout" has a real default to go back to rather than a guess --
@@ -548,10 +558,14 @@ class MainWindow(QMainWindow):
     def _say_what_stop_left(self) -> None:
         """The status line while nodes Stop walked away from are still
         running, and a word when the last of them has gone."""
-        left = self.engine.abandoned_nodes
+        # not what a project that has since been closed left running, even
+        # when it is the same one opened again
+        going = self.engine.abandoned_nodes
+        self._left_by_last_flow &= going
+        left = [n for n in going
+                if n in self.graph.nodes and n not in self._left_by_last_flow]
         if left:
-            names = sorted(self.graph.nodes[n].label for n in left
-                           if n in self.graph.nodes)
+            names = sorted(self.graph.nodes[n].label for n in left)
             shown = ", ".join(names[:3]) + (
                 f" (+{len(names) - 3})" if len(names) > 3 else "")
             self.show_status(
@@ -560,7 +574,7 @@ class MainWindow(QMainWindow):
                 f"{'it returns' if len(names) == 1 else 'they return'} "
                 f"will be thrown away")
             self._stop_left_something = True
-        elif getattr(self, "_stop_left_something", False):
+        elif self._stop_left_something:
             self._stop_left_something = False
             if not self.engine.active:
                 self.show_status("Stopped — the background work has "
@@ -577,6 +591,8 @@ class MainWindow(QMainWindow):
         """
         self._status_timer.stop()
         self._status_label.setText(message)
+        # a narrow window cuts a long line off
+        self._status_label.setToolTip(message)
         if timeout > 0:
             self._status_timer.start(timeout)
 
@@ -1842,15 +1858,116 @@ class MainWindow(QMainWindow):
         fraction = self._run_fraction if len(self._run_inflight) <= 1 else 0.0
         return min(1.0, (finished + fraction) / self._run_total)
 
+    def _note_sources(self, check) -> None:
+        """What the look at the source files found, kept for the line that
+        ends the run: said now, "Running…" would replace it at once."""
+        self._sources_found = check
+
+    def _sources_note(self) -> str:
+        """How the reading went, for the line that ends the run. What could
+        not be read goes first: a narrow window cuts the end off."""
+        found, self._sources_found = self._sources_found, None
+        failed, self._failed_this_run = self._failed_this_run, []
+        dated = found.dated if found else []
+        changed = [n for n in found.changed if n not in dated] if found else []
+        notes = []
+        if found and found.missing:
+            notes.append(self._missing_sources(found.missing))
+        unread = [n for n in failed if self._kept_without(n, n in changed)]
+        if unread:
+            notes.append(f"{self._node_names(self._down_the_canvas(unread))} "
+                         "could not be read, so the last results were kept")
+        again = [n for n in changed if n in self._ran_this_run]
+        if again:
+            notes.append("read again because its file had changed: "
+                         + self._node_names(self._down_the_canvas(again)))
+        dated = [n for n in dated if n in self._ran_this_run]
+        if dated:
+            notes.append("run again because the date has changed: "
+                         + self._node_names(self._down_the_canvas(dated)))
+        return "".join(f" · {note}" for note in notes)
+
+    def _kept_without(self, node_id: str, reads_file: bool) -> bool:
+        """Whether this failed node is a source, and the results it used to
+        give, or that were made from them, are still on show."""
+        node = self.graph.nodes.get(node_id)
+        if node is None or node.spec.reads_report or not (
+                reads_file or not any(self.graph.predecessors(node_id))):
+            return False
+        return any(self.graph.nodes[n].dirty and self.engine.cache.has(n)
+                   for n in (node_id, *self.graph.downstream(node_id)))
+
+    def _down_the_canvas(self, node_ids) -> list[str]:
+        """Top to bottom, then left to right, as the Navigator lists them."""
+        nodes = self.graph.nodes
+        return sorted((n for n in dict.fromkeys(node_ids) if n in nodes),
+                      key=lambda n: (nodes[n].pos[1], nodes[n].pos[0]))
+
+    def _missing_sources(self, missing: list) -> str:
+        """"file not found for Sales, so its last result was kept"."""
+        nodes = self._down_the_canvas(node_id for node_id, _path in missing)
+        return (f"file not found for {self._node_names(nodes)}, so "
+                f"{'its last result was' if len(nodes) == 1 else 'their last results were'}"
+                " kept")
+
+    def _on_nothing_to_run(self, why) -> None:
+        """Run was pressed and nothing needed to. Silence was taken for a
+        run that had done its work (issue #144)."""
+        self._sources_found = None
+        if not self.graph.nodes:
+            self.show_status("There is nothing to run yet", 4000)
+            return
+        left_out = (
+            (why.switched_off, "node is switched off",
+             "nodes are switched off"),
+            (why.waiting_to_be_asked, "node runs only when asked",
+             "nodes run only when asked"),
+            (why.proposed, "node from Flo is not kept yet",
+             "nodes from Flo are not kept yet"),
+            (why.frozen_behind, "frozen node is on an older result",
+             "frozen nodes are on older results"))
+        aside = [f"{n} {one if n == 1 else many}"
+                 for n, one, many in left_out if n]
+        only_those = not why.aimed and sum(
+            n for n, *_ in left_out) >= len(self.graph.nodes)
+        if not why.up_to_date or only_those:
+            message = f"Nothing ran: {', '.join(aside)}"
+            if why.below:
+                message += f", and {why.below} more wait for that"
+        elif why.missing:
+            # nobody can say it is up to date without the file
+            message = "Nothing new to run"
+        else:
+            what = "Everything else is" if aside else "Everything is"
+            if why.aimed:
+                what = (f"{self._node_names(why.aimed)} "
+                        f"{'is' if len(why.aimed) == 1 else 'are'}")
+            message = f"{what} up to date"
+            if why.last_read is not None:
+                message += f". Sources last read {clock(why.last_read)}"
+            if aside:
+                message += f" · {', '.join(aside)}"
+        if why.missing:
+            message += f" · {self._missing_sources(why.missing)}"
+        self.show_status(message, 15000 if why.missing else 8000)
+
     # --------------------------------------------------------------- wiring
 
     def _wire_engine(self) -> None:
         engine = self.engine
+        # what the look at the source files found, and which nodes failed,
+        # for the end-of-run line
+        self._sources_found = None
+        self._failed_this_run: list[str] = []
+        # what Stop left running: said until it ends (_say_what_stop_left)
+        self._stop_left_something = False
+        self._left_by_last_flow: frozenset = frozenset()
 
         def on_started() -> None:
             self.action_cancel.setEnabled(True)
             self.action_run.setEnabled(False)
             self.action_run_selected.setEnabled(False)
+            self._failed_this_run = []
             self._run_begin()
 
         def on_node_started(node_id: str, index: int, total: int) -> None:
@@ -1871,28 +1988,51 @@ class MainWindow(QMainWindow):
             self._run_had_output = True
 
         def on_finished(ok: bool) -> None:
-            self.action_cancel.setEnabled(False)
+            # another run may still be waiting to hear about its files, and
+            # Run would call that one off instead of starting anything
+            busy = engine.active
+            self.action_cancel.setEnabled(busy)
             # not while the start screen is up: a run that ends behind it
             # must not hand F5 back to a flow nobody can see
-            self.action_run.setEnabled(not self.start_screen_visible)
-            self.action_run_selected.setEnabled(not self.start_screen_visible)
+            for action in (self.action_run, self.action_run_selected):
+                action.setEnabled(not busy and not self.start_screen_visible)
             self._run_end()
-            message = "Run finished" if ok else "Run finished with errors"            # Only pins the graph has moved on from get a mention. A frozen
+            message = "Run finished" if ok else "Run finished with errors"
+            note = self._sources_note()
+            message += note
+            # Only pins the graph has moved on from get a mention. A frozen
             # source node — which is most of them — never appears here, so
             # this stays a warning worth reading rather than noise.
-            stale = self._refresh_stale_pins()
-            if stale:
-                names = ", ".join(sorted(self.graph.node(n).label
-                                         for n in stale)[:3])
-                more = f" (+{len(stale) - 3})" if len(stale) > 3 else ""
-                message += (f" — {len(stale)} frozen node"
-                            f"{'s' if len(stale) > 1 else ''} did not "
-                            f"refresh and no longer match their inputs: "
-                            f"{names}{more}")
-            self.show_status(message, 5000 if not stale else 15000)
+            pins = self._refresh_stale_pins()
+            if pins:
+                message += (
+                    f" · {len(pins)} frozen "
+                    + ("node is on an older result: " if len(pins) == 1
+                       else "nodes are on older results: ")
+                    + self._node_names(self._down_the_canvas(pins)))
+            if busy:
+                message += f" · {CHECKING_SOURCES}"
+            self.show_status(message, 0 if busy
+                             else 15000 if pins or note else 5000)
             # Stop ended the run without waiting for what was still running
             # (AE5); say so rather than leave a busy light unexplained.
             self._say_what_stop_left()
+
+        def on_checking(looking: bool) -> None:
+            # Only heard when the files take a while to answer, which is a
+            # network drive's doing. Stop works on it like on a run.
+            busy = looking or engine.active
+            self.action_cancel.setEnabled(busy)
+            for action in (self.action_run, self.action_run_selected):
+                action.setEnabled(not busy and not self.start_screen_visible)
+            if looking:
+                self.show_status(CHECKING_SOURCES)
+            elif self.status_message().endswith(CHECKING_SOURCES):
+                self.show_status("")
+
+        engine.sources_checking.connect(on_checking)
+        engine.sources_checked.connect(self._note_sources)
+        engine.nothing_to_run.connect(self._on_nothing_to_run)
 
         def on_joined(additions: list) -> None:
             if not additions:
@@ -1911,6 +2051,8 @@ class MainWindow(QMainWindow):
         engine.node_succeeded.connect(self._run_node_end)
         engine.node_failed.connect(
             lambda node_id, _error: self._run_node_end(node_id))
+        engine.node_failed.connect(
+            lambda node_id, _error: self._failed_this_run.append(node_id))
         engine.node_progress.connect(on_node_progress)
         engine.node_log.connect(on_node_logged)
         engine.run_finished.connect(on_finished)
@@ -1947,6 +2089,7 @@ class MainWindow(QMainWindow):
         # deliberately never runs anything
         self.graph.events.param_changed.connect(
             lambda node_id, *_: self._note_report_change(node_id))
+        self.graph.events.dirty_changed.connect(self._note_report_freshness)
         self.graph.events.preview_enabled_changed.connect(
             self._on_preview_enabled_changed)
 
@@ -2084,41 +2227,60 @@ class MainWindow(QMainWindow):
                 self._report_changes.add(node_id)
         self._report_refresh.start()
 
-    def _take_report_changes(self) -> "Optional[set]":
-        changed, self._report_changes = self._report_changes, set()
-        return changed
+    def _note_report_freshness(self, node_id: str, _dirty: bool) -> None:
+        """Reset, or an edit nobody ran, changes what a card should say of a
+        node with no run to end. One edit can be hundreds of these."""
+        self._report_freshness.add(node_id)
+        if not self._report_refresh.isActive() and not self.engine.running:
+            self._report_refresh.start()
 
-    def _on_run_finished_reports(self, *_) -> None:
-        changed = self._take_report_changes()
+    def _refresh_changed_reports(self) -> None:
+        """The cards an edit or a Reset changed, a moment ago. Mid-run, what
+        went out of date may be gone from the cache while it is made again: a
+        card showing any of it keeps what it has until the run ends."""
+        changed, self._report_changes = self._report_changes, set()
+        if self.engine.running:
+            self._refresh_report_cards(changed, being_made={
+                n for n in self._report_freshness
+                if n in self.graph.nodes and self.graph.nodes[n].dirty})
+            return
         if changed is not None:
-            changed |= self._ran_this_run
-        self._ran_this_run.clear()
+            changed |= self._report_freshness
+        self._report_freshness.clear()
         self._refresh_report_cards(changed)
 
-    def _report_card_affected(self, node, changed: set) -> bool:
+    def _on_run_finished_reports(self, *_) -> None:
+        if self._report_changes is not None:
+            self._report_changes |= self._ran_this_run
+        self._refresh_changed_reports()
+        self._ran_this_run.clear()
+
+    def _report_card_affected(self, node, changed: set,
+                              labels: dict) -> bool:
         """Could anything this card shows be among `changed`?
 
         Its own node (the text, or it re-ran because a wire into it did),
         anything upstream of it (a cosmetic chart param changes the picture
-        without running anything), or a node it names by label. The label
-        test is a substring search for `[[Label` rather than a parse: a
-        false yes costs one render, the price every card used to pay on
-        every run."""
+        without running anything), or a node it names by label."""
         if node.id in changed:
             return True
         if changed & self.graph.upstream(node.id):
             return True
-        body = str(node.params.get("text", "") or "")
-        if "[[" not in body:
-            return False
-        for node_id in changed:
-            other = self.graph.nodes.get(node_id)
-            if other is not None and f"[[{other.label}" in body:
+        return self._report_card_names(node, changed, labels)
+
+    def _report_card_names(self, node, changed: set, labels: dict) -> bool:
+        """By label, or in the text of another card that is set in this one,
+        which has wires of its own."""
+        for shown in embedded_nodes(self.graph, card_text(node), node,
+                                    labels):
+            if shown in changed or (card_text(self.graph.nodes[shown])
+                                    and changed & self.graph.upstream(shown)):
                 return True
         return False
 
     @perf.timed('report cards')
-    def _refresh_report_cards(self, changed: "Optional[set]" = None) -> None:
+    def _refresh_report_cards(self, changed: "Optional[set]" = None,
+                              being_made: "Optional[set]" = None) -> None:
         """Re-render every report card on the canvas. Blunt on purpose:
         working out which cards embed which upstream node would duplicate
         the embed parser for no gain.
@@ -2129,21 +2291,45 @@ class MainWindow(QMainWindow):
         pass. A finished run calls this directly; there is only one of those.
         """
         self._report_refresh.stop()
+        cards = [item for item in self.scene.node_items.values()
+                 if getattr(item, "report_card", False)]
+        if not cards:
+            return
+        labels = nodes_by_label(self.graph)
         refreshed = set()
-        for item in self.scene.node_items.values():
-            if not getattr(item, "report_card", False):
-                continue
+        for item in cards:
             if changed is not None and not self._report_card_affected(
-                    item.node, changed):
+                    item.node, changed, labels):
+                continue
+            # not one whose own text was just typed: that is to be seen
+            if being_made and item.node.id not in (changed or ()) \
+                    and self._report_card_affected(item.node, being_made,
+                                                   labels):
                 continue
             refreshed.add(item.node.id)
             # out of sight, it renders when it is scrolled to (AE2)
             if not self.scene.defer_refresh(item, "report",
                                             item.refresh_report):
                 item.refresh_report()
+        self._refresh_report_tiles(refreshed, changed, labels)
         # Same trigger, same coalescing: a card whose page is open in a
         # browser has that page rewritten here too.
         self._refresh_open_report_cards(refreshed)
+
+    def _refresh_report_tiles(self, cards: set, changed: "Optional[set]",
+                              labels: dict) -> None:
+        """The same cards, where they are on a dashboard. One that has just
+        run was drawn again as it did, after everything wired into it; only
+        what it names by label may have finished later."""
+        for node_id in cards:
+            if (node_id in self._ran_this_run and changed is not None
+                    and not self._report_card_names(
+                        self.graph.nodes[node_id], changed, labels)):
+                continue
+            for page in self._dashboard_pages.values():
+                scene = getattr(page, "scene", None)
+                if scene is not None:
+                    scene.refresh_node_tiles(node_id)
 
     @perf.timed('card: table')
     def _on_table_viewer_node_succeeded(self, node_id: str) -> None:
@@ -2282,6 +2468,14 @@ class MainWindow(QMainWindow):
             return ("figure", value) if is_figure(value) else None
         return None
 
+    def _if_out_of_date(self, node_id: str) -> str:
+        """What to add when something a node made was copied or saved: it goes
+        without the light that says it is out of date."""
+        node = self.graph.nodes.get(node_id)
+        if node is None or node.frozen or not node.dirty:
+            return ""
+        return " · it is out of date: this is the last result"
+
     def _copy_node_picture(self, node_id: str,
                            as_base64: bool = False) -> None:
         from .image_paste import copy_base64, copy_figure, copy_picture
@@ -2296,6 +2490,8 @@ class MainWindow(QMainWindow):
             ok = copy_picture(value) if kind == "source" \
                 else copy_figure(value)
             done = "Copied the image"
+        if kind == "figure":
+            done += self._if_out_of_date(node_id)
         self.show_status(done if ok
                          else "Couldn't copy the image — it can't be read",
                          4000)
@@ -2675,6 +2871,23 @@ class MainWindow(QMainWindow):
                            width=PageSetup().body_width_points(),
                            image_scale=2.0 if for_print else 1.0)
 
+    def _say_exported(self, did: str, path: str, rendered) -> None:
+        """A report was written ("Exported" or "Saved"). Written whatever it
+        holds — one with a hole in it, or last week's figure, is still worth
+        having — but nobody should find that out from the file."""
+        wrong = [*rendered.out_of_date, *rendered.problems]
+        if not wrong:
+            self.show_status(f"{did} {path}", 6000)
+            return
+        what = " and ".join(
+            words for words, said in (
+                ("some figures are out of date", rendered.out_of_date),
+                ("some embeds didn't resolve", rendered.problems)) if said)
+        QMessageBox.warning(
+            self, f"{did} with problems",
+            f"{did} to {path}, but {what}:\n\n• "
+            + "\n• ".join(dict.fromkeys(wrong)))
+
     @perf.timed('export: report card pdf')
     def _export_report_card_pdf(self, node_id: str) -> None:
         node = self.graph.nodes.get(node_id)
@@ -2699,13 +2912,7 @@ class MainWindow(QMainWindow):
         if failure is not None:
             QMessageBox.warning(self, "Export failed", str(failure))
             return
-        if rendered.problems:
-            QMessageBox.warning(
-                self, "Exported with problems",
-                f"Exported to {path}, but some embeds didn't resolve:\n\n• "
-                + "\n• ".join(dict.fromkeys(rendered.problems)))
-        else:
-            self.show_status(f"Exported {path}", 6000)
+        self._say_exported("Exported", path, rendered)
 
     @perf.timed('export: report card html')
     def _export_report_card_html(self, node_id: str) -> None:
@@ -2839,13 +3046,7 @@ class MainWindow(QMainWindow):
         except OSError as exc:
             QMessageBox.warning(self, "Save failed", str(exc))
             return
-        if rendered.problems:
-            QMessageBox.warning(
-                self, "Saved with problems",
-                f"Saved to {path}, but some embeds didn't resolve:\n\n• "
-                + "\n• ".join(dict.fromkeys(rendered.problems)))
-        else:
-            self.show_status(f"Saved {path}", 6000)
+        self._say_exported("Saved", path, rendered)
 
     @perf.timed('export: report html')
     def _export_report_html(self, page_id: str) -> None:
@@ -2891,15 +3092,7 @@ class MainWindow(QMainWindow):
         if failure is not None:
             QMessageBox.warning(self, "Export failed", str(failure))
             return
-        # exported anyway — a report with a hole in it is still worth
-        # having, but nobody should find out about the hole from the PDF
-        if rendered.problems:
-            QMessageBox.warning(
-                self, "Exported with problems",
-                f"Exported to {path}, but some embeds didn't resolve:\n\n• "
-                + "\n• ".join(dict.fromkeys(rendered.problems)))
-        else:
-            self.show_status(f"Exported {path}", 6000)
+        self._say_exported("Exported", path, rendered)
 
     def _on_page_removed(self, page_id: str) -> None:
         widget = self._dashboard_pages.pop(page_id, None)
@@ -3396,6 +3589,9 @@ class MainWindow(QMainWindow):
         self.graph.canvas_views = {
             page_id or "": (float(zoom), float(centre.x()), float(centre.y()))
             for page_id, (zoom, centre) in self._canvas_view_states.items()}
+        # Not how the bar was left, but the same kind of thing: what only the
+        # canvas can say, and `flograph run` needs from the file.
+        self.graph.frame_holds = self.scene.flagged_frame_members()
 
     def _restore_view_state(self) -> None:
         """Put back what `_capture_view_state` wrote, for a project just
@@ -3897,7 +4093,7 @@ class MainWindow(QMainWindow):
     def _reset_caches(self) -> None:
         self._flush_pending_edits()
         for node_id in self.graph.nodes:
-            self.graph.mark_dirty(node_id)
+            self.graph.mark_behind(node_id)     # each once: that is all of them
         self.engine.cache.clear()
         # Reset is "discard everything", not "pretend nothing happened": the
         # cards were displaying values that just got thrown away, and every
@@ -3925,8 +4121,11 @@ class MainWindow(QMainWindow):
         if not ids:
             return
         self._flush_pending_edits()
+        # What is below them keeps its last numbers, marked out of date, until
+        # new ones arrive: this is also how a database is asked again, and it
+        # may not answer.
+        self.engine.refresh(ids)
         for node_id in ids:
-            self.graph.mark_dirty(node_id)
             self.engine.cache.evict(node_id)
             item = self.scene.node_items.get(node_id)
             if item is not None:
@@ -4060,7 +4259,8 @@ class MainWindow(QMainWindow):
         except OSError as exc:
             QMessageBox.warning(self, "Save failed", str(exc))
             return
-        self.show_status(f"Saved {path}", 6000)
+        self.show_status(
+            f"Saved {path}{self._if_out_of_date(node_id)}", 6000)
 
     def _export_view_folder(self, node_id: str) -> None:
         """The view as a folder — index.html plus the libraries beside it,
@@ -4086,7 +4286,8 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "Export failed", str(exc))
             return
         self.show_status(
-            f"Exported {target} ({len(written) + 1} files)", 6000)
+            f"Exported {target} ({len(written) + 1} files)"
+            f"{self._if_out_of_date(node_id)}", 6000)
 
     def _show_weblibs(self) -> None:
         """Tools ▸ Web Libraries — the browser-side twin of Manage Packages.
@@ -4278,8 +4479,7 @@ class MainWindow(QMainWindow):
             self.show_status(f"{node.label}: nothing to run", 5000)
             return
         if node.params.get("clear_cache", True):
-            for target_id in targets:
-                self.graph.mark_dirty(target_id)
+            self.engine.refresh(targets)
         if asked is None and node.params.get("downstream", False):
             # what follows comes along, but only the named nodes count as
             # aimed at: a manual node below them still waits to be asked
@@ -4299,7 +4499,8 @@ class MainWindow(QMainWindow):
                         cancelled=record.cancelled)
                 if record is not None else None)
         return AppState(file_path=self._project_path or "",
-                        running=self.engine.active, last_run=last)
+                        running=self.engine.active, last_run=last,
+                        held=lambda nid: self.engine.run_flags().manual(nid))
 
     def _button_input_ids(self, node) -> list[str]:
         """The input controls an Apply/Reset inputs button reaches."""
@@ -4450,7 +4651,8 @@ class MainWindow(QMainWindow):
         """The nodes a frame holds — the one answer everything asks for.
 
         The canvas's own containment rule, so "Run frame" reaches exactly what
-        dragging the frame would carry and what folding it would take in. Two
+        dragging the frame would carry and what folding it would take in,
+        except that a model canvas answers for what is on its own canvas. Two
         things a plain sweep of the rectangle gets wrong, both of which showed
         up as running the wrong set:
 
@@ -4467,8 +4669,8 @@ class MainWindow(QMainWindow):
         item = self.scene.frame_items.get(frame.id)
         if item is None:        # mirrored before the canvas caught up
             return [nid for nid in frame.members if nid in self.graph.nodes]
-        node_ids, _frames = self.scene.frame_contents(item)
-        return [nid for nid in node_ids if nid in self.graph.nodes]
+        return [nid for nid in self.scene.frame_reach(item)
+                if nid in self.graph.nodes]
 
     def _on_frame_run_requested(self, frame_id: str) -> None:
         if self._cache_still_writing():
@@ -5221,11 +5423,15 @@ class MainWindow(QMainWindow):
     def _refresh_stale_pins(self) -> set:
         """Recompute which frozen nodes the graph has moved on from, and
         amber them on the canvas. Returns the set of node ids."""
-        from flograph.engine import cache_persistence
         try:
             stale = set(cache_persistence.stale_frozen(self.graph))
         except Exception:
             stale = set()
+        # a file that was read again above one leaves it behind as well,
+        # with no setting changed for its fingerprint to show
+        stale.update(node_id for node_id, node in self.graph.nodes.items()
+                     if node.frozen and node.dirty
+                     and self.engine.cache.has(node_id))
         self.scene.refresh_stale_pins(stale)
         return stale
 
@@ -6627,6 +6833,9 @@ class MainWindow(QMainWindow):
                 event.ignore()
                 return
             self._save_window_state()
+            # A Watch Folder may be noting down, on a thread of its own, which
+            # files the last run used. Lost, they would be handed over again.
+            sources.settle(timeout=self._NOTES_CLOSE_TIMEOUT_S)
             self._report_exporter.close()
             if self.recovery_keeper is not None:
                 self.recovery_keeper.finish()
@@ -6634,6 +6843,7 @@ class MainWindow(QMainWindow):
         else:
             event.ignore()
 
+    _NOTES_CLOSE_TIMEOUT_S = 2      # a drive that has gone is not waited for
     _CACHE_LOAD_CLOSE_TIMEOUT_S = 120  # generous: matches large-blob load times
 
     def _wait_for_cache_load(self) -> None:
@@ -6925,14 +7135,23 @@ class MainWindow(QMainWindow):
                 self.show_status(
                     self._restore_summary(path, registered, report), 8000)
             return
+        behind = self.engine.cache.behind.union(
+            cache_persistence.stale_frozen(self.graph))
         for node_id in registered:
-            self.graph.mark_clean(node_id)
+            # One that was out of date when it was saved still is, and so is
+            # a frozen one on an older result. Done all the same: its light
+            # says it has something to show, and that it is not today's.
+            if node_id not in behind:
+                self.graph.mark_clean(node_id)
             self.graph.set_status(node_id, NodeStatus.DONE)
             self.engine.node_succeeded.emit(node_id)
+        self._refresh_stale_pins()
         # Drop Output on: nothing of theirs was saved, but their restored
         # readers vouch for them, so they come back as run-and-released
         # rather than as a Run All's worth of work for nothing
-        for node_id in settled_on_open(self.graph, registered):
+        for node_id in settled_on_open(
+                self.graph, [n for n in registered if n not in behind],
+                behind):
             self.graph.mark_clean(node_id)
             self.graph.set_status(node_id, NodeStatus.DONE)
             self.graph.set_released(node_id, True)
@@ -6957,6 +7176,10 @@ class MainWindow(QMainWindow):
         was how a flow losing most of its cache to an upgrade came to look
         like a cache bug (issue 8)."""
         line = f"Opened {path} — {len(restored)} node(s) restored from cache"
+        behind = sum(self.graph.nodes[n].dirty
+                     and not self.graph.nodes[n].frozen for n in restored)
+        if behind:
+            line += f", {behind} of them already out of date"
         if report.unreadable:
             return (line + " · the saved results couldn't be read (damaged, "
                     "or saved by a newer flograph)")
@@ -7099,6 +7322,14 @@ class MainWindow(QMainWindow):
         # and won't let go of the hand. Clear both before the graph churns.
         self.scene.cancel_active_drags()
         self.view.cancel_pan()
+        # A run, or one still waiting to hear about its files, was for the
+        # flow that is going. Left alone it would start in this one.
+        running = self.engine.active or self._stop_left_something
+        self.engine.cancel()
+        self._left_by_last_flow = self.engine.abandoned_nodes
+        self._stop_left_something = False
+        if running:
+            self.show_status("")    # its last words are not this flow's
         # the chat was about the outgoing flow, and a turn still out must not
         # write into the incoming one; this also closes any open undo step
         # before the stack is cleared below
@@ -7255,6 +7486,7 @@ class MainWindow(QMainWindow):
         signals = CacheSaveSignals(parent=self)
         signals.progressed.connect(self._on_cache_save_progress)
         signals.skipped.connect(self._on_cache_save_skipped)
+        signals.kept.connect(self._on_cache_save_kept)
         signals.finished.connect(self._on_cache_save_finished)
         self._cache_save_signals = signals
         self._save_bar.setRange(0, max(1, len(plan.blobs)))
@@ -7289,6 +7521,7 @@ class MainWindow(QMainWindow):
         if signals is not None:
             signals.progressed.disconnect()
             signals.skipped.disconnect()
+            signals.kept.disconnect()
             signals.finished.disconnect()
         self._save_failed = bool(error)
         if error:
@@ -7299,9 +7532,18 @@ class MainWindow(QMainWindow):
         # unsaved, as it should.
         if self.undo_stack.index() == self._save_clean_index:
             self.undo_stack.setClean()
-        if self.engine.active:
-            return      # the run line is speaking; do not talk over it
-        self._announce_saved()
+        if self.engine.checking:
+            # what Run is waiting for, which the saving was written over
+            self.show_status(CHECKING_SOURCES)
+        elif not self.engine.active:    # do not talk over the run line
+            self._announce_saved()
+
+    def _on_cache_save_kept(self, node_ids: list) -> None:
+        """Results that were only in the old file, and may not go into the new
+        one, were read into memory. A card may have been waiting for one."""
+        for node_id in node_ids:
+            if self.engine.cache.is_resident(node_id):
+                self.engine.cache.arrived(node_id)
 
     def _on_cache_save_skipped(self, node_ids: list) -> None:
         """Some results could not go into the file — an output Python cannot
@@ -7320,7 +7562,10 @@ class MainWindow(QMainWindow):
             f"{count} result{'s' if count != 1 else ''} couldn't be saved "
             f"in the file",
             f"{self._node_names(fresh)} will re-run when the project is "
-            f"next opened",
+            f"next opened" + (". A result with a password or key in it is "
+                              "never saved, frozen or not." if any(
+                                  self.graph.nodes[n].frozen for n in fresh)
+                              else ""),
             name="unsaved_results_toast").show_in_corner()
 
     def _announce_saved(self) -> None:

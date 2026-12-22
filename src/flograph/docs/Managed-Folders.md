@@ -197,6 +197,12 @@ Save As carries them along, even when no output caches are saved. Workflow-only
 files make that text export larger). Removing the last reference to a file and
 saving removes its asset from the new bundle.
 
+A project with files stored in it opens in this version of flograph or a newer
+one. Older versions say that its schema is newer than they read, and leave it
+alone. That is on purpose: versions before 0.1.31 would open it and drop the
+stored files at the next save. Without stored files, a project opens in older
+versions as before.
+
 ## Example
 
 Open **42 Managed Folder** from the example templates. It includes sales and

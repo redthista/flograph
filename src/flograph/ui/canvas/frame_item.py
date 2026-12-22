@@ -571,6 +571,10 @@ class FrameItem(QGraphicsObject):
         done = counts.get(NodeStatus.DONE, 0)
         parts = [state] if state else []
         parts.append(f"{done} of {total} done")
+        behind = sum(node.dirty and node.status == NodeStatus.DONE
+                     for node in self._member_nodes())
+        if behind:
+            parts.append(f"{behind} out of date")
         for status, word in ((NodeStatus.RUNNING, "running"),
                              (NodeStatus.QUEUED, "queued"),
                              (NodeStatus.ERROR, "failed"),
@@ -760,6 +764,11 @@ class FrameItem(QGraphicsObject):
         self._pulse = 0.0
 
     # ------------------------------------------------------------ behaviour
+
+    def hoverEnterEvent(self, event) -> None:
+        # an edit puts members out of date without changing their status
+        self._refresh_status_tooltip()
+        super().hoverEnterEvent(event)
 
     def hoverMoveEvent(self, event) -> None:
         if self._toggle_rect().contains(event.pos()):

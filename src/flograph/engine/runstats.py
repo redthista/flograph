@@ -348,6 +348,15 @@ class RunHistory:
                     return node.wall_time
         return None
 
+    def last_started(self, node_id: str) -> Optional[float]:
+        """When this node last started a run it finished, as a clock time, or
+        None if the history does not go back that far."""
+        for record in reversed(self._runs):
+            for node in record.nodes:
+                if node.node_id == node_id and node.outcome == "ok":
+                    return record.when + node.started
+        return None
+
     def __len__(self) -> int:
         return len(self._runs)
 

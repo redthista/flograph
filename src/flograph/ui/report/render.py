@@ -32,7 +32,7 @@ from PySide6.QtGui import (QImage, QImageReader, QPainter, QPainterPath,
 # parse_aspect lives in core: a dashboard tile's shape is stated in the same
 # words as a `ratio=` here, and two readers of "16:9" would drift. Imported
 # by name so the renderer, and the tests that reach it through here, keep it.
-from flograph.core import perf
+from flograph.core import app_facts, perf
 from flograph.core.aspect import parse_aspect
 from flograph.core.app_facts import fact_name
 from flograph.core.report import (IMAGE_TOKEN, IMAGE_TOKEN_URL,
@@ -164,6 +164,10 @@ class RenderedReport:
     #: embed refs that resolved to nothing — the page shows them inline, and
     #: the export warns rather than quietly shipping a report full of holes
     problems: list[str] = field(default_factory=list)
+    #: embeds showing their last result because the node failed or could not
+    #: be brought up to date. The page says so beside each one; an export
+    #: warns, and Save Report does not save.
+    out_of_date: list[str] = field(default_factory=list)
     #: image index -> the encoded bytes of an animation, for whoever is
     #: showing this on screen to play (see ui/report/animate.py). Empty when
     #: rendering for print, paper having no way to animate.
@@ -925,6 +929,7 @@ class _Resolver:
         # image indices tagged `fit`, for the post-layout shrink pass
         self.fit_marks: list[int] = []
         self.problems: list[str] = []
+        self.out_of_date: list[str] = []
         # image index -> encoded bytes, for the ones that move. Never
         # collected for print: a PDF gets the poster frame and nothing else.
         self.animations: dict[int, bytes] = {}
@@ -954,11 +959,14 @@ class _Resolver:
         fact = fact_name(embed.ref)
         if fact is not None:
             return self._fact(fact)
-        button = self._button(self._node_for(embed.ref))
+        node = self._node_for(embed.ref, embed.port)
+        button = self._button(node)
         if button is not None:
             return button
         value, failure, problem = self._lookup(embed.ref, embed.port)
         if failure:
+            if node is not None and app_facts.failed(node):
+                problem = f"“{node.label}” failed"
             self.problems.append(problem)
             return failure
         # the grid settings belong to the node that produced the list, so
@@ -991,7 +999,7 @@ class _Resolver:
             str((embed.options or {}).get("ratio", "")).strip())
         before = len(self.images)
         try:
-            return self.render_value(value, embed.ref)
+            shown = self.render_value(value, embed.ref)
         finally:
             if (embed.options or {}).get("fit"):
                 self._mark_fit(embed, before)
@@ -1000,6 +1008,56 @@ class _Resolver:
              self._table_fit, self._table_ratio, self._radius,
              self._wants_live, self._search, self._rows_all,
              self._width_raw) = was
+        return self._mark_out_of_date(shown, node)
+
+    def _mark_out_of_date(self, shown: str, node) -> str:
+        """`shown`, with a note beside it when it is not the flow's answer as
+        it stands now.
+
+        A node that failed keeps its last result, and so does what is below
+        it, and one waiting to be asked. That is worth showing, but it must
+        not pass for today's figure, and a saved page is read far from the
+        light on the node. So the page itself says it: after a number in a
+        sentence, over anything bigger.
+
+        This is the one place that decides it, for the preview, a card, paper,
+        the web page and the Save Report node alike. A frozen node is not
+        marked: its result is the one somebody chose to keep.
+        """
+        if node is None or node.frozen:
+            return shown
+        failed = app_facts.failed(node)
+        if not (failed or node.dirty):
+            return shown
+        if failed:
+            self.out_of_date.append(f"“{node.label}” failed")
+        elif not app_facts.held(self._graph, node):
+            self.out_of_date.append(f"“{node.label}” is out of date")
+        table = _TABLE_ALONE_RE.fullmatch(shown.strip())
+        picture = _IMAGE_ALONE_RE.fullmatch(shown.strip())
+        block = "\n" in shown.strip() or shown.lstrip().startswith("<table")
+        since = app_facts.result_from(self._graph, self._cache, node)
+        when = f", from {app_facts.dated(since)}" if since else ""
+        words = (f"Out of date{when}" if table or picture or block
+                 else f"(out of date{when})")
+        ground, ink = self.STATUS_COLOURS["stale"]
+        # `medium` first: in a heading Qt scales a size given in points by the
+        # heading's own, and that is what sets the scale back to one
+        note = (f'<span style="background-color:{ground}; color:{ink};'
+                ' font-size:medium; font-size:8pt; font-weight:500;">'
+                f'&nbsp;{words}&nbsp;</span>')
+        if table:
+            # with the table rather than in the text, which may be a cell or
+            # a list, where a line of its own would end it
+            index = int(table.group(1))
+            build = self.table_html[index]
+            self.table_html[index] = lambda: f"<p>{note}</p>{build()}"
+            return shown
+        self.inline.append(note + "<br />" if picture else note)
+        token = SPARK_TOKEN.format(len(self.inline) - 1)
+        if picture:
+            return token + shown
+        return f"{token}\n\n{shown}" if block else f"{shown} {token}"
 
     #: the status pill's colours, by Status.kind: (ground, words)
     STATUS_COLOURS = {
@@ -1016,7 +1074,6 @@ class _Resolver:
         `status` — a pill in the colour of the flow's state. Paper gets
         them too: the date a report was printed is worth printing."""
         from html import escape
-        from flograph.core import app_facts
         state = app_facts.state_for(self._graph)
         if name == "status":
             status = app_facts.status(self._graph, state)
@@ -1257,12 +1314,12 @@ class _Resolver:
         node = self._node_for(embed.ref)
         return grid_settings(node.params if node is not None else None)
 
-    def _node_for(self, ref: str):
+    def _node_for(self, ref: str, port: str = ""):
         """The node that produced this embed's value, if it can be found."""
         if self._source is None:
             return None
         try:
-            return self._source(ref)
+            return self._source(ref, port)
         except Exception:
             return None
 
@@ -1721,7 +1778,7 @@ def source_by_label(graph):
     """The node an embed names, for reading how its card is set up — the
     grid a list is laid out on, and (for a webview card) the pixel size the
     HTML was designed at."""
-    def lookup(ref: str):
+    def lookup(ref: str, port: str = ""):
         wanted = ref.strip().casefold()
         return next((n for n in graph.nodes.values()
                      if n.label.casefold() == wanted), None)
@@ -1732,8 +1789,8 @@ def source_by_wired_input(graph, node_id: str):
     """Whatever an embed on this card names — the node feeding the input, or
     the node of that label. Same order as by_wired_input, so a chart grid is
     laid out from its own node's settings either way."""
-    def lookup(ref: str):
-        name = ref.strip()
+    def lookup(ref: str, port: str = ""):
+        name = (port or ref).strip()
         node = graph.nodes.get(node_id)
         if node is not None and name in {p.name for p in node.spec.inputs}:
             conn = graph.input_connection(node_id, name)
@@ -1981,6 +2038,7 @@ def finish_body(staged_report: StagedReport) -> RenderedReport:
         unlink_page_links(document)
     return RenderedReport(
         document=document, problems=resolver.problems,
+        out_of_date=resolver.out_of_date,
         animations=resolver.animations,
         image_widths={i: w for i, w in enumerate(resolver.widths)},
         images=list(resolver.images),
@@ -2056,6 +2114,9 @@ _FIT_FLOOR = 0.45
 SPARK_TOKEN = "@@flograph-spark-{}@@"
 #: Where a table embed goes, while the markdown around it is read.
 TABLE_TOKEN = "@@flograph-table-{}@@"
+#: An embed that came out as one picture, or one table, and nothing else.
+_IMAGE_ALONE_RE = re.compile(re.escape(IMAGE_TOKEN).replace(r"\{\}", r"\d+"))
+_TABLE_ALONE_RE = re.compile(re.escape(TABLE_TOKEN).replace(r"\{\}", r"(\d+)"))
 
 
 _BODY_RE = re.compile(r"<body\b[^>]*>(.*)</body>", re.S)
@@ -2188,28 +2249,22 @@ def _table_span(html: str, marker: str) -> "tuple | None":
     Found rather than remembered: by the time this runs the table has been
     through Qt's markdown reader and back out of `toHtml`, which rewrites
     the markup — so the string this module wrote is no longer in the page,
-    but the marker it put in the header cell still is. A data bar is itself
-    a little table inside a cell, so the scan counts depth and takes the
-    outermost one.
+    but the marker it put in the header cell still is. A columns block or a
+    chart grid is a table too, around this one, so the scan pairs the tags up
+    and takes the innermost with the marker in it: a data bar, a little table
+    inside a cell, has none.
     """
     at = html.find(marker)
     if at == -1:
         return None
-    depth, start = 0, None
+    opened: list[int] = []
     for match in _TABLE_TAG_RE.finditer(html):
-        closing = match.group(1) == "/"
-        if not closing:
-            if depth == 0:
-                start = match.start()
-            depth += 1
-            continue
-        depth -= 1
-        if depth <= 0:
-            depth = 0
-            end = html.find(">", match.end())
-            if start is not None and end != -1 and start < at < end:
+        if match.group(1) != "/":
+            opened.append(match.start())
+        elif opened:
+            start, end = opened.pop(), html.find(">", match.end())
+            if end != -1 and start < at < end:
                 return start, _with_note(html, end + 1, marker)
-            start = None
     return None
 
 
@@ -2410,6 +2465,12 @@ def _fit_to_page(document, html: str, resolver, page_height: float,
             continue          # nothing above it — it is already page-top
         anchor = layout.blockBoundingRect(before).bottom()
         remaining = page_height - (anchor % page_height)
+        # less whatever stands over it in its own paragraph: the note on one
+        # that is out of date
+        lines = block.layout()
+        drawn_on = lines.lineForTextPosition(position - block.position())
+        remaining -= sum(lines.lineAt(i).height()
+                         for i in range(drawn_on.lineNumber()))
         width = resolver.widths[index]
         drawn_height = width * image.height() / image.width()
         # Act only when it overflows this page but would fit on a fresh

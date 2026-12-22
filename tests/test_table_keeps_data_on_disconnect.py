@@ -14,10 +14,15 @@ import pytest
 from PySide6.QtCore import QPointF
 from PySide6.QtGui import QUndoStack
 
-from flograph.core import Graph, NodeRegistry
+from flograph.core import Graph, NodeRegistry, compile_run
+from flograph.engine import ExecutionEngine
 from flograph.engine.cache import OutputCache
-from flograph.engine.introspect import orphaned_table_sheets
+from flograph.engine.introspect import (
+    merged_linked_sheet, orphaned_table_sheets,
+)
 from flograph.ui.canvas import NodeGraphScene
+
+from tests.conftest import FakeContext
 
 UPSTREAM = pd.DataFrame({"qty": [1, 2, 3]})
 
@@ -66,6 +71,63 @@ def assert_kept(graph, node_id) -> None:
     assert [c["name"] for c in sheet["columns"]] == ["qty", "double"]
     assert [r[0] for r in sheet["rows"]] == ["1", "2", "3"]
     assert [r[1] for r in sheet["rows"]] == ["=A1*2", "=A2*2", "=A3*2"]
+
+
+class TestNothingAboveToAsk:
+    """The node above failed after a Reset, or it reads a password and its
+    rows stay out of the project file. The Table's own rows do not."""
+
+    def test_the_grid_shows_what_the_table_was_given_last(self, env):
+        # an edit stored the whole grid; the input has moved on since
+        env.graph.set_param(env.table.id, "data", json.dumps({
+            "version": 2,
+            "columns": [{"name": "qty", "type": "integer"},
+                        {"name": "double", "type": "auto"},
+                        {"name": "code", "type": "auto"}],
+            "rows": [["10", "=A1*2", "007"], ["20", "=A2*2", ""]]}))
+        run = compile_run(env.table.spec.source, "test-table")
+        made = run(FakeContext(env.table.params), table=UPSTREAM)
+        made.attrs["from_input"] = 1        # by the engine, see below
+        env.cache.set(env.table.id, {"table": made}, 0.0)
+        with_input = merged_linked_sheet(env.graph, env.cache, env.table.id)
+        env.cache.evict(env.source.id)
+        alone = merged_linked_sheet(env.graph, env.cache, env.table.id)
+        assert alone == with_input
+        assert [row[:3] for row in alone["rows"]] == [
+            ["1", "=A1*2", "007"], ["2", "=A2*2", ""], ["3", "=A3*2", ""]]
+        assert len(orphaned_table_sheets(
+            env.graph, env.cache, conn_ids=[env.conn.id])) == 1
+
+    def test_decimals_stay_decimals(self, env):
+        """A Table's result holds numpy's numbers. They were put in cells as
+        "np.float64(2.5)", here and in a Table fed by another Table."""
+        run = compile_run(env.table.spec.source, "test-table")
+        made = run(FakeContext(env.table.params),
+                   table=pd.DataFrame({"qty": [2.5, 1.25]}))
+        made.attrs["from_input"] = 1
+        env.cache.set(env.table.id, {"table": made}, 0.0)
+        env.cache.evict(env.source.id)
+        alone = merged_linked_sheet(env.graph, env.cache, env.table.id)
+        assert [row[0] for row in alone["rows"]] == ["2.5", "1.25"]
+        again = run(FakeContext(env.table.params), table=made)
+        assert list(again["qty"]) == [2.5, 1.25]
+
+    def test_after_a_run(self, qtbot, registry):
+        graph = Graph()
+        source = graph.add_node(registry.instantiate("flograph.io.table"))
+        table = graph.add_node(registry.instantiate("flograph.io.table"))
+        graph.set_param(source.id, "data", json.dumps({
+            "version": 2, "columns": [{"name": "qty", "type": "integer"}],
+            "rows": [["1"], ["2"], ["3"]]}))
+        graph.set_param(table.id, "data", STORED)
+        graph.connect(source.id, "table", table.id, "table")
+        engine = ExecutionEngine(graph)
+        engine.run_all()
+        qtbot.waitUntil(lambda: not engine.active, timeout=15000)
+        with_input = merged_linked_sheet(graph, engine.cache, table.id)
+        engine.cache.evict(source.id)
+        assert with_input["rows"][2] == ["3", "=A3*2"]
+        assert merged_linked_sheet(graph, engine.cache, table.id) == with_input
 
 
 class TestWhichTablesLoseTheirInput:

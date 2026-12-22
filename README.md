@@ -82,12 +82,13 @@ flograph run project.flograph --var region=North    # override a Variables decla
 python -m flograph run project.flograph             # equivalent
 ```
 
-`flograph run` exits `0` if every node ran clean and `1` otherwise, so a
-scheduler (cron, a Dataiku recipe, CI) can treat a canvas project as a batch
-job. `--var name=value` rewrites what the project's Variables node declares,
-so one flow runs per region or per date with nothing edited in between;
-repeat the flag per variable, and a name the flow does not declare is
-refused rather than ignored.
+`flograph run` exits `0` if everything that should run ran, `1` if something
+failed and `2` if nothing was started (a mistyped option, or a project it
+can't open), so a scheduler (cron, a Dataiku recipe, CI) can treat a canvas
+project as a batch job. `--var name=value` rewrites what the project's
+Variables node declares, so one flow runs per region or per date with nothing
+edited in between; repeat the flag per variable, and a name the flow does not
+declare is refused rather than ignored.
 
 From Python, `flograph.run("project.flograph", variables={"region": "North"})`
 does the same and raises `RuntimeError` if a node fails.
@@ -591,6 +592,18 @@ budget is chosen at launch, so leave headroom when starting other heavy apps.
 Parallel runs use `--dist loadfile`: test modules share a module-scoped Qt
 fixture and isolate `QSettings` per file, so a module must run whole on one
 worker.
+
+### Tests on GitHub
+
+`.github/workflows/tests.yml` runs the suite on every push to `master` and on
+every pull request, on clean machines: Windows with the newest libraries,
+Windows with the oldest ones `pyproject.toml` allows, and Linux with the
+newest. Linux is shown but doesn't fail the run yet. Each job installs every
+optional extra and runs a third of the test files. The end of its log lists
+the tests that were skipped and why.
+
+The "oldest" jobs read the lowest versions from `dependencies` in
+`pyproject.toml`, so changing one there changes what is tested.
 
 ### Architecture
 

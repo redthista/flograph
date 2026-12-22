@@ -14,6 +14,7 @@ from typing import Any
 from PySide6.QtCore import QObject, QRunnable, Signal
 
 from . import cache_persistence
+from .cache import CacheEntry
 
 
 class CacheLoadSignals(QObject):
@@ -49,7 +50,9 @@ class CacheLoadRunnable(QRunnable):
 
 
 class CacheWarmSignals(QObject):
-    warmed = Signal(str, object)     # node_id, outputs (None if it could not be read)
+    # node_id, outputs (None if it could not be read), generation: which read
+    # it was, since the project may have been closed since it was asked for
+    warmed = Signal(str, object, int)
     # Carries the run generation it belongs to, so a warm still in flight from
     # a cancelled run cannot be mistaken for this one's. Passed through the
     # signal rather than captured in a lambda at the connect site — a lambda
@@ -73,21 +76,20 @@ class CacheWarmRunnable(QRunnable):
     recompute instead of handing the flow a missing input.
     """
 
-    def __init__(self, project_path: str, node_ids: list[str],
+    def __init__(self, entries: "dict[str, CacheEntry]",
                  signals: CacheWarmSignals, generation: int = 0) -> None:
         super().__init__()
-        self.project_path = project_path
-        self.node_ids = node_ids
+        self.entries = entries
         self.signals = signals
         self.generation = generation
 
     def run(self) -> None:  # executes on a pool thread
-        for node_id in self.node_ids:
+        for node_id, entry in self.entries.items():
             try:
-                outputs = cache_persistence.load_outputs(self.project_path, node_id)
+                outputs = cache_persistence.load_stored(entry)
             except Exception:
                 outputs = None
-            self.signals.warmed.emit(node_id, outputs)
+            self.signals.warmed.emit(node_id, outputs, self.generation)
         self.signals.finished.emit(self.generation)
 
 
@@ -97,6 +99,9 @@ class CacheSaveSignals(QObject):
     # The node ids whose result could not go into the file (unpicklable, or
     # a carried blob that had gone), before `finished` and only if any.
     skipped = Signal(list)
+    # The node ids whose result was only in the old file and is in memory now,
+    # because it may not go into the new one. Before `finished`, if any.
+    kept = Signal(list)
     # The failure to show the user, or "" on success. A message rather than
     # an exception object: the text is chosen where the failure happened,
     # and a full-disk save has its own sentence (save_failure_text).
@@ -130,17 +135,20 @@ class CacheSaveRunnable(QRunnable):
 
     def run(self) -> None:  # executes on a pool thread
         skipped: list[str] = []
+        kept: list[str] = []
         try:
             cache_persistence.write_project(
                 self.project_path, self.plan,
                 prev_path=self.prev_path, compress=self.compress,
-                skipped=skipped,
+                skipped=skipped, kept=kept,
                 progress=lambda done, total: self.signals.progressed.emit(
                     done, total))
         except Exception as exc:
             self.signals.finished.emit(
                 cache_persistence.save_failure_text("the project file", exc))
             return
+        if kept:
+            self.signals.kept.emit(kept)
         if skipped:
             self.signals.skipped.emit(skipped)
         self.signals.finished.emit("")

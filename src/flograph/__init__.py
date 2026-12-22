@@ -19,7 +19,7 @@ def run(path: str | os.PathLike[str], *,
     `variables` overrides what the project's Variables node declares — the
     same as `--var name=value` on `flograph run` — and a name the flow does
     not declare is an error, not a no-op. Raises `RuntimeError` if any node
-    fails; returns `None` on success.
+    fails or the project can't be opened; returns `None` on success.
 
     Needs PySide6 installed (the engine runs on a Qt event loop) but no
     display. Output from the nodes goes to stdout/stderr as it does on the
