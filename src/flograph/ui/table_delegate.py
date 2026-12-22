@@ -29,13 +29,16 @@ from PySide6.QtCore import (
     QBuffer, QByteArray, QIODevice, QPointF, QRect, QRectF, QSize, Qt,
 )
 from PySide6.QtGui import (
-    QColor, QFont, QFontMetrics, QImageReader, QPainter, QPainterPath, QPalette,
+    QBrush, QColor, QFont, QFontMetrics, QImageReader, QPainter, QPainterPath, QPalette,
     QPen, QPixmap,
 )
 from PySide6.QtWidgets import (
     QApplication, QStyle, QStyledItemDelegate, QStyleOptionViewItem,
 )
 
+from flograph.core.table_format import bar_on
+
+from . import theme
 from .emoji_font import with_emoji
 
 # Read by ConditionalFormatDelegate off the model. Kept here (not in
@@ -637,7 +640,7 @@ class ConditionalFormatDelegate(QStyledItemDelegate):
         inner = opt.rect.adjusted(3, 2, -3, -2)
 
         if bar is not None:
-            self._paint_bar(painter, inner, bar)
+            self._paint_bar(painter, inner, bar, self._ground(opt, index))
 
         selected = bool(opt.state & QStyle.State_Selected)
         text_pen = opt.palette.color(
@@ -758,7 +761,17 @@ class ConditionalFormatDelegate(QStyledItemDelegate):
         painter.setPen(pen)
         painter.drawText(rect, align, shown)
 
-    def _paint_bar(self, painter, inner, bar) -> None:
+    @staticmethod
+    def _ground(opt, index) -> QColor:
+        """The colour the cell is filled with, under any bar."""
+        if opt.state & QStyle.State_Selected:
+            return opt.palette.color(QPalette.Highlight)
+        fill = index.data(Qt.BackgroundRole)
+        if fill is not None:
+            return QBrush(fill).color()
+        return theme.NODE_BODY
+
+    def _paint_bar(self, painter, inner, bar, ground) -> None:
         try:
             frac, color, mode = bar
             frac = max(-1.0, min(1.0, float(frac)))
@@ -766,6 +779,7 @@ class ConditionalFormatDelegate(QStyledItemDelegate):
             frac, color, mode = 0.0, None, "left"
         if not (color and frac):
             return
+        color = QColor(bar_on(ground.name(), QColor(color).name()))
         if mode == "center":
             mid = inner.left() + inner.width() // 2
             span = int(round(inner.width() / 2 * abs(frac)))
@@ -773,7 +787,7 @@ class ConditionalFormatDelegate(QStyledItemDelegate):
         else:
             left, span = inner.left(), int(round(inner.width() * abs(frac)))
         painter.fillRect(QRect(left, inner.top(), span, inner.height()),
-                         QColor(color))
+                         color)
         if mode == "center":
             painter.fillRect(
                 QRect(inner.left() + inner.width() // 2, inner.top(),

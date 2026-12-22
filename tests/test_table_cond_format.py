@@ -164,3 +164,38 @@ def test_add_rule_and_without_columns():
         "x bar blue\na scale green"
     assert cond_format.without_columns("a scale green\nb bar blue",
                                        ["a"]) == "b bar blue"
+
+
+class TestBarsUnderText:
+    @pytest.mark.parametrize("colour", ["#3b6299", "#2e7d46", "#b9722e",
+                                        "#a4373a", "#5a3fd0"])
+    def test_dark_text_reads_on_a_light_cells_bar(self, colour):
+        from flograph.core.table_format import (bar_on, contrast_ratio,
+                                                readable_fg)
+        bar = bar_on("#ffffff", colour)
+        assert contrast_ratio(bar, readable_fg("#ffffff")) >= 4.5
+        assert contrast_ratio(bar, "#ffffff") >= 1.3     # still a bar
+        assert bar_on("#2a2c33", colour) == colour       # the dark card
+
+    @pytest.mark.parametrize("name,paler", [("dark", False),
+                                            ("studio", True)])
+    def test_the_grid_paints_it_for_the_theme(self, qapp, qtbot, name, paler):
+        from PySide6.QtGui import QColor, QImage, QPainter
+        from PySide6.QtWidgets import QStyleOptionViewItem
+        from flograph.ui import theme
+        try:
+            theme.apply_theme(qapp, name)
+            model = _model("Units bar only blue")
+            image = QImage(100, 20, QImage.Format_RGB32)
+            image.fill(theme.NODE_BODY)
+            option = QStyleOptionViewItem()
+            option.rect = image.rect()
+            painter = QPainter(image)
+            ConditionalFormatDelegate().paint(painter, option,
+                                              model.index(1, 1))
+            painter.end()
+            got = image.pixelColor(50, 10)
+            assert (got.lightness() > QColor("#3b6299").lightness()) is paler
+            assert got != theme.NODE_BODY
+        finally:
+            theme.apply_theme(qapp, "dark")

@@ -839,6 +839,26 @@ def paper_tint(colour: str, amount: float = PAPER_TINT) -> str:
     return _rgb_hex(_lerp((255, 255, 255), rgb, amount))
 
 
+def bar_on(ground: str, colour: str) -> str:
+    """A data bar's colour in a cell filled with `ground`.
+
+    The presets are solid fills for light text on the dark card. On a
+    ground that takes dark text they get the paper's tint, and a colour
+    still too dark to read that text on is taken paler, no further than a
+    fill is. It asks the ground and not the cell's own text colour, which
+    a rule can set for one cell: a column's bars stay one shade.
+    """
+    ink = readable_fg(ground)
+    if contrast_ratio(ink, "#000000") > contrast_ratio(ink, "#ffffff"):
+        return colour
+    amount = PAPER_BAR_TINT
+    tint = paper_tint(colour, amount)
+    while contrast_ratio(tint, ink) < INK_CONTRAST and amount > PAPER_TINT:
+        amount = max(PAPER_TINT, amount - 0.05)
+        tint = paper_tint(colour, amount)
+    return tint
+
+
 def on_white(colour: str) -> str:
     """`colour` made legible as *ink*: darkened if it would disappear."""
     rgb = _hex_rgb(colour)
