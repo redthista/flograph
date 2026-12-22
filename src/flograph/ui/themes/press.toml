@@ -1,0 +1,158 @@
+# Press: brutalist. Black ink on flat grey.
+#
+# Square corners, real lines, no in-between greys: structure is drawn in
+# black rather than hinted at. One loud colour, yellow, and it means one
+# thing: "this is selected". On the canvas, where yellow would vanish on
+# white, selection is a hard blue.
+
+[meta]
+label = "Press"
+kind = "light"
+based_on = "light"
+
+[ui]
+window = "#e4e4e4"
+window_text = "#000000"
+base = "#ffffff"
+alt_base = "#f0f0f0"
+text = "#000000"
+button = "#ffffff"
+button_text = "#000000"
+light = "#ffffff"
+midlight = "#d2d2d2"
+dark = "#8a8a8a"
+mid = "#3a3a3a"
+shadow = "#000000"
+placeholder = "#616161"
+tooltip_bg = "#000000"
+tooltip_border = "#000000"
+highlight = "#ffd60a"
+highlighted_text = "#000000"
+link = "#0033cc"
+accent = "#0033cc"
+disabled_text = "#7e7e7e"
+disabled_base = "#e4e4e4"
+disabled_button = "#e4e4e4"
+dock_title = "#000000"
+tab = "#d2d2d2"
+tab_selected = "#000000"
+tab_selected_text = "#ffffff"
+tab_bar = "#d2d2d2"
+statusbar = "#d2d2d2"
+line = "#000000"
+accent_line = "#ffd60a"
+menu_border = "#000000"
+input_border = "#000000"
+input_focus = "#0033cc"
+scrollbar = "#3a3a3a"
+scrollbar_hover = "#000000"
+panel = "#ececec"
+panel_border = "#000000"
+panel_title = "#000000"
+panel_title_text = "#ffffff"
+divider = "#000000"
+
+[chrome]
+bar_bg = "#ffffff"
+bar_border = "#000000"
+fg = "#000000"
+fg_strong = "#000000"
+fg_dim = "#3a3a3a"
+fg_disabled = "#8a8a8a"
+hover = "#ffd60a"
+pressed = "#e6bf00"
+outline = "#000000"
+sep = "#000000"
+panel_line = "#d2d2d2"
+star_off = "#616161"
+track = "#d2d2d2"
+unselected = "#8a8a8a"
+frozen = "#0033cc"
+run = "#007a2f"
+stop = "#d1001f"
+reset = "#8a5a00"
+
+[canvas]
+CANVAS_BG = "#cccccc"
+GRID_FINE = "#c3c3c3"
+GRID_COARSE = "#b2b2b2"
+NODE_BODY = "#ffffff"
+NODE_HEADER = "#dedede"
+NODE_TITLE = "#000000"
+NODE_BORDER = "#000000"
+NODE_TEXT = "#000000"
+NODE_TITLE_TEXT = "#ffffff"
+NODE_SUBTEXT = "#3a3a3a"
+SELECTION_OUTLINE = "#0033ff"
+FRAME_TITLE = "#000000"
+MEM_CACHE = "#0033cc"
+MEM_APP = "#6f8dea"
+MEM_OTHER = "#8a8a8a"
+WIRE_PENDING = "#0033ff"
+
+[status]
+idle = "#8a8a8a"
+queued = "#d98e00"
+running = "#2f6bff"
+done = "#00a84a"
+error = "#e8112d"
+
+[wires]
+any = "#2b2b2b"
+dataframe = "#00566b"
+series = "#1d6680"
+number = "#006428"
+string = "#8a3a00"
+bool = "#a81e00"
+object = "#444444"
+figure = "#6500c8"
+flow = "#2b2b2b"
+
+[frame]
+FRAME_FILL = 0.24
+FRAME_TITLE_BAR = 0.55
+FRAME_FOLDED = 0.55
+FRAME_CHIP = 0.40
+FRAME_CHIP_HOVER = 0.60
+
+[surface]
+base_alt = "#f0f0f0"
+panel = "#ececec"
+raised = "#dedede"
+hover = "#d2d2d2"
+pressed = "#bcbcbc"
+line = "#8a8a8a"
+border = "#000000"
+border_strong = "#000000"
+deep = "#bcbcbc"
+shadow = "#000000"
+text_strong = "#000000"
+text = "#141414"
+text_soft = "#2b2b2b"
+text_dim = "#3a3a3a"
+text_disabled = "#7e7e7e"
+selection = "#ffe873"
+selection_soft = "#fff3b0"
+accent_text = "#0033cc"
+
+[editor]
+GUTTER_BG = "#e4e4e4"
+GUTTER_FG = "#616161"
+GUTTER_FG_CURRENT = "#000000"
+CURRENT_LINE_BG = "#f4f4f4"
+EDITOR_FG = "#000000"
+SELECTION_BG = "#ffe873"
+MATCH_BG = "#cfe0ff"
+CURRENT_MATCH_BG = "#8fb4ff"
+
+[syntax]
+comment = "#595959"
+
+[style]
+one_tone_header = false
+far_outline = true
+tinted_lists = true
+node_corner_radius = 0
+node_border_width = 2
+wire_weight = 2
+divider_width = 2

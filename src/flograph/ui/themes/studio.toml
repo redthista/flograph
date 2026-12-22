@@ -1,0 +1,127 @@
+# flograph's light mode: a light desk in a dark frame. (File name: studio.)
+#
+# The title bar and panel strips are a deep violet ink, taken from
+# flograph's own logo, so the light areas read as work surfaces set into
+# something. Greys are neutral, so the colour left over means something:
+# a node's header is its category's colour, and stays readable as a map
+# when the canvas is zoomed far out.
+
+[meta]
+label = "Light"
+kind = "light"
+based_on = "daylight"
+
+[ui]
+window = "#e2e1e8"
+window_text = "#1b1726"
+alt_base = "#f3f2f6"
+text = "#1b1726"
+button_text = "#1b1726"
+midlight = "#d8d5e4"
+dark = "#b0adbd"
+mid = "#514c63"
+shadow = "#918da1"
+placeholder = "#6f6a80"
+tooltip_bg = "#241d38"
+tooltip_border = "#241d38"
+highlight = "#5a3fd0"
+link = "#5a3fd0"
+accent = "#5a3fd0"
+disabled_text = "#8d899b"
+disabled_base = "#eae9ef"
+disabled_button = "#eae9ef"
+dock_title = "#352b52"
+tab = "#cecbda"
+tab_selected_text = "#1b1726"
+tab_bar = "#cecbda"
+statusbar = "#cecbda"
+line = "#b0adbd"
+accent_line = "#5a3fd0"
+menu_border = "#7c778e"
+input_border = "#7c778e"
+input_focus = "#5a3fd0"
+scrollbar = "#9a96a9"
+scrollbar_hover = "#6f6a80"
+panel = "#ebeaf0"
+panel_border = "#241d38"
+panel_title = "#352b52"
+panel_title_text = "#f4f1fc"
+divider = "#352b52"
+
+[chrome]
+bar_bg = "#241d38"
+bar_border = "#15101f"
+fg = "#d9d4e8"
+fg_strong = "#ffffff"
+fg_dim = "#aaa3c0"
+fg_disabled = "#6f6788"
+hover = "#40355f"
+pressed = "#4e4173"
+outline = "#584b7d"
+sep = "#4a3f6b"
+panel = "#2f2649"
+panel_line = "#4a3f6b"
+star_off = "#aaa3c0"
+track = "#15101f"
+unselected = "#7a7196"
+frozen = "#9db4ff"
+run = "#3ddc78"
+stop = "#ff6b6b"
+reset = "#f5c04a"
+
+[canvas]
+CANVAS_BG = "#d0cfd8"
+GRID_FINE = "#c8c7d1"
+GRID_COARSE = "#b8b6c4"
+NODE_HEADER = "#dddbe6"
+NODE_TITLE = "#dddbe6"
+NODE_BORDER = "#514c63"
+NODE_TEXT = "#1b1726"
+NODE_TITLE_TEXT = "#ffffff"
+NODE_SUBTEXT = "#514c63"
+SELECTION_OUTLINE = "#5a3fd0"
+FRAME_TITLE = "#1b1726"
+MEM_CACHE = "#5a3fd0"
+MEM_APP = "#a594e6"
+MEM_OTHER = "#9a96a9"
+WIRE_PENDING = "#5a3fd0"
+
+[wires]
+any = "#514c63"
+object = "#514c63"
+flow = "#514c63"
+figure = "#8a1fb0"
+
+[surface]
+base_alt = "#f3f2f6"
+panel = "#ebeaf0"
+raised = "#dddbe6"
+hover = "#d8d5e4"
+pressed = "#c6c1d8"
+line = "#c3c0ce"
+border = "#9a96a9"
+border_strong = "#6f6a80"
+deep = "#c3c0ce"
+shadow = "#918da1"
+text_strong = "#1b1726"
+text = "#2a2538"
+text_soft = "#3c374d"
+text_dim = "#514c63"
+text_disabled = "#8d899b"
+selection = "#cfc5f7"
+selection_soft = "#e2dcfb"
+accent_text = "#5a3fd0"
+
+[editor]
+GUTTER_BG = "#ebeaf0"
+GUTTER_FG = "#6f6a80"
+GUTTER_FG_CURRENT = "#1b1726"
+CURRENT_LINE_BG = "#f1eefb"
+EDITOR_FG = "#1b1726"
+SELECTION_BG = "#cfc5f7"
+
+[style]
+category_colours = true
+category_headers = true
+node_corner_radius = 5
+node_border_width = 2

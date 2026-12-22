@@ -10,7 +10,7 @@
 # above 5:1.
 
 [meta]
-label = "Light"
+label = "Light Classic"
 kind = "light"
 based_on = "dark"
 

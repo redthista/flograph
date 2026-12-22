@@ -690,7 +690,10 @@ def paint_status_led(painter: QPainter, cx: float, cy: float, *,
     fraction = progress if running else 0.0
     if running and not fraction:
         led_color.setAlphaF(0.35 + 0.65 * pulse)
-    painter.setPen(QPen(theme.NODE_BORDER, 1))
+    # on a coloured or inked title strip the light needs a rim that shows
+    rim = (theme.NODE_BORDER if theme.NODE_TEXT == theme.NODE_TITLE_TEXT
+           else theme.header_ink(behind))
+    painter.setPen(QPen(rim, 1))
     painter.setBrush(QBrush(led_color))
     led_rect = QRectF(cx - radius, cy - radius, 2 * radius, 2 * radius)
     corner = _led_corner(radius)
@@ -3853,14 +3856,21 @@ class NodeItem(QGraphicsObject):
         if self.node.color:
             return theme.tint(theme.NODE_HEADER, self.node.color,
                               theme.TINT_STRONG)
+        if theme.style("category_headers"):
+            edge = theme.category_edge(self.node.spec.category)
+            if edge is not None:
+                return edge
         if theme.style("one_tone_header"):
             return theme.NODE_BODY       # one tone: the card is one surface
-        return theme.NODE_HEADER
+        return theme.NODE_TITLE
 
     def _edge_color(self) -> QColor:
         """The card's outline: its category's colour in the light theme,
         the plain border otherwise."""
-        if not self.broken and not self.node.color:
+        # with category_headers the strip already says it, and an outline in
+        # a mid-tone hue is the weaker edge
+        if not self.broken and not self.node.color \
+                and not theme.style("category_headers"):
             edge = theme.category_edge(self.node.spec.category)
             if edge is not None:
                 return edge
@@ -3886,17 +3896,30 @@ class NodeItem(QGraphicsObject):
         rect = QRectF(0, 0, self.width, self.body_height)
         # on the light canvas a bare white card melts into the page at this
         # zoom, so it keeps a hairline edge; the dark one never needed it
-        painter.setPen(QPen(theme.SELECTION_OUTLINE, 1.5) if self.isSelected()
-                       else QPen(self._edge_color(), 1.0)
-                       if theme.style("node_shadow") else Qt.NoPen)
+        keep_edge = theme.style("far_outline")
+        pen = (QPen(theme.SELECTION_OUTLINE, 1.5) if self.isSelected()
+               else QPen(self._edge_color(), 1.0)
+               if theme.style("node_shadow") or keep_edge else QPen(Qt.NoPen))
+        # in screen pixels: scaled with the canvas, a hairline out here is a
+        # quarter of a pixel and gone
+        pen.setCosmetic(bool(keep_edge))
+        painter.setPen(pen)
         fill = (theme.NODE_HEADER_BROKEN if self.broken
                 else self._body_color())
+        # the title strip still says "card" with no title to read
+        strip = (keep_edge and not self.broken and not self._square
+                 and not self.compact and not self.note)
         if theme.style("category_colours") and not self.broken \
-                and not self.node.color:
+                and not self.node.color \
+                and not (strip and theme.style("category_headers")):
             # zoomed out there is no title to read: the colour is the label
             fill = theme.category_tint(self.node.spec.category, 0.30) or fill
         painter.setBrush(QBrush(fill))
         painter.drawRect(rect)
+        if strip:
+            painter.fillRect(QRectF(0, 0, self.width,
+                                    min(HEADER_H, self.body_height)),
+                             self._header_color())
 
     def paint(self, painter: QPainter,
               option: QStyleOptionGraphicsItem, widget=None) -> None:
@@ -3964,11 +3987,11 @@ class NodeItem(QGraphicsObject):
         painter.setRenderHint(QPainter.Antialiasing)
         painter.fillPath(body, self._body_color())
         if self.isSelected():
-            outline = QPen(theme.SELECTION_OUTLINE, 2.0)
+            outline = QPen(theme.SELECTION_OUTLINE, theme.edge_width(2.0))
         elif self.broken:
             outline = QPen(theme.NODE_BORDER_BROKEN, 1.4)
         else:
-            outline = QPen(self._edge_color(), 1.3)
+            outline = QPen(self._edge_color(), theme.edge_width(1.3))
         painter.setPen(outline)
         painter.drawPath(body)
 
@@ -4044,8 +4067,9 @@ class NodeItem(QGraphicsObject):
         title bar uses for maximize. Brighter under the cursor."""
         painter.save()
         painter.setRenderHint(QPainter.Antialiasing)
-        colour = (theme.NODE_TEXT if self._maximize_hover
-                  else theme.NODE_SUBTEXT)
+        ground = self._header_color()
+        colour = (theme.header_ink(ground) if self._maximize_hover
+                  else theme.header_dim(ground))
         painter.setPen(QPen(colour, 1.2))
         painter.setBrush(Qt.NoBrush)
         painter.drawRoundedRect(rect.adjusted(0.6, 0.6, -0.6, -0.6), 1.5, 1.5)
@@ -4060,21 +4084,25 @@ class NodeItem(QGraphicsObject):
         """A disclosure triangle: pointing down when the pins run down the
         edge, right when they are gathered into the header — it shows which
         way the ports lie, the way a tree view's does."""
-        self._draw_disclosure(painter, rect, pointing_right=self.ports_collapsed)
+        self._draw_disclosure(painter, rect, theme.header_dim(self._header_color()),
+                              pointing_right=self.ports_collapsed)
 
     def _paint_fold_toggle(self, painter: QPainter, rect: QRectF) -> None:
         """A disclosure triangle: pointing down while the card is open,
         right once it has folded to an icon — the same language the ports
         chevron and a frame's use."""
-        self._draw_disclosure(painter, rect, pointing_right=self._folded)
+        # folded, the chevron sits on the icon's body, not on a header
+        ground = self._body_color() if self._folded else self._header_color()
+        self._draw_disclosure(painter, rect, theme.header_dim(ground),
+                              pointing_right=self._folded)
 
     @staticmethod
-    def _draw_disclosure(painter: QPainter, rect: QRectF,
+    def _draw_disclosure(painter: QPainter, rect: QRectF, colour: QColor,
                          *, pointing_right: bool) -> None:
         painter.save()
         painter.setRenderHint(QPainter.Antialiasing)
         painter.setPen(Qt.NoPen)
-        painter.setBrush(QBrush(theme.NODE_SUBTEXT))
+        painter.setBrush(QBrush(colour))
         path = QPainterPath()
         if pointing_right:
             path.moveTo(rect.left() + 1, rect.top())
@@ -4092,10 +4120,14 @@ class NodeItem(QGraphicsObject):
         """Rounded header strip: label + status LED. Shared by the default
         node body and the table card, whose widths differ (fixed vs. resizable)."""
         header = QPainterPath()
+        # the two shapes overlap; odd-even filling cancels that overlap out
+        # and leaves only the top half of the strip painted
+        header.setFillRule(Qt.WindingFill)
         header.addRoundedRect(QRectF(0, 0, width, HEADER_H), NODE_RADIUS, NODE_RADIUS)
         header.addRect(QRectF(0, HEADER_H / 2, width, HEADER_H / 2))
-        painter.fillPath(header.simplified(), self._header_color())
-        painter.setPen(QPen(theme.NODE_TEXT))
+        ground = self._header_color()
+        painter.fillPath(header.simplified(), ground)
+        painter.setPen(QPen(theme.header_ink(ground)))
         font = painter.font()
         font.setPointSizeF(9.0)
         font.setBold(True)
@@ -4162,11 +4194,11 @@ class NodeItem(QGraphicsObject):
         painter.fillPath(body, theme.NODE_HEADER_BROKEN if self.broken
                          else self._body_color())
         if self.isSelected():
-            outline = QPen(theme.SELECTION_OUTLINE, 2.0)
+            outline = QPen(theme.SELECTION_OUTLINE, theme.edge_width(2.0))
         elif self.broken:
             outline = QPen(theme.NODE_BORDER_BROKEN, 1.4)
         else:
-            outline = QPen(self._edge_color(), 1.3)
+            outline = QPen(self._edge_color(), theme.edge_width(1.3))
         painter.setPen(outline)
         painter.setBrush(Qt.NoBrush)
         painter.drawPath(body)
@@ -4240,7 +4272,7 @@ class NodeItem(QGraphicsObject):
         painter.fillPath(body, self._body_color())
         outline = QPen(theme.SELECTION_OUTLINE if self.isSelected()
                        else self._edge_color(),
-                       2.0 if self.isSelected() else 1.3)
+                       theme.edge_width(2.0 if self.isSelected() else 1.3))
         painter.setPen(outline)
         painter.drawPath(body)
 
@@ -4264,7 +4296,7 @@ class NodeItem(QGraphicsObject):
                          if self.node.color else theme.BUTTON_ACCENT)
         outline = QPen(theme.SELECTION_OUTLINE if self.isSelected()
                        else theme.NODE_BORDER,
-                       2.0 if self.isSelected() else 1.2)
+                       theme.edge_width(2.0 if self.isSelected() else 1.2))
         painter.setPen(outline)
         painter.drawPath(body)
 
@@ -4385,7 +4417,7 @@ class NodeItem(QGraphicsObject):
         painter.fillPath(body, self._body_color())
         outline = QPen(theme.SELECTION_OUTLINE if self.isSelected()
                        else theme.NODE_BORDER,
-                       2.0 if self.isSelected() else 1.2)
+                       theme.edge_width(2.0 if self.isSelected() else 1.2))
         painter.setPen(outline)
         painter.drawPath(body)
 

@@ -57,7 +57,11 @@ _PAIRS = (
     (("ui", "tooltip_text"), ("ui", "tooltip_bg"), 4.5, "tooltips"),
     (("canvas", "NODE_TEXT"), ("canvas", "NODE_BODY"), 4.5, "node titles"),
     (("canvas", "NODE_TEXT"), ("canvas", "NODE_HEADER"), 4.5,
-     "node titles on the header"),
+     "column headers on cards"),
+    (("ui", "panel_title_text"), ("ui", "panel_title"), 4.5,
+     "panel titles"),
+    (("ui", "tab_selected_text"), ("ui", "tab_selected"), 4.5,
+     "the open tab's label"),
     (("canvas", "NODE_SUBTEXT"), ("canvas", "NODE_BODY"), 4.5,
      "port names and node captions"),
     (("canvas", "NODE_BORDER"), ("canvas", "NODE_BODY"), 1.5,
@@ -106,6 +110,12 @@ def check(theme: Theme) -> list:
         if fg[1].startswith("input_") and not flat:
             continue            # only drawn when style.flat_controls is on
         test(fg, bg, minimum, what)
+    # a title is drawn in the better of two inks (theme.header_ink)
+    title = colour("canvas", "NODE_TITLE")
+    inks = [k for k in ("NODE_TEXT", "NODE_TITLE_TEXT") if colour("canvas", k)]
+    if title and inks:
+        ink = max(inks, key=lambda k: contrast(colour("canvas", k), title))
+        test(("canvas", ink), ("canvas", "NODE_TITLE"), 4.5, "node titles")
     for key in _SYNTAX:
         test(("syntax", key), ("editor", "EDITOR_BG"), 4.5,
              f"code colour {key}")

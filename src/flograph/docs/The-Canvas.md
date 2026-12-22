@@ -113,11 +113,13 @@ the next node is reading it the table still has to exist.
 ## Light and dark
 
 **Settings ▸ General ▸ Appearance ▸ Theme** switches the whole window between
-**Dark** (the default), **Light**, **Dark Slate**, **Light Steel** and
+**Dark** (the default), **Light**, **Dark Slate**, **Daylight**, **Press**,
+**Light Steel**, **Light Classic** and
 **Follow the system**, live, without re-running anything. The canvas changes
-with it: in Light it is a cool slate grey with white nodes, each with a clear
-edge, so a node stands out from the page instead of blending into it, and
-each panel is its own white card under a light title bar. No theme draws
+with it: in Light it is a neutral grey inside a dark violet frame, and each
+node's title strip is filled with its category's colour, which still shows
+when you zoom right out. Daylight is a calmer light theme in slate; Press is
+black lines and square corners, the highest contrast of them. No theme draws
 drop shadows; a dashboard tile gets one only when its Format turns Shadow
 on. Dark Slate is the same design in navy. A chart still on Plotly's own default look
 is drawn dark on a dark theme's cards; a chart you styled keeps its look. Wire colours, status lights, frames and the minimap are all

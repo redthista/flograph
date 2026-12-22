@@ -19,7 +19,7 @@ def _ratio(a: str, b: str) -> float:
 
 class TestBuiltins:
     def test_both_ship(self):
-        assert themes.available()[:2] == ["light", "dark"]
+        assert themes.available()[:2] == [themes.LIGHT, "dark"]
 
     @pytest.mark.parametrize("name", themes.BUILTIN)
     def test_sets_nothing_the_reference_does_not_know(self, name):
@@ -31,8 +31,9 @@ class TestBuiltins:
             assert not unknown, f"{name}.{section}: {unknown}"
 
     def test_light_is_light(self):
-        light = themes.load("light")
+        light = themes.load(themes.LIGHT)
         assert light.kind == "light" and light.label == "Light"
+        assert themes.load("light").label == "Light Classic"
         assert light.builtin
 
     @pytest.mark.parametrize("bg_section,bg,fg_section,fg,minimum", [
@@ -47,7 +48,8 @@ class TestBuiltins:
         ("editor", "EDITOR_BG", "syntax", "comment", 4.5),
         ("surface", "base", "surface", "text_dim", 4.5),
     ])
-    @pytest.mark.parametrize("name", ["light", "light_steel"])
+    @pytest.mark.parametrize("name", ["light", "light_steel", "daylight",
+                                      "studio", "press"])
     def test_light_text_is_readable(self, name, bg_section, bg, fg_section,
                                     fg, minimum):
         t = themes.load(name)
@@ -59,6 +61,43 @@ class TestBuiltins:
                       t.get("canvas", "CANVAS_BG")) >= 1.2
         assert _ratio(t.get("canvas", "NODE_BODY"),
                       t.get("canvas", "NODE_BORDER")) >= 2.5
+
+
+class TestStructure:
+    """Text can pass every contrast check on a window whose areas are all the
+    same white. These hold the areas apart."""
+
+    @pytest.mark.parametrize("name", ["daylight", "studio", "press"])
+    @pytest.mark.parametrize("a,b,minimum", [
+        (("ui", "panel"), ("ui", "base"), 1.15),        # panel / content
+        (("ui", "panel_title"), ("ui", "panel"), 1.25),
+        (("canvas", "CANVAS_BG"), ("canvas", "NODE_BODY"), 1.4),
+        (("canvas", "NODE_BORDER"), ("canvas", "CANVAS_BG"), 3.0),
+        (("canvas", "NODE_BORDER"), ("canvas", "NODE_BODY"), 3.0),
+        (("ui", "input_border"), ("ui", "base"), 3.0),
+        (("ui", "divider"), ("ui", "panel"), 2.0),
+    ])
+    def test_areas_are_told_apart(self, name, a, b, minimum):
+        t = themes.load(name)
+        assert _ratio(t.get(*a), t.get(*b)) >= minimum
+
+    def test_a_newer_key_follows_the_one_it_split_from(self, tmp_path):
+        (tmp_path / "old.toml").write_text(
+            '[meta]\nbased_on = "light"\n[canvas]\nNODE_HEADER = "#abcdef"\n'
+            '[ui]\nwindow_text = "#102030"\n')
+        t = themes.load("old", tmp_path)
+        assert t.get("canvas", "NODE_TITLE") == "#abcdef"
+        assert t.get("ui", "panel_title_text") == "#102030"
+
+    def test_header_ink_is_the_one_that_reads(self, qapp):
+        from PySide6.QtGui import QColor
+        from flograph.ui import theme
+        try:
+            theme.apply_theme(qapp, "press")
+            assert theme.header_ink(QColor("#000000")).name() == "#ffffff"
+            assert theme.header_ink(QColor("#ffe873")).name() == "#000000"
+        finally:
+            theme.apply_theme(qapp, "dark")
 
 
 class TestUserThemes:

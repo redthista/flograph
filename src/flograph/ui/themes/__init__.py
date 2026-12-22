@@ -4,7 +4,7 @@ A theme is a TOML file of named colours, grouped into sections, plus a few
 on/off style choices. Nothing here knows about Qt: `flograph.ui.theme` turns
 the active theme into a palette, a stylesheet and the canvas colours.
 
-Four themes ship next to this file: `dark.toml`, `light.toml`, `dark_slate.toml` and `light_steel.toml`. `dark` is
+The built-in themes sit next to this file (`BUILTIN`). `dark` is
 the reference: it defines every key, and every other theme inherits from it
 — directly, or through `based_on` — so a theme only lists what it changes::
 
@@ -43,11 +43,39 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 HERE = Path(__file__).parent
-BUILTIN = ("light", "dark", "dark_slate", "light_steel")      # the order Settings lists them in
+BUILTIN = ("studio", "dark", "dark_slate", "daylight", "press",
+           "light_steel", "light")      # the order Settings lists them in
+#: The theme people know as "Light". Its file is `studio`; `light` is the one
+#: that had the name before, kept under its own file name because user themes
+#: say `based_on = "light"` and must not change under their owners.
+LIGHT = "studio"
 REFERENCE = "dark"
 
 SECTIONS = ("ui", "chrome", "canvas", "status", "wires", "frame",
             "surface", "editor", "syntax", "style")
+
+
+#: Keys that came later than the one they split off from. A theme that sets
+#: the older key and not the newer means both, so a file written before the
+#: split looks the way it did.
+FOLLOWS = {
+    ("canvas", "NODE_TITLE"): "NODE_HEADER",
+    ("canvas", "NODE_TITLE_TEXT"): "NODE_TEXT",
+    ("ui", "panel_title_text"): "window_text",
+    ("ui", "tab_selected_text"): "window_text",
+}
+
+
+def _lay_over(values: dict, data: dict) -> None:
+    """Merge one theme's sections over `values`, in place."""
+    for section, items in data.items():
+        if section not in SECTIONS:
+            continue
+        have = values.setdefault(section, {})
+        have.update(items)
+        for (where, key), older in FOLLOWS.items():
+            if where == section and older in items and key not in items:
+                have[key] = items[older]
 
 
 class ThemeError(ValueError):
@@ -118,8 +146,7 @@ def load(name: str, user_dir: Path | None = None) -> Theme:
     merged: dict = {s: {} for s in SECTIONS}
     kind = "dark"
     for _, data in reversed(chain):            # reference first
-        for section in SECTIONS:
-            merged[section].update(data.get(section, {}))
+        _lay_over(merged, data)
         kind = data.get("meta", {}).get("kind", kind)
     own = chain[0][1].get("meta", {})
     kind = own.get("kind", kind)
@@ -179,8 +206,7 @@ def with_overrides(base: Theme, overrides: dict, *, label: str | None = None,
     """`base` with `overrides` (section -> {key: value}) laid over it: what
     the customiser previews, before anything is written."""
     values = {s: dict(d) for s, d in base.values.items()}
-    for section, items in overrides.items():
-        values.setdefault(section, {}).update(items)
+    _lay_over(values, overrides)
     return Theme(name=base.name, label=label or base.label,
                  kind=kind or base.kind, values=values, path=base.path,
                  builtin=False)

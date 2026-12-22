@@ -169,6 +169,7 @@ class ConnectionItem(QGraphicsPathItem):
         order = self.is_order
         width = (2.0 if order else 3.0) if (self.isSelected() or self._hover) \
             else (1.4 if order else 2.0)
+        width += 0.7 * (int(theme.style("wire_weight")) - 1)
         if self._drop_hint:
             # the splice target outranks selection styling while a node is
             # over it — this green is what says letting go is safe

@@ -50,6 +50,8 @@ scrollbar_hover = "#5b5f68"
 panel = "#24262b"             # a dock's card, when [style] panel_borders
 panel_border = "#3a3d47"      # its outline, likewise
 panel_title = "#2a2c33"       # its title bar, likewise
+panel_title_text = "#e5e7eb"  # the text on it
+tab_selected_text = "#e5e7eb" # the open tab's label, when flat_controls
 divider = "#3a3d47"           # the full-width line above the bottom docks
 
 # ---------------------------------------------------------------- chrome
@@ -87,6 +89,8 @@ NODE_HEADER_BROKEN = "#4c2626"
 NODE_BORDER = "#17181c"
 NODE_BORDER_BROKEN = "#7f1d1d"
 NODE_TEXT = "#e5e7eb"
+NODE_TITLE = "#363943"        # a node's title strip; follows NODE_HEADER
+NODE_TITLE_TEXT = "#e5e7eb"   # titles, when they read better in it
 NODE_SUBTEXT = "#9ca3af"
 SELECTION_OUTLINE = "#60a5fa"
 PIN_STALE = "#eab308"         # frozen, but its inputs moved since
@@ -187,6 +191,11 @@ comment = "#5c6370"
 [style]
 node_shadow = false           # a soft shadow lifts each node off the canvas
 category_colours = false      # tint nodes by category (io, transform, ...)
+category_headers = false      # with it: fill the header in that colour too
+far_outline = false           # keep edges and headers when zoomed far out
+tinted_lists = false          # lists in docks take [ui] panel, not base
+node_border_width = 1         # 1 = hairline, up to 3
+wire_weight = 1               # 1 = thin, up to 3
 one_tone_header = false       # node header the same colour as its body
 card_shadow = "dark"          # dashboard tile shadow: "dark" | "soft"
 soft_done = false             # minimap: paler green for finished nodes
