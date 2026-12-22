@@ -20,6 +20,7 @@ except ImportError:  # trimmed PySide6 installs ship without QtWebEngine
     QWebEngineView = None
 
 from .. import catch_up, theme
+from ..proxy_cache import fit_caches
 
 
 # How many recent frames the paint timer averages over. A couple of seconds
@@ -274,6 +275,7 @@ class ZoomPanGraphicsView(QGraphicsView):
         self._zoom_settle.timeout.connect(self._on_zoom_settled)
 
     def _on_area_settled(self) -> None:
+        fit_caches(self)
         scene = self.scene()
         if scene is not None and hasattr(scene, "resume_deferred"):
             scene.resume_deferred()
@@ -513,6 +515,9 @@ class ZoomPanGraphicsView(QGraphicsView):
         return True
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
+        # what may start a pan or a card drag, and a card may have been added
+        # or resized since the view last settled
+        fit_caches(self, on_screen=True)
         if event.button() == Qt.MiddleButton and not self.navigation_locked:
             self._start_pan(event)
             return

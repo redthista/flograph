@@ -16,6 +16,10 @@ scale, which keeps text sharp.
 Web views (Plotly, web cards) are left uncached: Chromium draws into them
 on its own schedule, and until that is shown to invalidate the picture
 reliably a stale chart is worse than a slow one.
+
+An item drawn bigger than the view is left uncached too, for as long as it is
+(see `fit_caches`): Qt keeps only the part of it on screen, and shifts that
+picture along on every pan instead of drawing it again.
 """
 from __future__ import annotations
 
@@ -27,8 +31,54 @@ UNCACHED_KINDS = frozenset({"plotly", "generic"})
 
 
 def cache_proxy(proxy: QGraphicsProxyWidget, on: bool = True) -> None:
+    proxy.setData(_SUSPENDED, None)     # asked for afresh: nothing to restore
     proxy.setCacheMode(QGraphicsItem.DeviceCoordinateCache if on
                        else QGraphicsItem.NoCache)
+
+
+#: QGraphicsItem.data key marking an item whose cache `fit_caches` took away,
+#: so it gives back only what it took
+_SUSPENDED = 0x666C6F
+
+
+def fit_caches(view, on_screen: bool = False) -> None:
+    """Take the picture cache off items bigger than `view` shows, and give it
+    back to those that fit again.
+
+    Qt holds a whole picture of an item that fits the viewport. Of a bigger
+    one it holds the visible part, and when the item moves it shifts that
+    picture and draws only the strip that came in. The shift is not in whole
+    device pixels once the view is zoomed or the screen is scaled (125%,
+    150%), so each one leaves see-through seams: white lines that pile up
+    across the card as it is panned or dragged, until something repaints it.
+    There is no asking Qt for a whole picture, so such an item is drawn
+    directly. Few can be on screen at once: each is wider or taller than it.
+
+    `on_screen` looks only at what the view shows, for a caller that cannot
+    wait on a walk of the whole flow.
+    """
+    scene = view.scene()
+    if scene is None:
+        return
+    size = view.viewport().size()
+    zoom = view.transform().m11()
+    if zoom <= 0 or size.isEmpty():
+        return
+    # Qt pads the picture by a couple of pixels, so just fitting is too big
+    width, height = (size.width() - 4) / zoom, (size.height() - 4) / zoom
+    items = view.items(view.viewport().rect()) if on_screen else scene.items()
+    for item in items:
+        cached = item.cacheMode() == QGraphicsItem.DeviceCoordinateCache
+        if not cached and not item.data(_SUSPENDED):
+            continue
+        rect = item.sceneBoundingRect()
+        big = rect.width() > width or rect.height() > height
+        if big and cached:
+            item.setData(_SUSPENDED, True)
+            item.setCacheMode(QGraphicsItem.NoCache)
+        elif not big and not cached:
+            item.setData(_SUSPENDED, None)
+            item.setCacheMode(QGraphicsItem.DeviceCoordinateCache)
 
 
 #: bounds on the shared picture cache, in KB
