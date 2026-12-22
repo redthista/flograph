@@ -9,8 +9,10 @@ Two rules shape everything here:
 - **Every result goes out through the Disclosure.** Node params, labels,
   status messages and output descriptions pass `scrub()` / `describe()`,
   so the level in force is what the model sees. A tool that would need more
-  than the level allows is not offered at all (`specs()`), and arguments
-  coming back are un-aliased before they touch the graph.
+  than the level allows is not offered at all (`specs()`). What the model
+  sends back may hold the marks the Disclosure left in place of something —
+  `<hidden>` for a password, `<column>` for a hidden name — and one of those
+  is never stored: `_real` puts back what it stands for, or refuses.
 
 A model refers to nodes by short handles (`n1`, `n2`) rather than the 32-
 character ids, which cost tokens and confuse small models; the handles
@@ -36,6 +38,7 @@ from ..core.params import PARAM_TYPES
 from ..core.ports import PortType, is_flow
 from ..core.script import NodeScriptError, UnreadableSpec, parse_spec, read_spec
 from ..llm.toolcall import ToolCall, ToolSpec
+from ..secrets import count_marks, put_back, typed, values
 
 ADVISE, PROPOSE, ACT = "advise", "propose", "act"
 # the levels that change the flow: Propose makes the same changes as Act,
@@ -319,6 +322,7 @@ class Toolbox:
         self.pushed = False
         self.actions: list[Action] = []
         self._learn_cached_columns()
+        self._learn_secrets()
 
     def set_view(self, disclosure: Disclosure, autonomy: Optional[str] = None) -> None:
         """Change what the model may see and do, between turns. The flow's
@@ -328,6 +332,7 @@ class Toolbox:
         if autonomy is not None:
             self.autonomy = autonomy
         self._learn_cached_columns()
+        self._learn_secrets()
 
     # -- turn bracketing ----------------------------------------------------------
 
@@ -341,6 +346,7 @@ class Toolbox:
         self._last_run = {}
         summary = " ".join((text or "").split())
         self._macro_text = "Flo Assistant" + (f": {summary[:50]}" if summary else "")
+        self._learn_secrets()
 
     def end_turn(self) -> None:
         if self._macro_open:
@@ -438,14 +444,21 @@ class Toolbox:
             except TypeError as exc:
                 result = {"error": f"bad arguments for {call.name}: {exc}"}
             except _ToolError as exc:
-                result = {"error": str(exc)}
+                # it may quote code or a setting that has just had a password
+                # put back into it
+                result = {"error": self.disclosure.hide(str(exc))}
             except GraphError as exc:
                 result = {"error": self.disclosure.scrub(str(exc))}
         if self.autonomy == PROPOSE and len(self.actions) > before:
             self._mark_proposed(before)
         if isinstance(result, dict) and self.actions and call.name in _WRITES:
             result["this_turn_so_far"] = self.progress()
-        return json.dumps(result, default=str, ensure_ascii=False)
+        return self._sent(result)
+
+    def _sent(self, result: dict) -> str:
+        """A result as the text that goes to the model."""
+        return json.dumps(self.disclosure.outgoing(result), default=str,
+                          ensure_ascii=False)
 
     def progress(self) -> list[str]:
         """What this turn has changed, short — handed back with every change
@@ -494,8 +507,7 @@ class Toolbox:
                               "changed since — this is that result again")
             return json.dumps(result, ensure_ascii=False)
         outcome = self.runner(ids, cancelled)
-        text = json.dumps(on_ui(lambda: _run_result(self, ids, outcome)),
-                          default=str, ensure_ascii=False)
+        text = self._sent(on_ui(lambda: _run_result(self, ids, outcome)))
         self._last_run[key] = text
         return text
 
@@ -528,6 +540,51 @@ class Toolbox:
             entry = getattr(self.cache, "get", lambda _id: None)(node_id)
             for names in (getattr(entry, "column_names", None) or {}).values():
                 self.disclosure.learn(names)
+
+    def _learn_secrets(self) -> None:
+        """Teach the Disclosure the passwords and keys this flow uses, typed
+        into it or kept in its .env file, so each is replaced wherever it
+        turns up and not only in the setting it belongs to."""
+        self.disclosure.learn_secrets(values(self.graph) | typed(self.graph))
+
+    # -- what the marks stand for ---------------------------------------------------
+
+    def _real(self, proposed, current, shown, what: str, *,
+              names: bool = True):
+        """What the model wrote for something it was `shown` with pieces
+        replaced, with those pieces as they are really stored (`current`).
+
+        A model edits what it was shown, so the marks come back in what it
+        writes. Storing one would put "<hidden 1>" where a password was. Each
+        is replaced by the one its number stands for, as long as that still
+        belongs there; otherwise the whole change is refused. `names` is off
+        for prose, in which "<column>" can be meant.
+        """
+        # as it was sent: every known secret was taken out on the way
+        shown = self.disclosure.outgoing(shown)
+        if shown != current and proposed == shown:
+            return current
+        text = proposed
+        if isinstance(proposed, str):
+            text = put_back(proposed, current if isinstance(current, str) else "",
+                            shown if isinstance(shown, str) else "")
+        if text is None or (not isinstance(text, str)
+                            and count_marks(str(text))):
+            raise _ToolError(
+                f"{what} holds {disc.ABOUT_HIDDEN} you were not shown, in a "
+                "place where flograph cannot tell that it belongs. Nothing "
+                "was changed. Leave the line or address it is in, and the "
+                "lines next to it, as you were shown them, or leave that part "
+                "to the user: they can type it in themselves, or keep it in "
+                "Tools > Secrets and refer to it as ${env:NAME}")
+        if names:
+            mark = _MARKS.search(str(text))
+            if mark is not None and mark.group() not in str(current):
+                raise _ToolError(
+                    f"{what} holds {mark.group()!r}, which stands for "
+                    "something you were not shown. Nothing was changed. Ask "
+                    "the user what it should be, or leave it to them")
+        return text
 
     def _outputs(self, node_id: str, load: bool = False) -> dict:
         """What the node last produced. `load` reads a result that is on
@@ -636,7 +693,7 @@ class Toolbox:
         out = {"status": "error" if status == "error" else
                ("out of date" if node.dirty else "up to date")}
         if status == "error" and node.status_message:
-            out["error"] = self.disclosure.error_text(node.status_message[:500])
+            out["error"] = self.disclosure.error_text(node.status_message)[:500]
         return out
 
     def _changed_params(self, node) -> dict:
@@ -646,7 +703,8 @@ class Toolbox:
                 continue
             value = node.params.get(spec.name, spec.default)
             if value != spec.default:
-                out[spec.name] = self.disclosure.param_value(value, spec.type)
+                out[spec.name] = self.disclosure.param_value(
+                    value, spec.type, spec.name)
         return out
 
     def _wired_inputs(self, node) -> dict:
@@ -694,11 +752,14 @@ class Toolbox:
                 continue
             entry = {"name": spec.name, "type": spec.type,
                      "value": self.disclosure.param_value(
-                         inst.params.get(spec.name, spec.default), spec.type)}
+                         inst.params.get(spec.name, spec.default), spec.type,
+                         spec.name)}
             if spec.label and spec.label != spec.name:
-                entry["label"] = spec.label
+                entry["label"] = self._told(inst.type_id, spec.label,
+                                            inst.forked)
             if spec.options:
-                entry["choices"] = [self.disclosure.scrub(str(o)) for o in spec.options]
+                entry["choices"] = [str(self._told(inst.type_id, o, inst.forked))
+                                    for o in spec.options]
             params.append(entry)
         out = {"node": self.handle(inst.id), "type": inst.type_id,
                "label": self.disclosure.scrub(inst.label),
@@ -733,10 +794,18 @@ class Toolbox:
             out["code"] = (f"<code of the user's own, {lines} lines — not "
                            f"shared at Nothing from my data>")
             return out
-        out["code"] = self.disclosure.scrub(source)
+        out["code"] = self._code_shown(inst)
         if not self._own_code(inst):
             out["library_code"] = True       # unchanged; the receipt reads it
         return out
+
+    def _code_shown(self, inst) -> str:
+        """A node's code as the model sees it. flograph's own holds nobody's
+        password, and reads oddly with its examples masked."""
+        source = inst.source or ""
+        if _ships_with_flograph(inst.type_id) and not inst.forked:
+            return self.disclosure.scrub_names(source)
+        return self.disclosure.scrub(source, code=True)
 
     def _tool_write_node_code(self, node, code) -> dict:
         inst = self._node(node)
@@ -748,6 +817,8 @@ class Toolbox:
         if not code.strip():
             raise _ToolError("send the whole script as code")
         code = code.rstrip("\n") + "\n"
+        code = self._real(code, inst.source or "", self._code_shown(inst),
+                          "the code")
         if code == inst.source:
             raise _ToolError(f"that is {handle}'s code already")
         out: dict = {"node": handle}
@@ -808,23 +879,45 @@ class Toolbox:
         if not hits:
             return {"types": [], "note": "nothing matched — try other words, "
                     "e.g. what the node reads, makes or does"}
+        scrub = self.disclosure.scrub
+        for hit in hits:
+            if not _ships_with_flograph(hit["type_id"]):
+                hit.update((key, scrub(hit[key])) for key in ("label", "about")
+                           if key in hit)
         return {"types": hits}
 
     def _tool_get_node_type(self, type_id) -> dict:
         spec = self._type(type_id)
-        return {"type_id": spec.type_id, "label": spec.label,
-                "category": spec.category,
+
+        def told(text):
+            return self._told(spec.type_id, text)
+
+        def default(p):
+            return p.default if _ships_with_flograph(spec.type_id) \
+                else self.disclosure.param_value(p.default, p.type, p.name)
+        return {"type_id": spec.type_id, "label": told(spec.label),
+                "category": told(spec.category),
                 "inputs": [{"name": p.name, "type": p.type.value,
                             **({"optional": True} if p.optional else {})}
                            for p in spec.inputs if not p.spare],
                 "outputs": [{"name": p.name, "type": p.type.value}
                             for p in spec.outputs],
                 "settings": [{"name": p.name, "type": p.type,
-                              "default": p.default,
-                              **({"choices": p.options} if p.options else {}),
-                              **({"label": p.label} if p.label else {})}
+                              "default": default(p),
+                              **({"choices": [told(o) for o in p.options]}
+                                 if p.options else {}),
+                              **({"label": told(p.label)} if p.label else {})}
                              for p in spec.params if not p.hidden],
-                "documentation": (spec.doc or "")[:1500]}
+                "documentation": told(spec.doc or "")[:1500]}
+
+    def _told(self, type_id: str, text, forked: bool = False):
+        """What a node type says of itself. In somebody's own node, or in a
+        step whose code they changed (`forked`), what they wrote is theirs: a
+        connection string as a choice, a name in a label."""
+        if _ships_with_flograph(type_id) and not forked \
+                or not isinstance(text, str):
+            return text
+        return self.disclosure.scrub(text)
 
     def _tool_get_output(self, node, port=None) -> dict:
         inst = self._node(node)
@@ -881,7 +974,8 @@ class Toolbox:
                                 " — use find_node_types"))
         return spec
 
-    def _checked_params(self, spec, params: dict) -> dict:
+    def _checked_params(self, spec, params: dict, forked: bool = False
+                        ) -> dict:
         if not isinstance(params, dict):
             raise _ToolError("params must be an object of setting name -> value")
         valid = {p.name: p for p in spec.params if not p.hidden}
@@ -891,7 +985,12 @@ class Toolbox:
             if pspec is None:
                 raise _ToolError(f"{spec.label} has no setting {name!r}; its "
                                  f"settings are {sorted(valid)}")
-            out[name] = _coerce(pspec, value)
+            choices = [self._told(spec.type_id, o, forked)
+                       for o in pspec.options]
+            if value not in pspec.options and choices.count(value) == 1:
+                # picked as it was shown, with its password masked
+                value = pspec.options[choices.index(value)]
+            out[name] = _coerce(pspec, value, choices)
         return out
 
     def _place(self, near_id: Optional[str]) -> tuple[tuple[float, float], str]:
@@ -913,6 +1012,10 @@ class Toolbox:
         from ..ui.commands import AddNodeCommand, SetLabelCommand, SetParamCommand
         spec = self._type(type_id)
         checked = self._checked_params(spec, params or {})
+        for name, value in checked.items():
+            checked[name] = self._real(value, "", "", f"the setting {name}")
+        if label:
+            label = self._real(str(label), "", "", "the label", names=False)
         source, source_port = None, None
         if input_from:
             handle, _, source_port = str(input_from).partition(".")
@@ -1029,7 +1132,21 @@ class Toolbox:
     def _tool_set_params(self, node, params) -> dict:
         from ..ui.commands import SetParamCommand
         inst = self._node(node)
-        checked = self._checked_params(inst.spec, params)
+        checked = self._checked_params(inst.spec, params, inst.forked)
+        kept = []
+        for name, value in list(checked.items()):
+            pspec = inst.spec.param(name)
+            current = inst.params.get(name, pspec.default)
+            shown = self.disclosure.outgoing(
+                self.disclosure.param_value(current, pspec.type, name))
+            checked[name] = self._real(value, current, shown,
+                                       f"the setting {name}")
+            if shown != current and checked[name] == current:
+                kept.append(name)       # sent back as it was shown
+                del checked[name]
+        if kept and not checked:
+            return {"node": self.handle(inst.id), "changed": [],
+                    "left_as_they_are": sorted(kept)}
         card_report = (inst.spec.card == "report"
                        and isinstance(checked.get("text"), str))
         problems: list = []
@@ -1041,6 +1158,8 @@ class Toolbox:
         self.actions.append(Action(
             "set_params", f"Changed {', '.join(checked)} on {inst.label}", [inst.id]))
         out = {"node": self.handle(inst.id), "changed": sorted(checked)}
+        if kept:
+            out["left_as_they_are"] = sorted(kept)
         if card_report:
             out["embeds"] = self._card_embeds(inst, checked["text"])
             problems += [f"{e['embed']}: {e['problem']}"
@@ -1126,7 +1245,9 @@ class Toolbox:
         from ..ui.commands import SetLabelCommand
         inst = self._node(node)
         old = inst.label
-        self._push(SetLabelCommand(self.graph, inst.id, str(label) or None))
+        label = self._real(str(label), old, self.disclosure.scrub(old),
+                           "the label", names=False)
+        self._push(SetLabelCommand(self.graph, inst.id, label or None))
         self.actions.append(Action("rename_node",
                                    f"Renamed {old} to {inst.label}", [inst.id]))
         return {"node": self.handle(inst.id),
@@ -1380,6 +1501,8 @@ class Toolbox:
         if kind not in ("dashboard", "report"):
             raise _ToolError("kind is 'dashboard' or 'report'")
         title = str(title or "").strip() or kind.capitalize()
+        self._real(title, "", "", "the title", names=False)
+        self._real(str(markdown or ""), "", "", "the text", names=False)
         if kind == "dashboard":
             insts = self._tile_able(nodes)
             page = Page(id=uuid.uuid4().hex, title=title)
@@ -1443,6 +1566,10 @@ class Toolbox:
     def _tool_write_report(self, page, markdown, append=False) -> dict:
         from ..ui.commands import SetPageBodyCommand
         found = self._page(page, "report")
+        stored = "" if append else self._links_as_handles(found.body)
+        markdown = self._real(str(markdown or ""), stored,
+                              self.disclosure.param_value(stored, "text"),
+                              "the text", names=False)
         body, problems = self._report_text(markdown)
         if append and found.body.strip():
             body = found.body.rstrip("\n") + "\n\n" + body
@@ -1456,6 +1583,7 @@ class Toolbox:
         from ..ui.commands import SetPageCustomCssCommand
         found = self._page(page, "report")
         styles = report_styles()
+        self._real(str(extra_css or ""), "", "", "extra_css", names=False)
         wanted = str(style or "").strip().casefold()
         if wanted in ("none", "", "plain"):
             css, name = "", "none"
@@ -1484,7 +1612,10 @@ class Toolbox:
     def _tool_write_report_css(self, page, css, append=False) -> dict:
         from ..ui.commands import SetPageCustomCssCommand
         found = self._page(page, "report")
-        text = str(css or "").rstrip() + "\n"
+        stored = "" if append else found.custom_css
+        text = self._real(str(css or "").rstrip(), stored.rstrip(),
+                          self.disclosure.param_value(stored.rstrip(), "text"),
+                          "the CSS", names=False) + "\n"
         if append and found.custom_css.strip():
             text = found.custom_css.rstrip() + "\n\n" + text
         self._push(SetPageCustomCssCommand(self.graph, found.id, text,
@@ -1535,6 +1666,8 @@ class Toolbox:
         if not title:
             raise _ToolError("give the page a title")
         old = found.title
+        title = self._real(title, old, self.disclosure.scrub(old),
+                           "the title", names=False)
         self._push(RenamePageCommand(self.graph, found.id, title))
         self.actions.append(Action("rename_page", f"Renamed page {old} to {title}"))
         return {"page": self.page_handle(found.id),
@@ -1571,6 +1704,14 @@ def _run_result(box: "Toolbox", node_ids: list, outcome: str) -> dict:
 # reads that return the same thing until something changes
 _LINK = re.compile(r"(\[[^\]\n]*\])\(\s*(<[^>\n]*>|[^)\s]+)\s*\)")
 _HANDLE = re.compile(r"p\d+")
+# the other marks a Disclosure leaves: a hidden column's name, and typed text
+# and code at Nothing from my data
+_MARKS = re.compile(r"<column>|<text, \d+ characters?>|<code of the user's own,")
+
+
+def _ships_with_flograph(type_id: str) -> bool:
+    """One of flograph's own node types, not the user's or a pack's."""
+    return type_id.startswith("flograph.")
 
 
 def _layout_of(web) -> dict:
@@ -1655,8 +1796,9 @@ _STOP_WORDS = {"a", "an", "the", "of", "to", "for", "and", "or", "in", "on",
                "by", "with", "from", "node", "nodes", "make", "show", "me"}
 
 
-def catalogue(registry) -> str:
-    """Every node type, one line per category: 'Label=type_id; …'.
+def catalogue(registry, scrub=lambda text: text) -> str:
+    """Every node type, one line per category: 'Label=type_id; …'. The labels
+    of nodes that are not flograph's own go through `scrub`.
 
     Small enough to send with every request (~1,100 tokens for the built-in
     library), and it is what lets a model know a capability exists without
@@ -1666,8 +1808,10 @@ def catalogue(registry) -> str:
         if spec.broken:
             continue
         type_id = spec.type_id.removeprefix("flograph.")
+        label = spec.label if _ships_with_flograph(spec.type_id) \
+            else scrub(spec.label)
         groups.setdefault(spec.category or "Other", []).append(
-            f"{spec.label}={type_id}")
+            f"{label}={type_id}")
     return "\n".join(f"{category}: " + "; ".join(sorted(entries))
                      for category, entries in sorted(groups.items()))
 
@@ -1742,8 +1886,9 @@ def _first_line(doc: str) -> str:
     return ""
 
 
-def _coerce(pspec, value):
-    """A model's value as the param's type, or a _ToolError saying why not."""
+def _coerce(pspec, value, choices):
+    """A model's value as the param's type, or a _ToolError saying why not.
+    `choices` are the param's own, as the model may see them."""
     ptype = pspec.type
     try:
         if ptype == "int" and not isinstance(value, bool):
@@ -1757,7 +1902,7 @@ def _coerce(pspec, value):
             return value.strip().lower() in ("true", "yes", "1", "on")
         return bool(value)
     if ptype == "choice" and pspec.options and value not in pspec.options:
-        raise _ToolError(f"{pspec.name!r} must be one of {pspec.options}, "
+        raise _ToolError(f"{pspec.name!r} must be one of {choices}, "
                          f"not {value!r}")
     if ptype == "columns" and isinstance(value, list):
         return ", ".join(str(v) for v in value) if pspec.multi else \

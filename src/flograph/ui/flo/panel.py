@@ -912,17 +912,26 @@ class FloPanel(QWidget):
         def on_finished(*_args) -> None:
             finished.set()
 
+        def on_checked(looking: bool) -> None:
+            # a look at the source files that took a while is over; with no
+            # run to follow it, there is nothing more to wait for
+            if not looking and not engine.active:
+                finished.set()
+
         def start() -> None:
             engine.run_finished.connect(on_finished)
+            engine.sources_checking.connect(on_checked)
             engine.run_targets(list(node_ids))
             if not engine.active:          # all up to date: nothing to run
                 finished.set()
 
         def stop_listening() -> None:
-            try:
-                engine.run_finished.disconnect(on_finished)
-            except (RuntimeError, TypeError):
-                pass
+            for signal, slot in ((engine.run_finished, on_finished),
+                                 (engine.sources_checking, on_checked)):
+                try:
+                    signal.disconnect(slot)
+                except (RuntimeError, TypeError):
+                    pass
 
         bridge.on_ui(start)
         outcome, deadline = "done", time.monotonic() + RUN_TIMEOUT

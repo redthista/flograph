@@ -7,6 +7,10 @@ promise. Only what this reply added counts — the user's words and the tool
 results. The system prompt holds no data, and the model's own messages came
 from the server in the first place.
 
+Passwords and keys are the one thing it cannot check that way: it could only
+look for the ones that were recognised, and those were replaced. So it counts
+the marks they left, says where flograph looks, and does not say "never".
+
 Column names are found by walking the tool results' JSON *values* (never
 keys, so a column called "name" isn't found in every result) for an exact
 column name or alias, and by a whole-word search of free text: the user's
@@ -26,6 +30,7 @@ from dataclasses import dataclass, field
 from typing import Any, Iterable
 
 from ..core import ai_disclosure as disc
+from ..secrets import count_marks
 
 _FREE_TEXT_KEYS = {"settings", "value", "label", "markdown", "title", "code"}
 
@@ -47,6 +52,7 @@ class Receipt:
     reports: int = 0                     # report pages whose text was sent
     code_nodes: int = 0                  # nodes whose own (user) code was sent
     text_hidden: bool = False            # typed setting text was withheld
+    masked: int = 0                      # passwords and keys sent as <hidden>
     tokens_in: int = 0                   # as the server counted them
     tokens_out: int = 0
     counted: int = 0                     # requests whose reply had a count
@@ -154,11 +160,17 @@ class Receipt:
         if self.code_nodes:
             out.append(f"Code you wrote or changed, of {self.code_nodes} "
                        f"node{_s(self.code_nodes)}")
+        paths = disc.PATHS_NOTE[0].lower() + disc.PATHS_NOTE[1:]
         if self.rows:
             out.append(f"Rows of your data: {self.rows} (you chose All my data)")
-            out.append("Never sent: hidden columns, passwords, full file paths.")
+            out.append(f"Not sent: hidden columns, {paths}.")
         else:
-            out.append("Never sent: rows of your data, passwords, full file paths.")
+            out.append(f"Not sent: rows of your data, {paths}.")
+        out.append(
+            (f"Replaced with {disc.HIDDEN_SECRET} in {self.masked} "
+             f"place{_s(self.masked)}: p" if self.masked else
+             f"Replaced with {disc.HIDDEN_SECRET} when found (none this time): p")
+            + disc.PASSWORDS_NOTE[1:] + ".")
         return out + self.token_details()
 
 
@@ -267,6 +279,9 @@ def build(entries: list, before: list, disclosure: disc.Disclosure, *,
 
     for message in new:
         content = str(message.get("content") or "")
+        # not the mark in flograph's own words, when it refused a change
+        receipt.masked += count_marks(content) \
+            - content.count(disc.ABOUT_HIDDEN)
         if message["role"] == "user":
             receipt.message = True
             words(content)

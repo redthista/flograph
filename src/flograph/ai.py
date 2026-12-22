@@ -16,7 +16,9 @@ optional 'httpx' package (extra: `ai`); everything here is a plain function
 so it can be exercised headlessly and off the Qt thread.
 
 The LLM's reply becomes source code that will later execute in-process —
-callers must never apply it automatically. Route it through the existing
+callers must never apply it automatically. A password or key written in the
+code is not sent: the model sees `<hidden 1>` in its place, and gets it put back
+where it was (see `flograph.secrets`). Route it through the existing
 editor review flow (populate the editor, let the user read it, Apply is a
 separate explicit action) exactly as if the user had typed it themselves.
 """
@@ -26,6 +28,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Optional
 
+from . import secrets
 from .core import NodeScriptError
 from .core.script import UnreadableSpec, read_spec
 from .llm import wire
@@ -66,6 +69,11 @@ Rules:
   no explanation, no markdown fences, no partial diff. Keep everything about
   the node that the instruction doesn't ask you to change (ports, other
   params, docstring) as-is unless the change requires otherwise."""
+
+_HIDDEN_RULE = f"""
+- <hidden 1>, <hidden 2> and so on each stand for a password or key you are \
+not shown. Leave the line one is on as it is, number and all, and never write \
+one anywhere else."""
 
 _CODE_FENCE = re.compile(r"```(?:python|py)?[ \t]*\n(.*?)```", re.DOTALL)
 _THINK_BLOCK = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
@@ -138,16 +146,27 @@ def suggest_node_update(
     if not instruction:
         raise ValueError("instruction is empty")
 
+    shown = secrets.hide(source, code=True)
+    instruction = secrets.hide(instruction)
+    masked = bool(secrets.count_marks(shown + instruction))
     messages = [
-        {"role": "system", "content": _SYSTEM_PROMPT},
+        {"role": "system",
+         "content": _SYSTEM_PROMPT + (_HIDDEN_RULE if masked else "")},
         {"role": "user", "content": (
-            f"Current node script:\n```python\n{source}\n```\n\n"
+            f"Current node script:\n```python\n{shown}\n```\n\n"
             f"Instruction: {instruction}\n\n"
             "Reply with the full updated script only."
         )},
     ]
     reply = chat_completion(messages, config)
     code = _strip_code_fence(reply)
+    if masked:
+        code = secrets.put_back(code, source, shown)
+        if code is None:
+            raise LLMError(
+                "The AI moved or added a password or key it isn't shown, so "
+                "its suggestion wasn't loaded. Ask for a change that leaves "
+                "that line alone, and type the password in yourself.")
 
     try:
         # read, never run: nobody has looked at this code yet

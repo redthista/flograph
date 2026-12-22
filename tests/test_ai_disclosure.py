@@ -8,6 +8,7 @@ import pytest
 
 from flograph.core import ai_disclosure as d
 from flograph.core.ai_disclosure import ColumnRule, Disclosure, Privacy
+from flograph.secrets import mark
 
 SECRET_NAMES = ["Alice Smith", "Bob Jones", "Carol King"]
 
@@ -103,11 +104,12 @@ class TestColumnRules:
 
 class TestParams:
     def test_password_never_goes_out(self):
-        assert Disclosure(d.PROFILE).param_value("sk-123", "password") == d.HIDDEN_SECRET
+        assert Disclosure(d.PROFILE).param_value("sk-123", "password") == \
+            mark("sk-123")
         assert Disclosure(d.PROFILE).param_value("", "password") == ""
 
     @pytest.mark.parametrize("path", [
-        "/home/dan/payroll/2026/salaries.xlsx",
+        "/home/user/payroll/2026/salaries.xlsx",
         r"C:\Users\Dan\Payroll\salaries.xlsx",
         "~/payroll/salaries.xlsx"])
     def test_paths_go_out_as_the_file_name(self, path):
@@ -128,6 +130,128 @@ class TestParams:
         disclosure = Disclosure(d.SCHEMA, Privacy(columns={
             "salary": ColumnRule(d.HIDDEN)}), known_columns=["salary"])
         assert disclosure.param_value("salary > 10", "string") == "<column> > 10"
+
+
+class TestPasswords:
+    """The same at every level: `tests/test_flo_secrets.py` reads the bytes."""
+
+    @pytest.mark.parametrize("level", [d.SCHEMA, d.PROFILE, d.FULL])
+    def test_in_a_setting(self, level):
+        disclosure = Disclosure(level)
+        assert disclosure.param_value("mysql://bob:FAKE1@db/x", "string") == \
+            f"mysql://bob:{mark('FAKE1')}@db/x"
+        assert disclosure.param_value({"token": "FAKE1", "n": [{"pwd": 123}]}) \
+            == {"token": mark("FAKE1"), "n": [{"pwd": mark("123")}]}
+        # as in a table's schema, or the colours of a chart
+        for ordinary in ({"password": "varchar(20)", "token": "string"},
+                         {"Pass": "#2ca02c", "Fail": "#d62728"}):
+            assert disclosure.param_value(ordinary) == ordinary
+        # a text box called one: Read PDF's Password
+        assert disclosure.param_value("FAKE1", "string", "password") == \
+            mark("FAKE1")
+        assert disclosure.param_value(4096, "int", "max_tokens") == 4096
+
+    def test_a_reference_is_not_a_secret(self):
+        for ptype in ("password", "string"):
+            assert Disclosure(d.SCHEMA).param_value("${env:PW}", ptype) == \
+                "${env:PW}"
+        # but it is typed text, which Nothing does not send
+        assert "PW" not in Disclosure(d.STRUCTURE).param_value(
+            "${env:PW}", "password")
+
+    @pytest.mark.parametrize("level", [d.STRUCTURE, d.SCHEMA, d.FULL])
+    def test_in_an_error_message(self, level):
+        disclosure = Disclosure(level)
+        disclosure.learn_secrets(["FAKE-known"])
+        out = disclosure.error_text(
+            "could not connect to mysql://bob:FAKE1@db/x with FAKE-known")
+        assert "FAKE" not in out
+        assert f"mysql://bob:{mark('FAKE1')}@db/x" in out
+
+    def test_in_the_cells(self):
+        disclosure = Disclosure(d.FULL)
+        disclosure.learn_secrets(["FAKE-known", "87654321"])
+        long = "x" * 195 + "FAKE-known"             # would be cut in half
+        frame = pd.DataFrame({
+            "a": ["it is FAKE-known", long], "n": [87654321, 5],
+            "db_password": ["hunter2", None], "token": ["the", "cat"]})
+        out = disclosure.rows(frame)["rows"]
+        # a cell that is one has no number: which rows have the same password
+        # is nobody's business
+        assert out[0] == {"a": f"it is {mark('FAKE-known')}",
+                          "n": mark("87654321"),
+                          "db_password": "<hidden>", "token": "the"}
+        assert "FAKE" not in _dump(out) and out[1]["db_password"] is None
+        described = disclosure.describe(frame)
+        assert "FAKE" not in _dump(described) and "hunter2" not in _dump(described)
+
+    @pytest.mark.parametrize("name, values, hidden", [
+        ("password", ["hunter2", "sunny"], True),
+        ("password", [1234, 5678], True),
+        ("api_key", ["abc-1", "abc-2"], True),
+        ("access_key", [11, 12], False),            # joins two tables
+        ("account_key", ["ACC-1", "ACC-2"], False),
+        ("license_key", [True, False], False),
+        ("PasswordLastSet", pd.to_datetime(["2024-01-01", "2024-02-01"]), False),
+        ("password_expired", [True, False], False),
+        ("Pass", ["Yes", "No"], False)])
+    def test_which_columns_are_withheld(self, name, values, hidden):
+        frame = pd.DataFrame({name: values})
+        disclosure = Disclosure(d.FULL)
+        shown = _dump([disclosure.rows(frame), disclosure.describe(frame)])
+        assert ("<hidden>" in shown) is hidden
+        assert (str(frame[name][0])[:10] in shown) is not hidden
+
+    def test_a_key_among_the_words(self):
+        """What a column called `token` holds is for each cell to say."""
+        frame = pd.DataFrame({"token": ["the", "FAKEa8Kq2Zp9Xw4Tb7Lm"]})
+        rows = Disclosure(d.FULL).rows(frame)["rows"]
+        assert [r["token"] for r in rows] == ["the", "<hidden>"]
+
+    def test_a_contract_and_a_checksum_are_not_keys(self):
+        frame = pd.DataFrame({
+            "token": ["0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2"],
+            "signature": ["d41d8cd98f00b204e9800998ecf8427e"]})
+        row, = Disclosure(d.FULL).rows(frame)["rows"]
+        assert row == frame.iloc[0].to_dict()
+
+    def test_only_the_start_of_a_long_cell_is_read(self, monkeypatch):
+        """A table of long texts would take seconds, for 200 characters of
+        each. A secret that lies across the cut is still found."""
+        read = []
+        monkeypatch.setattr(d, "hide", lambda text, *a, _hide=d.hide, **k:
+                            read.append(len(text)) or _hide(text, *a, **k))
+        disclosure = Disclosure(d.FULL)
+        disclosure.learn_secrets(["FAKE" * 20])
+        cell = "x " * 80 + "FAKE" * 20 + " password: FAKEpw26Kx " + "y " * 9_000
+        row, = disclosure.rows(pd.DataFrame({"a": [cell]}))["rows"]
+        assert "FAKE" not in row["a"] and row["a"].startswith("x x x")
+        assert len(row["a"]) <= 200 and max(read) < 1_000
+
+    def test_a_password_column_you_chose_to_share(self):
+        frame = pd.DataFrame({"db_password": ["hunter2", "hunter3"]})
+        disclosure = Disclosure(d.FULL, Privacy(columns={
+            "db_password": ColumnRule(d.VALUES)}))
+        assert disclosure.rows(frame)["rows"][0]["db_password"] == "hunter2"
+
+    def test_a_short_one_is_not_looked_for(self):
+        disclosure = Disclosure(d.FULL)
+        disclosure.learn_secrets(["admin"])
+        assert disclosure.scrub("the admin page") == "the admin page"
+
+    def test_the_mask_survives_a_column_called_hidden(self):
+        disclosure = Disclosure(d.STRUCTURE, known_columns=["hidden", "FAKE"])
+        disclosure.learn_secrets(["my-FAKE-key"])
+        assert disclosure.scrub("hidden: my-FAKE-key") == \
+            f"<column>: {mark('my-FAKE-key')}"
+
+    def test_the_last_look(self):
+        disclosure = Disclosure(d.FULL)
+        disclosure.learn_secrets(['pa"ss\\word1'])
+        sent = json.dumps({"deep": ['pa"ss\\word1']})
+        assert "word1" not in disclosure.outgoing(sent)
+        assert disclosure.outgoing({"a": [("x", 'pa"ss\\word1')]}) == \
+            {"a": [["x", mark('pa"ss\\word1')]]}
 
 
 class TestPrivacy:

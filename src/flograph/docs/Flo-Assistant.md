@@ -58,8 +58,81 @@ The level is enforced by what Flo is *able* to ask for, not by asking it
 nicely: at Nothing it is not given the tool that reads columns at all.
 
 Whatever the settings, a **Hidden** column stays hidden (rows included),
-passwords never go, and a file path goes as its file name only. Below All
-my data, quoted values in an error message go as `'<value>'`.
+and the path in a file setting goes as its file name only. Below All my
+data, quoted values in an error message go as `'<value>'`.
+
+### Passwords and keys
+
+At every setting, flograph replaces the passwords and keys it recognises
+before anything is sent. Each goes as a mark with a number, `<hidden 1>`,
+`<hidden 2>`. The same number is the same password, so Flo can see that two
+steps share one, but not what it is. flograph looks in settings, code, error
+messages, notes, report text, table cells and what you type in the chat,
+for:
+
+- password settings, whatever is in them, and a variable used in one;
+- the password in an address, as in `postgresql://user:password@host/db`;
+- the key in an `Authorization` line, whatever kind it is, the value of a
+  `Cookie` line, and of a header or field named like a password or key:
+  `X-API-Key`, `access_token`, `client_secret`;
+- the same in code: `API_KEY = "…"`, `password="…"`,
+  `PASSWORDS = {"live": "…"}`;
+- a column of passwords, going by its name, unless you set that column to
+  **Name and values**. Dates and yes/no are shown (*PasswordLastSet*), and
+  so is a key that joins tables, like *account_key*;
+- values in your secrets file (**Tools ▸ Secrets…**) with a name like
+  `DB_PASSWORD` or `API_TOKEN`, or that are used where a password or key
+  goes.
+
+One it has recognised is replaced wherever else it turns up: in the same
+text, in other steps, and in the rest of the chat when you typed it there.
+
+**It goes by the name and the place, so it can miss one.** A password with
+nothing beside it to say what it is goes as you wrote it: `Login: bob / …`,
+`sqlcmd -P …`, `Password:` with the password on the line below, or
+`connect("db", "bob", "…")` in code. So does a value in the secrets file with
+an ordinary name, or one shorter than six characters. A password that is an
+ordinary word, a name like `order_date`, or a number is replaced where you
+typed it and nowhere else. With `invoices` replaced everywhere, Flo could not
+read about your invoices either.
+
+The safe way is to keep a password in **Tools ▸ Secrets…** under a name that
+says what it is and write `${env:DB_PASSWORD}` in the setting: Flo sees that
+name, not the password.
+
+When Flo edits something with a mark in it, the password with that number
+goes back in its place, so Flo can move lines and blocks about without mixing
+two passwords up. The change is refused, and nothing is stored, when a
+password would end up where it could be used for something else. That happens
+when Flo:
+
+- writes a mark in a setting or a script that did not hold that password, or
+  more often than it was there;
+- gives it another name, or changes the server, port or user name beside it on
+  the same line or in the same call: `connect(LIVE, password="…")` to
+  `connect(TEST, password="…")`;
+- puts it in another server's part of the text, or swaps two servers and
+  leaves the passwords where they were;
+- writes the mark in a way flograph does not know, or changes the text around
+  a password so that Python would read the password itself differently.
+
+Type the password in yourself then. Flo can add a part beside a password,
+change the database, driver or a timeout, turn `postgres://` into
+`postgresql://`, and often split a long call over several lines. Now and then
+a harmless change is refused too.
+
+**This catches mistakes. It is no lock, so read what Flo changed in a
+connection.** Not checked are:
+
+- a server, port or user name on a line of its own, when it is changed to one
+  the text did not have: `host = …` can become a new server while the
+  password on the next line stays;
+- what a script does with a password it keeps in a name, like `API_KEY`. Flo
+  can use that name anywhere in the script;
+- settings that make a connection less safe, like `sslmode` or `verify`.
+
+A very weak password, like `4711`, can be found out by guessing: the same
+text always gets the same number.
 
 ## Where it goes
 
@@ -69,7 +142,7 @@ connection name to switch; switching starts a fresh chat, so nothing the
 last server was shown goes to the new one.
 
 The first time you send to an online server, Flo asks first and lists
-exactly what it will and will never see. Tick *Don't ask again for this
+what it will and will not see. Tick *Don't ask again for this
 connection* to stop it asking; it asks again if the flow later lets it see
 more.
 
@@ -197,8 +270,9 @@ written out is checked fully when you press Apply.
 
 What Flo reads: the library's code at any setting. **Code you wrote or
 changed yourself** counts as your own text — at **Nothing from my data**
-it is not sent; above that it is, with hidden column names replaced, and
-the receipt lists it (*Code you wrote or changed, of 1 node*).
+it is not sent; above that it is, with hidden column names and the
+passwords flograph recognises replaced, and the receipt lists it (*Code you
+wrote or changed, of 1 node*).
 
 ## Changes and undo
 
@@ -250,7 +324,9 @@ Every reply ends with a line saying what it sent and where — for example
 *Sent to ai.example.com: your message, the flow (3 nodes), 6 column
 names, no rows.* — or, at All my data, how many rows went. **details**
 lists the column names, which had their values or ranges sent, and whether
-typed setting text was included. The receipt is read back from the requests that actually went,
+typed setting text was included. It also counts the places where a password
+or key was replaced with a mark; one that was not recognised is not in
+that count. The receipt is read back from the requests that actually went,
 not worked out from the dials, so it reports what left rather than what
 should have.
 
@@ -280,8 +356,8 @@ counts tokens only; changing it doesn't start a fresh chat.
 ## What was sent
 
 Under every reply, **What was sent** shows the requests behind it, in full:
-the instructions, your message as the AI got it (with any hidden names),
-and every tool result. From the **⋯** menu:
+the instructions, your message as the AI got it (with any hidden names, and
+marks for passwords), and every tool result. From the **⋯** menu:
 
 - **Confirm Every Send** shows each request before it goes, with **Send**
   and **Don't Send**.

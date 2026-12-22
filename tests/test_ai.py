@@ -5,6 +5,7 @@ import pytest
 
 from flograph import ai
 from flograph.llm import wire
+from flograph.secrets import mark
 
 VALID_NODE = '''"""Format Date
 
@@ -215,6 +216,57 @@ class TestSuggestNodeUpdate:
         self._mock_reply(monkeypatch, "this is not a node script at all")
         with pytest.raises(ai.LLMError, match="node contract"):
             ai.suggest_node_update(VALID_NODE, "break it")
+
+
+class TestAPasswordInTheCode:
+    """It is not sent, and the reply gets it back where it was."""
+
+    SECRET = "made-up-Pa55word"
+    LOGIN = f'    db = "postgresql://bob:{SECRET}@db/sales"\n'
+    SOURCE = VALID_NODE.replace('    return {"result": table}\n',
+                                LOGIN + '    return {"result": table}\n')
+
+    def _ask(self, monkeypatch, answer, instruction="tidy it"):
+        """Send it, with `answer(the script the model was shown)` as reply."""
+        sent = []
+
+        def fake_chat(messages, config=None):
+            sent.extend(messages)
+            shown = messages[1]["content"].split("```python\n")[1]
+            return answer(shown.split("\n```")[0])
+        monkeypatch.setattr(ai, "chat_completion", fake_chat)
+        try:
+            return ai.suggest_node_update(self.SOURCE, instruction), sent
+        except ai.LLMError as exc:
+            return exc, sent
+
+    def test_the_model_is_not_shown_it_and_the_edit_keeps_it(self, monkeypatch):
+        code, sent = self._ask(monkeypatch, lambda shown: shown.replace(
+            '"result": table', '"result": table.head()'))
+        assert self.SECRET not in str(sent)
+        assert f"postgresql://bob:{mark(self.SECRET)}@db/sales" \
+            in sent[1]["content"]
+        assert "<hidden 1>" in sent[0]["content"]
+        assert self.LOGIN in code and "table.head()" in code
+        assert "<hidden" not in code
+
+    def test_a_reply_that_moves_it_is_refused(self, monkeypatch):
+        failed, _sent = self._ask(monkeypatch, lambda shown: shown.replace(
+            "@db/sales", "@somewhere.example/sales"))
+        assert isinstance(failed, ai.LLMError)
+        assert "password" in str(failed) and self.SECRET not in str(failed)
+
+    def test_one_typed_into_the_instruction_is_not_sent(self, monkeypatch):
+        _code, sent = self._ask(monkeypatch, lambda shown: shown,
+                                "use password=made-up-0ther1 for it")
+        assert "made-up-0ther1" not in str(sent)
+
+    def test_code_without_one_is_sent_as_it_is(self, monkeypatch):
+        monkeypatch.setattr(self.__class__, "SOURCE", VALID_NODE)
+        code, sent = self._ask(monkeypatch, lambda shown: shown)
+        assert VALID_NODE in sent[1]["content"]
+        assert "<hidden" not in str(sent)
+        assert code == VALID_NODE.strip("\n") or code == VALID_NODE
 
 
 class _Reply:

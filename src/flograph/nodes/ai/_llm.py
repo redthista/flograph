@@ -36,10 +36,15 @@ def resolve_key(provider: str, raw: str) -> str:
     the environment (or a `.env` reference like `${env:ANTHROPIC_API_KEY}`,
     which the engine resolves before this runs). Empty is fine for `openai`
     — a local server (Ollama, llama.cpp) needs no key — but not `anthropic`.
-    """
-    import os
 
-    key = (raw or "").strip()
+    A key from the environment comes back as `FromEnvironment`: a string like
+    any other, except that an LLM Config's result, which holds it, is saved
+    with the variable's name and not the key. That is why it is not stripped
+    again here, which would make a plain string of it.
+    """
+    from flograph.secrets import FromEnvironment, provider_key
+
+    key = raw if isinstance(raw, FromEnvironment) else (raw or "").strip()
     if "${" in key:
         # The engine substitutes every `${name}` before a node runs and fails
         # the node loudly when it cannot, so one arriving here is a reference
@@ -55,8 +60,8 @@ def resolve_key(provider: str, raw: str) -> str:
             ".env file")
     if key:
         return key
-    env_name = "ANTHROPIC_API_KEY" if provider == "anthropic" else "OPENAI_API_KEY"
-    key = os.environ.get(env_name, "").strip()
+    env_name = provider_key(provider)
+    key = FromEnvironment(env_name)
     if key:
         return key
     if provider == "openai":

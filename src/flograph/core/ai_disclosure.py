@@ -29,8 +29,14 @@ someone carries its rules:
   - *Name and values* — also its distinct values (the 100 most common), so
     it can filter on a category by its exact spelling. Not at Nothing.
 
-Whatever the level, password settings never go out and a file path goes as
-its file name only. Below All my data, quoted pieces of error messages go as
+Whatever the level, a file path in a setting goes as its file name only, and
+passwords and keys go as `<hidden>` *where they are recognised*: password
+settings, the password in an address, the value of a header or a field named
+like one, and the values in the flow's .env file that are named like one or
+used as one (`flograph.secrets` has the rules). One written into a sentence
+is not, and one that is an ordinary word is masked only where it was typed, so
+nothing here may promise "never". A `${env:NAME}` reference is not a secret
+and goes as it is. Below All my data, quoted pieces of error messages go as
 `<value>`. A Hidden column stays hidden at every level, rows included.
 
 No pandas at module level (the core is imported headless and must stay
@@ -38,9 +44,17 @@ light); values are inspected by duck typing on what they offer.
 """
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import dataclass, field
+from functools import partial
 from typing import Any, Iterable, Optional
+from urllib.parse import quote
+
+from ..secrets import (
+    MASK, SHORTEST, about_headers, around_marks, hide, is_secret_cell,
+    is_secret_column, is_secret_name, is_secret_value, mark, only_refers,
+)
 
 STRUCTURE, SCHEMA, PROFILE, FULL = range(4)
 BUILT_MAX = FULL              # the highest level this module can serve
@@ -49,7 +63,20 @@ MAX_ROWS = 200                # rows one rows() call may hand over
 _MAX_CELL = 200               # characters of one cell
 DEFAULT_LEVEL = SCHEMA
 HIDDEN_COLUMN = "<column>"
-HIDDEN_SECRET = "<hidden>"
+HIDDEN_SECRET = MASK
+# How flograph itself writes about the mark, when it turns a change down. The
+# receipt counts the marks, and this one replaced nothing.
+ABOUT_HIDDEN = f"{MASK}, which stands for a password or key"
+
+# What is said about them wherever a person reads it: the receipt, and the
+# question before the first send. One wording, no wider than what is done.
+PASSWORDS_NOTE = (
+    "Passwords and keys where flograph recognises them: password settings, "
+    "addresses like https://user:password@host, sign-in headers and cookies, "
+    "anything named like a password, key or token, and values from your "
+    "secrets file that have such a name. One written into ordinary text may "
+    "not be recognised")
+PATHS_NOTE = "The folders in a file setting (the file's name is sent)"
 
 # what each level is called, wherever a person reads it
 LEVEL_NAMES = {
@@ -76,7 +103,8 @@ _EMAIL = re.compile(r"^[^@\s]+@[^@\s]+\.[A-Za-z]{2,}$")
 _URL = re.compile(r"^(https?|ftp)://", re.IGNORECASE)
 _PHONE = re.compile(r"^\+?[\d\s().-]{7,}$")
 _POSTCODE_UK = re.compile(r"^[A-Z]{1,2}\d[A-Z\d]?\s*\d[A-Z]{2}$", re.IGNORECASE)
-_PATHISH = re.compile(r"^(?:[A-Za-z]:[\\/]|[\\/]|~[\\/]|\.{1,2}[\\/])")
+# "/*" is not a path but the comment a style sheet starts with
+_PATHISH = re.compile(r"^(?:[A-Za-z]:[\\/]|[\\/](?!\*)|~[\\/]|\.{1,2}[\\/])")
 
 
 @dataclass
@@ -265,20 +293,6 @@ def _plotly_traces(value) -> Optional[list]:
 MAX_SHARED_VALUES = 100
 
 
-def _shared_values(column) -> dict:
-    """A shared column's distinct values, most common first, capped."""
-    try:
-        counts = column.dropna().astype(str).value_counts()
-    except Exception:
-        return {}
-    values = [v if len(v) <= 80 else v[:77] + "..."
-              for v in counts.index[:MAX_SHARED_VALUES]]
-    out: dict = {"values": values}
-    if len(counts) > MAX_SHARED_VALUES:
-        out["values_not_shown"] = int(len(counts) - MAX_SHARED_VALUES)
-    return out
-
-
 class Disclosure:
     """One assistant turn's view of the data: the level and the rule per
     column, applied to everything that goes out."""
@@ -290,6 +304,9 @@ class Disclosure:
         self._known: set[str] = set()
         self._pattern: Optional[re.Pattern] = None
         self._pattern_key: Optional[tuple] = None
+        # secrets to replace wherever they turn up, in each way they may be
+        # written, the longest first
+        self._secrets: tuple[str, ...] = ()
         self.learn(self.privacy.columns.keys())
         self.learn(known_columns)
 
@@ -312,6 +329,16 @@ class Disclosure:
         if len(self._known) != before:
             self._pattern = None
 
+    def learn_secrets(self, values: Iterable[str]) -> None:
+        """Remember passwords and keys, so that one is replaced wherever it
+        turns up: in a cell, in an error message, in the user's own words."""
+        found = set(self._secrets)
+        for value in values:
+            if value and len(value) >= SHORTEST:
+                found |= {value, quote(value, safe=""),
+                          json.dumps(value, ensure_ascii=False)[1:-1]}
+        self._secrets = tuple(sorted(found, key=lambda v: (-len(v), v)))
+
     def shown_name(self, column: str) -> str:
         return HIDDEN_COLUMN if self.hides(column) else column
 
@@ -323,7 +350,42 @@ class Disclosure:
         return re.compile(r"(?<![\w])(" + "|".join(map(re.escape, words))
                           + r")(?![\w])")
 
-    def scrub(self, text: str) -> str:
+    def hide(self, text: str, *, code: bool = False, name: str = "") -> str:
+        """An outgoing string with the passwords and keys in it replaced.
+        `name` is the setting it comes from, `code` says it is Python."""
+        return hide(text, self._secrets, code=code,
+                    strict=about_headers(name))
+
+    def outgoing(self, value: Any) -> Any:
+        """The last look at a message or a tool's result: every known secret
+        left anywhere in it, replaced. Everything has been through `scrub` or
+        `describe` by now, so this should find nothing — it is here for the
+        piece of text somebody forgets to send that way."""
+        if not self._secrets:
+            return value
+        if isinstance(value, str):
+            for secret in self._secrets:
+                if secret in value:
+                    value = around_marks(value, lambda piece: piece.replace(
+                        secret, mark(secret)))
+            return value
+        if isinstance(value, dict):
+            return {self.outgoing(k): self.outgoing(v)
+                    for k, v in value.items()}
+        if isinstance(value, (list, tuple)):
+            return [self.outgoing(v) for v in value]
+        if isinstance(value, (int, float)) and str(value) in self._secrets:
+            return mark(str(value))
+        return value
+
+    def scrub(self, text: str, *, code: bool = False, name: str = "") -> str:
+        """An outgoing string with the passwords and keys in it replaced, and
+        every column name the model may not see."""
+        # secrets first: a column name inside a password would break it up
+        # into something that is no longer recognised
+        return self.scrub_names(self.hide(text, code=code, name=name))
+
+    def scrub_names(self, text: str) -> str:
         """An outgoing string with every name the model may not see — all of
         them at Nothing, the hidden columns otherwise — replaced."""
         if not text:
@@ -337,7 +399,8 @@ class Disclosure:
             self._pattern_key = key
         if self._pattern is None:
             return text
-        return self._pattern.sub(HIDDEN_COLUMN, text)
+        # around the masks, not in them: a column may be called "hidden"
+        return around_marks(text, partial(self._pattern.sub, HIDDEN_COLUMN))
 
     def unalias(self, value: Any) -> Any:
         """Tool arguments from the model, as given — kept for callers from
@@ -346,38 +409,52 @@ class Disclosure:
 
     # -- params ---------------------------------------------------------------
 
-    def param_value(self, value: Any, ptype: str = "") -> Any:
-        """A node param as it may be shown."""
-        if ptype == "password":
-            return HIDDEN_SECRET if value else ""
+    def param_value(self, value: Any, ptype: str = "", name: str = "") -> Any:
+        """A node param as it may be shown. `name` is the param's own, which
+        may be the only thing to say that a text box holds a password."""
+        if ptype == "password" or (
+                isinstance(value, (str, int, float))
+                and not isinstance(value, bool)
+                and ptype in _FREE_TEXT and (
+                    # a setting called a password holds one; an entry of a
+                    # mapping may as well be {"password": "varchar(20)"}
+                    ptype and is_secret_name(name)
+                    or is_secret_value(name, str(value)))):
+            if self.level >= SCHEMA and only_refers(str(value or "")):
+                return value            # where the password is, not what it is
+            return mark(str(value)) if value else ""
         if isinstance(value, str) and self.level < SCHEMA \
                 and ptype in _FREE_TEXT and value.strip() \
                 and not self._only_columns(value):
             # at Nothing, typed text is data too: a filter's "Jane Smith"
             return f"<text, {len(value)} character{'' if len(value) == 1 else 's'}>"
         if isinstance(value, str):
+            value = self.hide(value, name=name)
             if ptype.startswith(("file", "folder", "path", "save", "open")) \
                     or (_PATHISH.match(value) and len(value) < 400):
                 value = re.split(r"[\\/]", value.rstrip("\\/"))[-1] or value
             return self.scrub(value)
         if isinstance(value, list):
-            return [self.param_value(v) for v in value]
+            return [self.param_value(v, name=name) for v in value]
         if isinstance(value, dict):
-            return {self.scrub(str(k)): self.param_value(v) for k, v in value.items()}
+            return {self.scrub(str(k)): self.param_value(v, name=str(k))
+                    for k, v in value.items()}
         return value
 
     def error_text(self, message: str) -> str:
         """A node's error, safe to send. Errors quote the data they choked
         on ("could not convert string to float: 'Jane Smith'"), so every
-        quoted piece that is not a column name goes as '<value>'."""
+        quoted piece that is not a column name goes as '<value>'. They quote
+        the address they could not reach too, password and all."""
+        message = self.hide(message or "")
         if self.level >= FULL:
-            return self.scrub(message or "")
+            return self.scrub(message)
         def quoted(match: "re.Match") -> str:
             if match.group(2).strip() in self._known:
                 return match.group(0)        # scrub() deals with the name
             return f"{match.group(1)}<value>{match.group(1)}"
 
-        return self.scrub(_QUOTED.sub(quoted, message or ""))
+        return self.scrub(_QUOTED.sub(quoted, message))
 
     def _only_columns(self, value: str) -> bool:
         """A setting that just names columns ("region" or "a, b")."""
@@ -458,9 +535,42 @@ class Disclosure:
         return {"start": start, "total_rows": total,
                 "rows": self._rows(value[shown], start, count) if shown else []}
 
-    @staticmethod
-    def _rows(table, start: int, count: int) -> list[dict]:
+    def _withholds(self, column: str, kind: str) -> bool:
+        """A column of passwords: its values stay here even at All my data,
+        unless the user set that very column to Name and values."""
+        return is_secret_column(column, kind) \
+            and not self.rule(column).shares_values
+
+    def _cut(self, text: str, limit: int) -> str:
+        """The start of a long value, looked over before it is cut: half a
+        password is no longer recognised as one."""
+        longest = max(map(len, self._secrets), default=0)
+        text = self.hide(text[:limit + longest + 300])
+        return text if len(text) <= limit else text[:limit - 3] + "..."
+
+    def _cell(self, name: str, text: str, limit: int) -> str:
+        """The text of one cell. A column called `token` may hold the words
+        of a book or the keys of an account; each cell says which."""
+        return HIDDEN_SECRET if is_secret_cell(name, text) \
+            else self._cut(text, limit)
+
+    def _shared_values(self, name: str, column) -> dict:
+        """A shared column's distinct values, most common first, capped."""
+        try:
+            counts = column.dropna().astype(str).value_counts()
+        except Exception:
+            return {}
+        out: dict = {"values": [self._cell(name, v, 80) for v in
+                                counts.index[:MAX_SHARED_VALUES]]}
+        if len(counts) > MAX_SHARED_VALUES:
+            out["values_not_shown"] = int(len(counts) - MAX_SHARED_VALUES)
+        return out
+
+    def _rows(self, table, start: int, count: int) -> list[dict]:
         out = []
+        shown = {name: self.hide(str(name)) for name in table.columns}
+        withheld = {name for name, dtype in zip(table.columns, table.dtypes)
+                    if self._withholds(str(name), _kind_of(dtype))}
         for _index, row in table.iloc[start:start + count].iterrows():
             record = {}
             for name, cell in row.items():
@@ -469,9 +579,11 @@ class Disclosure:
                 except (TypeError, ValueError):
                     missing = False                     # a list in a cell
                 cell = None if missing else _plain(cell)
-                if isinstance(cell, str) and len(cell) > _MAX_CELL:
-                    cell = cell[:_MAX_CELL - 3] + "..."
-                record[str(name)] = cell
+                if cell is not None and name in withheld:
+                    cell = HIDDEN_SECRET
+                elif isinstance(cell, str):
+                    cell = self._cell(str(name), cell, _MAX_CELL)
+                record[shown[name]] = self.outgoing(cell)
             out.append(record)
         return out
 
@@ -480,11 +592,13 @@ class Disclosure:
         column = series
         if _is_table(column):            # duplicate column names give a frame
             column = column.iloc[:, 0]
-        out: dict = {"name": name,
+        out: dict = {"name": self.hide(name),
                      "type": _kind_of(getattr(column, "dtype", ""))}
-        if rule.shares_values or (self.level >= FULL and out["type"] in (
-                "text", "category", "bool")):
-            shared = _shared_values(column)
+        withheld = self._withholds(name, out["type"])
+        if rule.shares_values or (
+                self.level >= FULL and not withheld
+                and out["type"] in ("text", "category", "bool")):
+            shared = self._shared_values(name, column)
             # at FULL every category column comes with its values; a column
             # of mostly different values is not a category, and its rows say
             # what it holds
@@ -501,7 +615,9 @@ class Disclosure:
             return out
         kind = out["type"]
         try:
-            if kind in ("integer", "number", "datetime", "duration"):
+            if withheld:
+                pass            # the lowest of them is one of them
+            elif kind in ("integer", "number", "datetime", "duration"):
                 present = column.dropna()
                 if len(present):
                     out["min"], out["max"] = _plain(present.min()), _plain(present.max())

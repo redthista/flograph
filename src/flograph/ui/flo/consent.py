@@ -42,7 +42,7 @@ def will_see(level: int, privacy: disc.Privacy) -> list[str]:
 
 
 def never_sees(level: int) -> list[str]:
-    out = ["Passwords", "Full file paths — only file names"]
+    out = [disc.PATHS_NOTE, disc.PASSWORDS_NOTE]
     if level < disc.FULL:
         out.insert(0, "Any row of your data")
     else:
@@ -69,7 +69,7 @@ class ConsentDialog(QDialog):
             f"<p>The Flo Assistant is about to send to <b>{host}</b> "
             f"({connection}) — a server outside this PC.</p>"
             f"<p><b>It will see</b></p><ul>{_bullets(will_see(level, privacy))}</ul>"
-            f"<p><b>It will never see</b></p><ul>{_bullets(never_sees(level))}</ul>"
+            f"<p><b>It will not see</b></p><ul>{_bullets(never_sees(level))}</ul>"
             "<p>Every request is shown under its reply (<i>What was sent</i>) "
             "and logged on this PC.</p>")
         text.setTextFormat(Qt.RichText)

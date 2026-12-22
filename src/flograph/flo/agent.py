@@ -9,9 +9,10 @@ every message that goes out is kept in `outbox` exactly as sent, so "what
 left the machine" can be shown, not described.
 
 The user's own words are scrubbed like everything else: an aliased column
-typed into the chat must not undo the alias. The conversation remembers
-when a server needed the JSON fallback, so it doesn't ask natively and get
-refused on every turn after the first.
+typed into the chat must not undo the alias, and a password pasted into it is
+replaced like one in a setting. The conversation remembers when a server
+needed the JSON fallback, so it doesn't ask natively and get refused on every
+turn after the first.
 
 `send()` blocks on the network, so the UI calls it from a worker thread;
 `cancelled` is polled between steps, and `on_event` reports progress.
@@ -31,6 +32,7 @@ from typing import Any, Callable, Optional
 
 from ..core import ai_disclosure as disc
 from ..llm import toolcall, wire
+from ..secrets import found_in
 from .tools import CHANGES, PROPOSE, Toolbox, catalogue
 
 DEFAULT_MAX_STEPS = 40
@@ -99,6 +101,12 @@ setting does the job, or the user asks: for a new node, add_node \
 flograph.scripting.python_script and write its code. write_node_code \
 says whether your code is applied at once or waits for the user to read it \
 and press Apply; tell the user which.
+- <hidden 1>, <hidden 2> and so on each stand for a password or key you are \
+not shown; the same number is the same one. Keep each with its number, beside \
+the server and user it is with, and flograph puts the real one back; never \
+write one anywhere else, or ask the user to tell you a password. A new one is \
+theirs to type into the setting, or to keep in Tools > Secrets, where you can \
+refer to it as ${{env:NAME}}.
 - If a tool returns an error, read it — it says what is valid — and fix the \
 call. Don't repeat a failing call unchanged.
 - Each of your replies is one step, and a turn has a limited number of \
@@ -173,6 +181,7 @@ class Conversation:
         self.before_send = before_send
         self.stream = stream
         self._catalogue: Optional[str] = None
+        self._typed: set[str] = set()   # passwords, in the user's messages
         self.outbox: list[dict] = []
         self.messages: list[dict] = [{"role": "system",
                                       "content": self.system_prompt()}]
@@ -200,7 +209,8 @@ class Conversation:
                                       level=disc.LEVEL_NAMES[level],
                                       visibility=_VISIBILITY[level])
         if self._catalogue is None:
-            self._catalogue = catalogue(self.toolbox.registry)
+            self._catalogue = catalogue(self.toolbox.registry,
+                                        self.toolbox.disclosure.scrub)
         # appended, not formatted in: a label may hold braces
         return (prompt + "\n\nThe node library, by category (label = type "
                 "id; the 'flograph.' prefix is left off, either form works):\n"
@@ -209,8 +219,12 @@ class Conversation:
     def _ask(self, emit: Callable[[Event], None] = lambda e: None,
              cancelled: Callable[[], bool] = lambda: False) -> toolcall.Reply:
         tools = self.toolbox.specs()
+        # All but the instructions, which are flograph's own words. A password
+        # learned since a message was written is replaced in that one too.
+        messages = [dict(self.messages[0])] + [
+            self.toolbox.disclosure.outgoing(m) for m in self.messages[1:]]
         entry = {"time": time.time(),
-                 "messages": copy.deepcopy(self.messages),
+                 "messages": copy.deepcopy(messages),
                  "tools": [t.name for t in tools],
                  "mode": self.tool_mode}
         if self.before_send is not None and not self.before_send(entry):
@@ -218,7 +232,7 @@ class Conversation:
         self.outbox.append(entry)
         streaming = ({"on_text": lambda text: emit(Event("text", detail=text)),
                       "cancelled": cancelled} if self.stream else {})
-        reply = toolcall.chat_with_tools(self.connection, self.messages,
+        reply = toolcall.chat_with_tools(self.connection, messages,
                                          tools, self.tool_mode, **streaming)
         entry["usage"] = reply.usage
         if reply.mode == "json" and self.tool_mode == "auto":
@@ -236,6 +250,12 @@ class Conversation:
 
         def open_turn() -> str:
             self.toolbox.begin_turn(text if text is not None else "carry on")
+            # The key for this very server, should it be written in the flow,
+            # and what the user has typed here: what tells a password in one
+            # message may be missing in the next.
+            self._typed |= found_in(text or "")
+            self.toolbox.disclosure.learn_secrets(
+                [self.connection.api_key, *self._typed])
             return self.toolbox.disclosure.scrub(text) if text is not None else ""
 
         result.sent_text = self._ui(open_turn)
