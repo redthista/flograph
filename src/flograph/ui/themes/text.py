@@ -27,6 +27,8 @@ CHOICES = {"card_shadow": ("dark", "soft")}
 RANGES = {
     "divider_width": (0, 12),
     "focus_width": (1, 4),
+    "node_border_width": (1, 3),
+    "wire_weight": (1, 3),
     "node_corner_radius": (0, 40),
     "node_width": (100, 400),
     "node_header_height": (16, 60),

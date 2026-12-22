@@ -1,7 +1,8 @@
 # Themes
 
 A theme is a small text file of colours and a few drawing choices. flograph
-ships **Dark**, **Light**, **Dark Slate** and **Light Steel**; you can make your own, either
+ships **Dark**, **Light**, **Dark Slate**, **Daylight**, **Press**, **Light Steel**
+and **Light Classic** (Light as it was before; `light` in a theme file); you can make your own, either
 by hand or with the **Theme Customiser**, and switch between them from
 **View ▸ Theme** or **Settings ▸ General ▸ Appearance**.
 
@@ -87,12 +88,12 @@ help you pick a pair that differs in lightness as well as hue.
 
 ## The redesign's palette
 
-**Light** and **Dark Slate** follow the palette of the 2026 UI redesign
+**Light Classic** and **Dark Slate** follow the palette of the 2026 UI redesign
 (`docs/design/ui-ux-redesign-2026/`). **Dark** is the original dark theme,
 unchanged, and remains the default. The redesign names its colours by role;
 this is where each role lives in a theme file:
 
-| Redesign colour | Theme keys | Light | Dark Slate |
+| Redesign colour | Theme keys | Light Classic | Dark Slate |
 | --- | --- | --- | --- |
 | App background | `ui.window`, `ui.dock_title`, `chrome.bar_bg` | `#f4f6fa` | `#202a39` / `#141922` |
 | Canvas | `canvas.CANVAS_BG` | `#e3e8ef` | `#111821` |
@@ -104,7 +105,7 @@ this is where each role lives in a theme file:
 | Accent | `ui.accent`, `ui.highlight`, `canvas.SELECTION_OUTLINE` | `#2869e8` | `#7aa9ff` |
 | Default wires | `wires.dataframe`, `wires.series` | `#4f8696` | `#60899a` |
 
-Light's canvas is a shade darker than the redesign's `#eef2f7`, which was too
+Light Classic's canvas is a shade darker than the redesign's `#eef2f7`, which was too
 close to white for a white node to stand off it.
 
 ## Every setting
@@ -159,6 +160,8 @@ The window palette, handed to Qt. Everything that does not write its own colours
 | `panel` | `#24262b` | Body of a dock. Only when style.panel_borders is on. Docks have no border of their own; they meet at a single ui.divider line. |
 | `panel_border` | `#3a3d47` | The 1px line under a dock's title strip. Only when style.panel_borders is on. The lines BETWEEN panels are ui.divider. |
 | `panel_title` | `#2a2c33` | Title strip of a dock. Only when style.panel_borders is on; wins over dock_title. |
+| `panel_title_text` | `#e5e7eb` | Text on a dock's title strip. Only when style.panel_borders is on. |
+| `tab_selected_text` | `#e5e7eb` | Label of the selected tab, on tab_selected. Only when style.flat_controls is on. |
 | `divider` | `#3a3d47` | The line round the panels that you drag to resize or fold them away; style.divider_width thick. |
 
 ### `[chrome]`
@@ -198,11 +201,13 @@ The node graph and the things drawn like it (dashboard tiles, minimap, monitors)
 | `GRID_FINE` | `#232429` | Fine grid lines. |
 | `GRID_COARSE` | `#2c2d34` | Coarse (every Nth) grid lines; also borders of the minimap and monitors. |
 | `NODE_BODY` | `#2a2c33` | Node body fill. Also dashboard tile and Table card surfaces. A node with its own colour is tinted over this. |
-| `NODE_HEADER` | `#363943` | Node header strip. Wins over NODE_BODY unless style.one_tone_header is on; a node's own colour is tinted over it instead. |
+| `NODE_HEADER` | `#363943` | Column headers and control faces on cards and tiles, and the base a node's own colour is tinted over. The title strip itself is NODE_TITLE. |
 | `NODE_HEADER_BROKEN` | `#4c2626` | Header of a node whose script failed to load. Wins over every other header colour. |
 | `NODE_BORDER` | `#17181c` | Node outline (idle). With style.category_colours on, a node's category colour replaces it. |
 | `NODE_BORDER_BROKEN` | `#7f1d1d` | Outline of a broken node. |
 | `NODE_TEXT` | `#e5e7eb` | Node titles and card text. |
+| `NODE_TITLE` | `#363943` | A node's title strip, unless style.one_tone_header is on. Follows NODE_HEADER when a theme sets that and not this. |
+| `NODE_TITLE_TEXT` | `#e5e7eb` | The other ink for node titles: a title is drawn in this or in NODE_TEXT, whichever reads better on its strip. Set it pale to use dark strips. Follows NODE_TEXT. |
 | `NODE_SUBTEXT` | `#9ca3af` | Secondary node text: port names, counts, the compact node's caption. |
 | `SELECTION_OUTLINE` | `#60a5fa` | Selected node, frame, wire, tile and minimap viewport; the canvas's selection and hover emphasis colour (distinct from ui.highlight). |
 | `PIN_STALE` | `#eab308` | A node's FREEZE pin when its upstream has changed since it was frozen (amber: worth a look). Also the amber of the "heavy node" badge. Not a port pin. |
@@ -330,6 +335,11 @@ On/off and size choices about how things are drawn.
 | --- | --- | --- |
 | `node_shadow` | `False` | true = a soft drop shadow lifts each node off the canvas. |
 | `category_colours` | `False` | true = a node's outline (and a thin tint) takes its category's colour; the categories' colours are fixed by flograph. Does not change the header: see one_tone_header and canvas.NODE_HEADER. |
+| `category_headers` | `False` | true = with category_colours on, a node's header strip is filled with its category's colour, and its outline goes back to canvas.NODE_BORDER. A node with its own colour, and a broken node, ignore this. |
+| `far_outline` | `False` | true = zoomed far out, a node keeps its outline and header strip instead of becoming a plain block. |
+| `tinted_lists` | `False` | true = lists and trees inside docks sit on ui.panel instead of ui.base, so ui.base is left for what you type into. |
+| `node_border_width` | `1` | Weight of a node's outline. 1 = hairline, to 3. |
+| `wire_weight` | `1` | Weight of the wires. 1 = thin, to 3. |
 | `one_tone_header` | `False` | true = a node's header is the same colour as its body (NODE_BODY) instead of NODE_HEADER. A node with its own colour, and a broken node, ignore this. |
 | `card_shadow` | `dark` | How a dashboard tile's shadow is drawn, when its Format turns one on: "dark" (a heavy shadow, for dark themes) or "soft" (a pale one). No tile has a shadow by default. |
 | `soft_done` | `False` | true = the minimap draws finished nodes in a paler green. |

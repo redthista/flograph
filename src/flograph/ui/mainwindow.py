@@ -202,9 +202,8 @@ class MainWindow(QMainWindow):
         # it, and re-apply on an OS scheme change while it is "system".
         # Dark by default — the canvas is dark and the chrome matching it is
         # flograph's own look; "system" is opt-in.
-        self.theme_pref = self.settings.value(
-            "appearance/theme", "dark", type=str)
-        if self.theme_pref not in theme.THEME_PREFS:
+        self.theme_pref = theme.stored_pref(self.settings)
+        if self.theme_pref not in theme.theme_prefs():
             self.theme_pref = "dark"
         app = QApplication.instance()
         if app is not None:

@@ -1,0 +1,148 @@
+# Daylight: Light, with structure.
+#
+# White is for what you read or type into: nodes, tables, inputs, code.
+# Everything else is one of three clearly separate steps of slate: panels,
+# then title strips, then the canvas, the deepest. Each step is at least
+# 1.2:1 from the next, and an edge you must see is at least 3:1.
+
+[meta]
+label = "Daylight"
+kind = "light"
+based_on = "light"
+
+[ui]
+window = "#dfe5ec"
+window_text = "#111c2b"
+base = "#ffffff"
+alt_base = "#eff3f7"
+text = "#111c2b"
+button = "#ffffff"
+button_text = "#111c2b"
+light = "#ffffff"
+midlight = "#cfd9e5"
+dark = "#a9b6c6"
+mid = "#40506a"
+shadow = "#8795a8"
+placeholder = "#64738a"
+tooltip_bg = "#111c2b"
+tooltip_border = "#111c2b"
+highlight = "#1a56d6"
+link = "#1a56d6"
+accent = "#1a56d6"
+disabled_text = "#8391a4"
+disabled_base = "#e6ebf1"
+disabled_button = "#e6ebf1"
+dock_title = "#c3cedb"
+tab = "#cdd6e1"
+tab_selected = "#ffffff"
+tab_selected_text = "#111c2b"
+tab_bar = "#c3cedb"
+statusbar = "#c3cedb"
+line = "#a3b1c2"
+accent_line = "#1a56d6"
+menu_border = "#74849a"
+input_border = "#74849a"
+input_focus = "#1a56d6"
+scrollbar = "#8d9bae"
+scrollbar_hover = "#64738a"
+panel = "#e6ebf1"
+panel_border = "#a3b1c2"
+panel_title = "#c3cedb"
+panel_title_text = "#111c2b"
+divider = "#8393a8"
+
+[chrome]
+bar_bg = "#b4c1d0"
+bar_border = "#8393a8"
+fg = "#1c2a3e"
+fg_strong = "#0b1420"
+fg_dim = "#33435a"
+fg_disabled = "#74849a"
+hover = "#a2b1c3"
+pressed = "#90a1b5"
+outline = "#8393a8"
+sep = "#93a2b6"
+panel_line = "#c3cedb"
+star_off = "#64738a"
+track = "#d3dbe5"
+unselected = "#8393a8"
+frozen = "#1a56d6"
+run = "#0f7a35"
+stop = "#c41e2a"
+reset = "#8a5a00"
+
+[canvas]
+CANVAS_BG = "#ccd5e0"
+GRID_FINE = "#c4cdd9"
+GRID_COARSE = "#b3bfcd"
+NODE_HEADER = "#d7e0eb"
+NODE_TITLE = "#c9d5e3"
+NODE_BORDER = "#4d5e76"
+NODE_TEXT = "#111c2b"
+NODE_TITLE_TEXT = "#111c2b"
+NODE_SUBTEXT = "#40506a"
+SELECTION_OUTLINE = "#1a56d6"
+FRAME_TITLE = "#111c2b"
+MEM_CACHE = "#1a56d6"
+MEM_OTHER = "#8d9bae"
+
+[status]
+idle = "#6d7a8c"
+queued = "#a86f00"
+running = "#1a56d6"
+done = "#138a3e"
+error = "#c41e2a"
+
+[wires]
+any = "#46566c"
+dataframe = "#0b6476"
+series = "#1f6f86"
+number = "#0f6b30"
+string = "#924100"
+bool = "#a8320a"
+object = "#4f5e73"
+figure = "#6a2bd0"
+flow = "#46566c"
+
+[frame]
+FRAME_FILL = 0.20
+FRAME_TITLE_BAR = 0.42
+FRAME_FOLDED = 0.42
+FRAME_CHIP = 0.32
+FRAME_CHIP_HOVER = 0.50
+
+[surface]
+base_alt = "#eff3f7"
+panel = "#e6ebf1"
+raised = "#d7e0eb"
+hover = "#cfd9e5"
+pressed = "#bccadb"
+line = "#b9c5d3"
+border = "#8d9bae"
+border_strong = "#64738a"
+deep = "#b9c5d3"
+shadow = "#8795a8"
+text_strong = "#111c2b"
+text = "#1c2a3e"
+text_soft = "#2d3c52"
+text_dim = "#40506a"
+text_disabled = "#8391a4"
+selection = "#b9cff8"
+selection_soft = "#d5e2fb"
+accent_text = "#1a56d6"
+
+[editor]
+GUTTER_BG = "#e6ebf1"
+GUTTER_FG = "#64738a"
+GUTTER_FG_CURRENT = "#111c2b"
+CURRENT_LINE_BG = "#eaf0f8"
+EDITOR_FG = "#111c2b"
+SELECTION_BG = "#b9cff8"
+
+[syntax]
+comment = "#58667a"
+
+[style]
+one_tone_header = false
+far_outline = true
+tinted_lists = true

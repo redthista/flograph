@@ -30,7 +30,7 @@ def test_the_handbook_page_is_current():
 
 
 def test_the_light_themes_pass_their_own_checks():
-    for name in ("light", "light_steel"):
+    for name in ("light", "light_steel", "daylight", "studio", "press"):
         assert check(themes.load(name)) == [], name
 
 

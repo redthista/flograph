@@ -49,6 +49,8 @@ ui.scrollbar_hover: Scroll bar handle under the pointer.
 ui.panel: Body of a dock. Only when style.panel_borders is on. Docks have no border of their own; they meet at a single ui.divider line.
 ui.panel_border: The 1px line under a dock's title strip. Only when style.panel_borders is on. The lines BETWEEN panels are ui.divider.
 ui.panel_title: Title strip of a dock. Only when style.panel_borders is on; wins over dock_title.
+ui.panel_title_text: Text on a dock's title strip. Only when style.panel_borders is on.
+ui.tab_selected_text: Label of the selected tab, on tab_selected. Only when style.flat_controls is on.
 ui.divider: The line round the panels that you drag to resize or fold them away; style.divider_width thick.
 chrome.bar_bg: Custom title bar and toolbar background.
 chrome.bar_border: Line under the title bar / toolbar.
@@ -74,11 +76,13 @@ canvas.CANVAS_BG: Canvas background. Also the base for the minimap and node sear
 canvas.GRID_FINE: Fine grid lines.
 canvas.GRID_COARSE: Coarse (every Nth) grid lines; also borders of the minimap and monitors.
 canvas.NODE_BODY: Node body fill. Also dashboard tile and Table card surfaces. A node with its own colour is tinted over this.
-canvas.NODE_HEADER: Node header strip. Wins over NODE_BODY unless style.one_tone_header is on; a node's own colour is tinted over it instead.
+canvas.NODE_HEADER: Column headers and control faces on cards and tiles, and the base a node's own colour is tinted over. The title strip itself is NODE_TITLE.
 canvas.NODE_HEADER_BROKEN: Header of a node whose script failed to load. Wins over every other header colour.
 canvas.NODE_BORDER: Node outline (idle). With style.category_colours on, a node's category colour replaces it.
 canvas.NODE_BORDER_BROKEN: Outline of a broken node.
 canvas.NODE_TEXT: Node titles and card text.
+canvas.NODE_TITLE: A node's title strip, unless style.one_tone_header is on. Follows NODE_HEADER when a theme sets that and not this.
+canvas.NODE_TITLE_TEXT: The other ink for node titles: a title is drawn in this or in NODE_TEXT, whichever reads better on its strip. Set it pale to use dark strips. Follows NODE_TEXT.
 canvas.NODE_SUBTEXT: Secondary node text: port names, counts, the compact node's caption.
 canvas.SELECTION_OUTLINE: Selected node, frame, wire, tile and minimap viewport; the canvas's selection and hover emphasis colour (distinct from ui.highlight).
 canvas.PIN_STALE: A node's FREEZE pin when its upstream has changed since it was frozen (amber: worth a look). Also the amber of the "heavy node" badge. Not a port pin.
@@ -157,6 +161,11 @@ syntax.number: Numbers in Python code, rule boxes and theme text.
 syntax.comment: Comments in Python code, rule boxes and theme text.
 style.node_shadow: true = a soft drop shadow lifts each node off the canvas.
 style.category_colours: true = a node's outline (and a thin tint) takes its category's colour; the categories' colours are fixed by flograph. Does not change the header: see one_tone_header and canvas.NODE_HEADER.
+style.category_headers: true = with category_colours on, a node's header strip is filled with its category's colour, and its outline goes back to canvas.NODE_BORDER. A node with its own colour, and a broken node, ignore this.
+style.far_outline: true = zoomed far out, a node keeps its outline and header strip instead of becoming a plain block.
+style.tinted_lists: true = lists and trees inside docks sit on ui.panel instead of ui.base, so ui.base is left for what you type into.
+style.node_border_width: Weight of a node's outline. 1 = hairline, to 3.
+style.wire_weight: Weight of the wires. 1 = thin, to 3.
 style.one_tone_header: true = a node's header is the same colour as its body (NODE_BODY) instead of NODE_HEADER. A node with its own colour, and a broken node, ignore this.
 style.card_shadow: How a dashboard tile's shadow is drawn, when its Format turns one on: "dark" (a heavy shadow, for dark themes) or "soft" (a pale one). No tile has a shadow by default.
 style.soft_done: true = the minimap draws finished nodes in a paler green.

@@ -41,7 +41,7 @@ def main(argv: list[str] | None = None) -> int:
     from flograph.paths import user_data_dir, user_nodes_dir
     from flograph.ui import window_frame
     from flograph.ui.mainwindow import MainWindow
-    from flograph.ui.theme import apply_theme
+    from flograph.ui.theme import apply_theme, stored_pref
 
     # must be set before the QApplication exists: the Show Plotly card embeds
     # Qt WebEngine, which needs shared GL contexts to composite
@@ -62,9 +62,7 @@ def main(argv: list[str] | None = None) -> int:
     app.setDesktopFileName("flograph")
     _claim_windows_identity()
     app.setWindowIcon(window_frame.app_icon())
-    theme_pref = QSettings("flograph", "flograph").value(
-        "appearance/theme", "dark", type=str)
-    apply_theme(app, theme_pref)
+    apply_theme(app, stored_pref(QSettings("flograph", "flograph")))
 
     registry = NodeRegistry()
     registry.load_builtins()

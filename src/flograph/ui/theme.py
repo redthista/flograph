@@ -41,6 +41,7 @@ ACTIVE: _themes.Theme = _REFERENCE
 CANVAS_BG = GRID_FINE = GRID_COARSE = QColor()
 NODE_BODY = NODE_HEADER = NODE_HEADER_BROKEN = QColor()
 NODE_BORDER = NODE_BORDER_BROKEN = NODE_TEXT = NODE_SUBTEXT = QColor()
+NODE_TITLE = NODE_TITLE_TEXT = QColor()
 SELECTION_OUTLINE = QColor()
 # PIN_STALE: frozen, but the inputs have moved since (amber — deliberate but
 # no longer true). PIN_HELD: frozen and still true; ice, apart from every
@@ -353,6 +354,40 @@ def category_edge(category: str) -> QColor | None:
     return tint(QColor("#475569"), base, 0.78)
 
 
+def _luminance(c: QColor) -> float:
+    def channel(v: float) -> float:
+        return v / 12.92 if v <= 0.03928 else ((v + 0.055) / 1.055) ** 2.4
+    return (0.2126 * channel(c.redF()) + 0.7152 * channel(c.greenF())
+            + 0.0722 * channel(c.blueF()))
+
+
+def header_ink(ground: QColor) -> QColor:
+    """The ink for a title on `ground`: NODE_TEXT or NODE_TITLE_TEXT,
+    whichever contrasts more. Chosen per header rather than per theme,
+    because a node's own colour or its category can turn one theme's
+    headers dark on one node and pale on the next."""
+    if NODE_TEXT == NODE_TITLE_TEXT:
+        return NODE_TEXT
+    behind = _luminance(ground) + 0.05
+
+    def ratio(ink: QColor) -> float:
+        over = _luminance(ink) + 0.05
+        return max(over, behind) / min(over, behind)
+    return max((NODE_TEXT, NODE_TITLE_TEXT), key=ratio)
+
+
+def header_dim(ground: QColor) -> QColor:
+    """NODE_SUBTEXT's part on `ground`: the chevrons in a header."""
+    if NODE_TEXT == NODE_TITLE_TEXT:
+        return NODE_SUBTEXT
+    return tint(ground, header_ink(ground), 0.8)
+
+
+def edge_width(base: float) -> float:
+    """A node outline of `base` px at the theme's weight."""
+    return base + int(style("node_border_width")) - 1
+
+
 _listeners: list = []
 
 
@@ -377,7 +412,23 @@ def off_change(callback) -> None:
 # module state and re-polishes, it does not restart.
 
 #: The built-in preferences. `theme_prefs()` adds any user themes.
-THEME_PREFS = ("system", "light", "dark")
+THEME_PREFS = ("system", _themes.LIGHT, "dark")
+
+_PREF_KEY = "appearance/theme"
+_LIGHT_MOVED_KEY = "appearance/light_moved"
+
+
+def stored_pref(settings) -> str:
+    """The saved theme choice. Once per settings store, a choice of the old
+    Light becomes the theme that has the name now; picking Light Classic
+    after that is a choice of its own and is kept."""
+    pref = settings.value(_PREF_KEY, "dark", type=str)
+    if not settings.value(_LIGHT_MOVED_KEY, False, type=bool):
+        settings.setValue(_LIGHT_MOVED_KEY, True)
+        if pref == "light":
+            pref = _themes.LIGHT
+            settings.setValue(_PREF_KEY, pref)
+    return pref
 
 #: The active theme's *kind* — "light" or "dark", never "system". What a
 #: drawing decision that depends only on light-vs-dark reads (a shadow's
@@ -493,7 +544,7 @@ def _flat_controls(c: dict) -> str:
         QTabBar::tab {{ color: palette(mid);
                         border-bottom: 2px solid transparent; }}
         QTabBar::tab:hover {{ color: palette(window-text); }}
-        QTabBar::tab:selected {{ color: palette(window-text);
+        QTabBar::tab:selected {{ color: {c['tab_selected_text']};
                                  border-bottom: 2px solid {c['accent_line']}; }}
         QStatusBar {{ border-top: 1px solid {c['line']}; }}
         QToolTip {{ border-radius: 4px; padding: 4px 7px; }}
@@ -551,12 +602,22 @@ def _panel_borders(c: dict) -> str:
         QMainWindow::separator {{ background: {c['window']};
                                   width: 6px; height: 6px; }}
         QDockWidget {{ border: none; }}
+        QDockWidget {{ color: {c['panel_title_text']}; }}
         QDockWidget::title {{ background: {c['panel_title']};
                               border: none;
                               border-bottom: 1px solid {c['panel_border']};
                               padding: 2px 8px; }}
         QDockWidget > QWidget {{ background: {c['panel']}; border: none; }}
-    """
+    """ + ("""
+        /* Qt draws these two glyphs in dark ink: on a dark strip they need
+           a pale chip behind them to be found at all */
+        QDockWidget::close-button, QDockWidget::float-button {
+            background: rgba(255, 255, 255, 200); border-radius: 2px; }
+    """ if _luminance(QColor(c['panel_title'])) < 0.18 and not is_dark()
+         else "") + (f"""
+        QDockWidget QTreeView, QDockWidget QListView {{
+            background: {c['panel']}; }}
+    """ if style("tinted_lists") else "")
 
 
 def resolve_theme_pref(app: QApplication, pref: str) -> str:
@@ -564,7 +625,7 @@ def resolve_theme_pref(app: QApplication, pref: str) -> str:
     if pref != "system":
         return pref
     scheme = app.styleHints().colorScheme()
-    return "light" if scheme == Qt.ColorScheme.Light else "dark"
+    return _themes.LIGHT if scheme == Qt.ColorScheme.Light else "dark"
 
 
 def _set_active(name: str, custom: "_themes.Theme | None" = None) -> None:

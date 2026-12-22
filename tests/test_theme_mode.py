@@ -57,7 +57,7 @@ class TestResolve:
         assert theme.resolve_theme_pref(qapp, "dark") == "dark"
 
     def test_system_follows_the_style_hint(self, qapp, monkeypatch):
-        for scheme, expected in ((Qt.ColorScheme.Light, "light"),
+        for scheme, expected in ((Qt.ColorScheme.Light, "studio"),
                                  (Qt.ColorScheme.Dark, "dark"),
                                  (Qt.ColorScheme.Unknown, "dark")):
             monkeypatch.setattr(qapp.styleHints(), "colorScheme",
@@ -147,6 +147,22 @@ class TestWindowSetting:
         qtbot.addWidget(reopened)
         assert reopened.theme_pref == "light"
 
+    def test_any_theme_is_still_the_chosen_one_after_a_restart(
+            self, window, registry, qtbot):
+        window.set_theme_pref("press")
+        reopened = mod.MainWindow(registry)
+        reopened.confirm_close = False
+        qtbot.addWidget(reopened)
+        assert reopened.theme_pref == "press"
+
+    def test_a_saved_light_moves_to_the_new_light_once(self, tmp_path):
+        from PySide6.QtCore import QSettings
+        s = QSettings(str(tmp_path / "s.ini"), QSettings.IniFormat)
+        s.setValue("appearance/theme", "light")
+        assert theme.stored_pref(s) == "studio"
+        s.setValue("appearance/theme", "light")     # Light Classic, chosen
+        assert theme.stored_pref(s) == "light"
+
     def test_bad_value_is_ignored(self, window):
         window.set_theme_pref("dark")
         window.set_theme_pref("nonsense")
@@ -176,7 +192,7 @@ class TestSettingsDialog:
     def test_choosing_pushes_to_the_window(self, window, qtbot):
         _dialog, combo = self._combo(window, qtbot)
         combo.setCurrentIndex(1)                  # Light
-        assert window.theme_pref == "light"
+        assert window.theme_pref == "studio"
         assert theme.APP_MODE == "light"
 
 

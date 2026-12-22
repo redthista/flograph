@@ -13,7 +13,8 @@ INTRO = """\
 # Themes
 
 A theme is a small text file of colours and a few drawing choices. flograph
-ships **Dark**, **Light**, **Dark Slate** and **Light Steel**; you can make your own, either
+ships **Dark**, **Light**, **Dark Slate**, **Daylight**, **Press**, **Light Steel**
+and **Light Classic** (Light as it was before; `light` in a theme file); you can make your own, either
 by hand or with the **Theme Customiser**, and switch between them from
 **View ▸ Theme** or **Settings ▸ General ▸ Appearance**.
 
@@ -91,12 +92,12 @@ help you pick a pair that differs in lightness as well as hue.
 
 ## The redesign's palette
 
-**Light** and **Dark Slate** follow the palette of the 2026 UI redesign
+**Light Classic** and **Dark Slate** follow the palette of the 2026 UI redesign
 (`docs/design/ui-ux-redesign-2026/`). **Dark** is the original dark theme,
 unchanged, and remains the default. The redesign names its colours by role;
 this is where each role lives in a theme file:
 
-| Redesign colour | Theme keys | Light | Dark Slate |
+| Redesign colour | Theme keys | Light Classic | Dark Slate |
 | --- | --- | --- | --- |
 | App background | `ui.window`, `ui.dock_title`, `chrome.bar_bg` | `#f4f6fa` | `#202a39` / `#141922` |
 | Canvas | `canvas.CANVAS_BG` | `#e3e8ef` | `#111821` |
@@ -108,7 +109,7 @@ this is where each role lives in a theme file:
 | Accent | `ui.accent`, `ui.highlight`, `canvas.SELECTION_OUTLINE` | `#2869e8` | `#7aa9ff` |
 | Default wires | `wires.dataframe`, `wires.series` | `#4f8696` | `#60899a` |
 
-Light's canvas is a shade darker than the redesign's `#eef2f7`, which was too
+Light Classic's canvas is a shade darker than the redesign's `#eef2f7`, which was too
 close to white for a white node to stand off it.
 
 ## Every setting
