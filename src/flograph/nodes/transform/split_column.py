@@ -13,7 +13,7 @@ pieces dropped) — a stable schema for whatever comes next.
 NODE = {
     "label": "Split Column",
     "category": "Transform",
-    "version": "1.0",
+    "version": "1.1",
     "inputs": [("table", "dataframe")],
     "outputs": [("table", "dataframe")],
 }
@@ -110,10 +110,10 @@ def run(ctx, table):
         n = int(p["char_count"])
         if n < 1:
             raise ValueError("'Number of characters' must be at least 1")
-        lists = s.map(lambda t: _by_count(t, n, at))
+        lists = s.astype(object).map(lambda t: _by_count(t, n, at))
     elif mode == "Positions":
         cuts = _parse_positions(p["positions"])
-        lists = s.map(lambda t: _by_positions(t, cuts))
+        lists = s.astype(object).map(lambda t: _by_positions(t, cuts))
     else:
         raise ValueError(f"unknown 'Split by' mode: {mode!r}")
 

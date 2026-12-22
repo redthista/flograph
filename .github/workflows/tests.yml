@@ -1,0 +1,174 @@
+# The test suite on machines that have never seen flograph before.
+#
+# On a developer's PC the suite runs through testd (scripts/run_tests.py).
+# Here pytest is called directly. There is no testd to hand over to, and
+# run_tests.py --local picks its worker count from whatever memory and load it
+# finds, which is right on a PC somebody is using and wrong here: the machine
+# is empty, and two runs of one commit should be the same run.
+name: tests
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  # for trying a branch, or today's libraries, without a commit
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# a newer push to the same branch or pull request replaces the run in progress
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    # Git Bash on Windows, so every step is written once
+    shell: bash
+
+env:
+  # the uv the commands below were tried with
+  UV_VERSION: "0.7.2"
+  SHARDS: 3
+
+jobs:
+  suite:
+    name: ${{ matrix.system }}, ${{ matrix.libraries }} libraries (${{ matrix.shard }} of 3)
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    # Linux is shown but does not fail the run: flograph is developed there
+    # too, but this suite has not yet been seen to pass on GitHub's Linux.
+    # Delete the line in the matrix once it has.
+    continue-on-error: ${{ matrix.informational || false }}
+    strategy:
+      # one shard failing says nothing about the others
+      fail-fast: false
+      matrix:
+        # The suite is about half an hour of work for one core. A runner has
+        # four slower ones, so it is dealt out over three machines.
+        shard: [1, 2, 3]
+        system: [Windows, Linux]
+        libraries: [newest, oldest]
+        exclude:
+          - system: Linux
+            libraries: oldest
+        include:
+          - system: Windows
+            runner: windows-latest
+          - system: Linux
+            # a named release, because the package names below belong to it
+            runner: ubuntu-24.04
+            informational: true
+          # what `pip install flograph` gives somebody today
+          - libraries: newest
+            python: "3.13"
+          # the lowest versions pyproject.toml says are enough
+          - libraries: oldest
+            python: "3.11"
+
+    env:
+      UV_PYTHON: ${{ matrix.python }}
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: ${{ env.UV_VERSION }}
+          enable-cache: true
+          cache-suffix: ${{ matrix.libraries }}-${{ matrix.python }}
+
+      # What Qt and Qt WebEngine link to and their wheels do not carry. No
+      # display server: the suite draws off screen.
+      - name: System libraries for Qt
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends \
+            libegl1 libgl1 libgbm1 libdbus-1-3 libfontconfig1 libglib2.0-0t64 \
+            libgssapi-krb5-2 libxkbcommon0 libxkbfile1 libxcomposite1 \
+            libxdamage1 libxrandr2 libxtst6 libxcb-dri3-0 libnss3 \
+            libasound2t64 fonts-dejavu-core
+          # GitHub's Ubuntu does not let Chromium build its sandbox. The only
+          # pages drawn here are the suite's own.
+          echo "QTWEBENGINE_DISABLE_SANDBOX=1" >> "$GITHUB_ENV"
+
+      # The default there is C:\Users\RUNNER~1\..., a short name that never
+      # compares equal to the long one Path.resolve() returns.
+      - name: A temporary folder with its full name
+        if: runner.os == 'Windows'
+        run: |
+          echo "TEMP=$RUNNER_TEMP" >> "$GITHUB_ENV"
+          echo "TMP=$RUNNER_TEMP" >> "$GITHUB_ENV"
+
+      # Only what flograph itself requires is held at its lowest. The optional
+      # libraries are always today's: several have no lowest version to test.
+      - name: Install the oldest versions flograph allows
+        if: matrix.libraries == 'oldest'
+        run: |
+          uv venv
+          uv pip install --resolution lowest-direct -e .
+
+      # uv leaves a version alone when it is already good enough, so on the
+      # "oldest" machines this adds to what the step above installed.
+      - name: Install flograph with every optional library
+        run: |
+          test -d .venv || uv venv
+          uv pip install -r pyproject.toml --all-extras -e .
+          uv pip list
+
+      # Without this, a library that quietly pulled pandas or PySide6 up to
+      # date would leave the "oldest" run green and testing nothing.
+      - name: Check they are still the oldest
+        if: matrix.libraries == 'oldest'
+        run: |
+          uv run --no-sync python - <<'PY'
+          import re, sys, tomllib
+          from importlib.metadata import version
+
+          with open("pyproject.toml", "rb") as fh:
+              wanted = tomllib.load(fh)["project"]["dependencies"]
+          wrong = []
+          for line in wanted:
+              name, lowest = re.match(r"([\w.-]+)\s*>=\s*([\d.]+)", line).groups()
+              parts = [[int(n) for n in re.findall(r"\d+", v)] + [0] * 4
+                       for v in (lowest, version(name))]
+              print(f"{name}: asked for {lowest}, testing {version(name)}")
+              if parts[0][:3] != parts[1][:3]:
+                  wrong.append(name)
+          sys.exit(f"not the oldest: {', '.join(wrong)}" if wrong else 0)
+          PY
+
+      # Whole files are dealt out, and --dist loadfile keeps each file on one
+      # worker, because many share one Qt fixture and one QSettings folder.
+      # -ra lists every test that was skipped, with its reason.
+      # A test stuck for five minutes prints where every thread is.
+      - name: Run the tests
+        timeout-minutes: 35
+        env:
+          SHARD: ${{ matrix.shard }}
+          QT_QPA_PLATFORM: offscreen
+          # four workers on four cores: one thread each for their arithmetic
+          OPENBLAS_NUM_THREADS: 1
+          OMP_NUM_THREADS: 1
+          MKL_NUM_THREADS: 1
+        run: |
+          files=$(LC_ALL=C ls tests/test_*.py | awk -v n="$SHARDS" -v s="$SHARD" 'NR % n == s % n')
+          test -n "$files"
+          echo "$(echo "$files" | wc -l) test files"
+          uv run --no-sync python -m pytest $files \
+            -n 4 --dist loadfile --max-worker-restart 4 \
+            -q -ra --durations 15 -p no:cacheprovider \
+            -o faulthandler_timeout=300 --junitxml "$RUNNER_TEMP/results.xml"
+
+      - name: Keep the results of a failed run
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: results-${{ matrix.system }}-${{ matrix.libraries }}-${{ matrix.shard }}
+          path: ${{ runner.temp }}/results.xml
+          if-no-files-found: ignore
+          retention-days: 7

@@ -26,10 +26,10 @@ classifiers = [
     "Topic :: Software Development :: Code Generators",
 ]
 dependencies = [
-    "PySide6>=6.7",
-    "pandas>=2.0",
+    "PySide6>=6.11",
+    "pandas>=3.0",
     "jedi>=0.19",
-    "psutil>=5.9",
+    "psutil>=5.9.4",
 ]
 
 [project.urls]

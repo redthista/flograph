@@ -89,13 +89,14 @@ def _stale_pyarrow_problem() -> str:
     """
     try:
         import pyarrow
-        from pandas.compat.pyarrow import pa_version_under14p1
+        from pandas.compat import pyarrow as seen
         from pandas.util.version import Version
-    except ImportError:      # a pandas that keeps them somewhere else
+        has_pyarrow = seen.HAS_PYARROW
+    except (ImportError, AttributeError):   # a pandas that keeps them elsewhere
         return ""
     genuinely_old = (Version(Version(pyarrow.__version__).base_version)
-                     < Version("14.0.1"))
-    if pa_version_under14p1 and not genuinely_old:
+                     < Version(getattr(seen, "PYARROW_MIN_VERSION", "14.0.1")))
+    if not has_pyarrow and not genuinely_old:
         return (f"pyarrow {pyarrow.__version__} was installed after flograph "
                 f"started, so pandas is still running as though it were "
                 f"missing. Restart flograph and Parquet will work.")

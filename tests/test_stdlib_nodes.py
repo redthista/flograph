@@ -598,6 +598,21 @@ class TestEtlNodes:
                         "positions": "1, 4"}, table=df)
         assert out.iloc[0].tolist() == ["A", "BCD", "EFG"]
 
+    @pytest.mark.parametrize("split_at, expected", [
+        ("Each occurrence", [["AB", "CD", "E"], ["FG", None, None]]),
+        ("Left-most", [["AB", "CDE"], ["FG", ""]]),
+        ("Right-most", [["ABC", "DE"], ["", "FG"]]),
+    ])
+    def test_split_column_by_number_of_characters(self, registry, split_at,
+                                                  expected):
+        df = pd.DataFrame({"code": ["ABCDE", "FG", None]})
+        out = run_node(registry, "flograph.transform.split_column",
+                       {"column": "code", "split_by": "Number of characters",
+                        "char_count": 2, "split_at": split_at}, table=df)
+        cells = out.astype(object).where(out.notna(), None).values.tolist()
+        assert cells[:2] == expected
+        assert out.iloc[2].isna().all()
+
     def test_split_column_fixed_width_pads_and_truncates(self, registry):
         df = pd.DataFrame({"p": ["a/b/c/d", "x", "m/n"]})
         out = run_node(registry, "flograph.transform.split_column",
@@ -886,6 +901,18 @@ class TestEtlNodes:
                        {"columns": "a", "emails": True, "replace_na": "n/a"},
                        table=df)
         assert out["a"].tolist() == ["mail ok", "n/a"]
+
+    @pytest.mark.parametrize("storage", ["python", "pyarrow"])
+    def test_sanitise_columns_with_and_without_pyarrow(self, registry, storage):
+        """Which of the two searches the text depends on what is installed,
+        and they do not write an unprintable character the same way."""
+        if storage == "pyarrow":
+            pytest.importorskip("pyarrow")
+        df = pd.DataFrame({"a": ["x\x00\u200b\ufeff y", "\x7fz"]})
+        with pd.option_context("mode.string_storage", storage):
+            out = run_node(registry, "flograph.transform.sanitise_columns",
+                           {}, table=df)
+        assert out["a"].tolist() == ["x y", "z"]
 
     def test_sanitise_columns_errors(self, registry):
         import pandas as pd

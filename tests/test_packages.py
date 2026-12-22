@@ -38,23 +38,23 @@ class TestParquetProblem:
         state that makes to_parquet die on an unrelated ArrowKeyError."""
         pytest.importorskip("pyarrow")
         import pandas.compat.pyarrow as compat
-        monkeypatch.setattr(compat, "pa_version_under14p1", True)
+        monkeypatch.setattr(compat, "HAS_PYARROW", False)
         assert "Restart flograph" in packages.parquet_problem("auto")
 
     def test_stale_check_skipped_for_fastparquet(self, monkeypatch):
         """fastparquet does not go through pandas' pyarrow compat flags."""
         pytest.importorskip("fastparquet")
         import pandas.compat.pyarrow as compat
-        monkeypatch.setattr(compat, "pa_version_under14p1", True)
+        monkeypatch.setattr(compat, "HAS_PYARROW", False)
         assert packages.parquet_problem("fastparquet") == ""
 
     def test_quiet_for_a_genuinely_old_pyarrow(self, monkeypatch):
-        """A real pre-14.0.1 pyarrow sets the same flag legitimately, and
+        """A pyarrow older than pandas takes sets the same flag legitimately, and
         pandas' own patching handles it — do not cry restart at it."""
         pyarrow = pytest.importorskip("pyarrow")
         import pandas.compat.pyarrow as compat
-        monkeypatch.setattr(compat, "pa_version_under14p1", True)
-        monkeypatch.setattr(pyarrow, "__version__", "13.0.0")
+        monkeypatch.setattr(compat, "HAS_PYARROW", False)
+        monkeypatch.setattr(pyarrow, "__version__", "12.0.0")
         assert packages.parquet_problem("auto") == ""
 
 

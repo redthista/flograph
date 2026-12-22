@@ -614,7 +614,7 @@ wheels = [
 
 [[package]]
 name = "flograph"
-version = "0.1.31"
+version = "0.1.32"
 source = { editable = "." }
 dependencies = [
     { name = "jedi" },
@@ -697,12 +697,12 @@ requires-dist = [
     { name = "lxml", marker = "extra == 'scrape'" },
     { name = "matplotlib", marker = "extra == 'matplotlib'", specifier = ">=3.8" },
     { name = "openpyxl", marker = "extra == 'excel'" },
-    { name = "pandas", specifier = ">=2.0" },
+    { name = "pandas", specifier = ">=3.0" },
     { name = "plotly", marker = "extra == 'plotly'" },
     { name = "polars", marker = "extra == 'polars'", specifier = ">=1.0" },
-    { name = "psutil", specifier = ">=5.9" },
+    { name = "psutil", specifier = ">=5.9.4" },
     { name = "pyarrow", marker = "extra == 'parquet'" },
-    { name = "pyside6", specifier = ">=6.7" },
+    { name = "pyside6", specifier = ">=6.11" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=8" },
     { name = "pytest-qt", marker = "extra == 'dev'", specifier = ">=4.4" },
     { name = "pytest-xdist", marker = "extra == 'dev'", specifier = ">=3.6" },

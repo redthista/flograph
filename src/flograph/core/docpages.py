@@ -174,7 +174,8 @@ def _stage_text(path: Path, text: str, *, mode_from: Path | None = None) -> Path
     fd, name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp",
                                 dir=path.parent)
     try:
-        os.fchmod(fd, mode)
+        # not os.fchmod: Windows only has that from Python 3.13
+        os.chmod(name, mode)
         with os.fdopen(fd, "w", encoding="utf-8", newline="") as fh:
             fh.write(text)
             fh.flush()

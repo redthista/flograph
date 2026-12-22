@@ -13,7 +13,7 @@ fill them. Fixes run in the order listed; results replace the cell in place.
 NODE = {
     "label": "Sanitise Columns",
     "category": "Transform",
-    "version": "1.0",
+    "version": "1.1",
     "inputs": [("table", "dataframe")],
     "outputs": [("table", "dataframe")],
 }
@@ -37,7 +37,11 @@ PARAMS = [
      "default": "", "placeholder": "empty = leave missing"},
 ]
 
-_NONPRINTABLE = r"[\x00-\x08\x0B\x0C\x0E-\x1F\x7F\x{200B}-\x{200D}\x{FEFF}]"
+# The last three are the characters themselves, not escapes: pyarrow's regex
+# engine writes them \x{200B} and Python's writes them \u200B, and which of
+# the two runs depends on whether pyarrow is installed.
+_NONPRINTABLE = (r"[\x00-\x08\x0B\x0C\x0E-\x1F\x7F"
+                 "\u200B-\u200D\uFEFF]")
 _URL = r"(?:https?://|www\.)\S+"
 _EMAIL = r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+"
 
