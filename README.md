@@ -169,7 +169,10 @@ source, params and everything upstream, so reopening a project (or handing it
 to someone else) restores the results you had without a re-run. Nothing is
 inflated until something asks for it, and the archive is written to a sibling
 `.tmp` and swapped in atomically, so a crash mid-write leaves the previous
-file intact. Cache blobs are zlib-compressed (a setting turns that off), and
+file intact. A save copies results that haven't changed since the last one
+straight across, so it costs what changed, not what the project holds. Unsaved
+changes are kept in a recovery copy and offered after a crash, and a damaged
+file still gives up its graph when that part is readable. Cache blobs are zlib-compressed (a setting turns that off), and
 the reader sniffs each blob rather than trusting the manifest, so bundles from
 every era keep loading. A stale or corrupt entry just leaves that node dirty;
 it can never block a load. Saving shows its progress on the status line while

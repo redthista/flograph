@@ -34,7 +34,7 @@ def main(argv: list[str] | None = None) -> int:
         matplotlib.use("QtAgg")  # before any pyplot import, GUI-safe backend
 
     from PySide6.QtCore import Qt
-    from PySide6.QtCore import QSettings
+    from PySide6.QtCore import QSettings, QTimer
     from PySide6.QtWidgets import QApplication
 
     from flograph.core import NodeRegistry
@@ -73,6 +73,7 @@ def main(argv: list[str] | None = None) -> int:
     window.resize(1400, 900)
     window.show()
     window.watch_for_stalls()
+    window.start_recovery()
 
     args = app.arguments()[1:]
     project = next((a for a in args if a.endswith(".flograph")), None)
@@ -82,6 +83,9 @@ def main(argv: list[str] | None = None) -> int:
         # nothing named to open: offer what was open last rather than an
         # empty canvas (O1)
         window.show_start_screen()
+    # once the window is up and answering, so the question has something
+    # to sit in front of
+    QTimer.singleShot(0, window.offer_recovery)
     code = app.exec()
     _tear_down(window)
     return code

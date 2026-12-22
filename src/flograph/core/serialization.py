@@ -31,6 +31,8 @@ from __future__ import annotations
 
 import json
 import math
+import zipfile
+import zlib
 from pathlib import Path
 from typing import Any, Callable, Iterable, Optional
 
@@ -655,31 +657,70 @@ def save(graph: Graph, path: str | Path) -> None:
                           encoding="utf-8")
 
 
+class DamagedProject(GraphError):
+    """A project bundle that will not open because the file is damaged, as
+    opposed to one this flograph does not understand. `salvage` may still
+    get the graph out of it."""
+
+
+def _project_text(read: "Callable[[str], bytes | None]") -> "str | None":
+    """A bundle's ``project.json`` with its managed files put back in, given
+    something that reads a member by name. None if there is no such member."""
+    from . import container
+    raw_project = read(container.PROJECT_MEMBER)
+    if raw_project is None:
+        return None
+    import base64
+    from .managed_folder import FILES_PARAM
+    try:
+        payload = json.loads(raw_project.decode("utf-8"))
+    except ValueError as exc:       # not JSON, or not even text
+        raise GraphError(f"not a flograph project: invalid JSON ({exc})") from exc
+    for entry in payload.get("graph", {}).get("nodes", []):
+        refs = entry.pop("managed_assets", {})
+        if refs:
+            files = {}
+            for name, member in refs.items():
+                if not member.startswith(container.ASSET_PREFIX):
+                    raise GraphError("Invalid managed file asset reference")
+                raw = read(member)
+                if raw is None:
+                    raise GraphError(f"Missing managed file: {name}")
+                files[name] = base64.b64encode(raw).decode("ascii")
+            entry.setdefault("params", {})[FILES_PARAM] = files
+    return json.dumps(payload)
+
+
+def _graph_from_text(text: str, path: str | Path,
+                     registry: NodeRegistry) -> Graph:
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise GraphError(f"not a flograph project: invalid JSON ({exc})") from exc
+    return bind_loaded(graph_from_dict(data, registry), path)
+
+
+def bind_loaded(graph: Graph, path: "str | Path | None") -> Graph:
+    """Give a graph just built from a project's data the secrets its
+    ``.env`` holds.
+
+    Done where a graph is loaded because that is the only place that knows
+    where the project file sits, and `env_path` is stored relative to it. A
+    project with no file reads the per-user one, as a new one does."""
+    dotenv.bind(graph, dotenv.default_path() if path is None
+                else dotenv.resolve_path(graph.env_path, str(path)))
+    return graph
+
+
 def load(path: str | Path, registry: NodeRegistry) -> Graph:
     from . import container
     if container.is_bundle(path):
-        with container.BundleReader(path) as reader:
-            text = reader.read_text(container.PROJECT_MEMBER)
-            if text is not None:
-                import base64
-                from .managed_folder import FILES_PARAM
-                try:
-                    payload = json.loads(text)
-                except json.JSONDecodeError as exc:
-                    raise GraphError(f"not a flograph project: invalid JSON ({exc})") from exc
-                for entry in payload.get("graph", {}).get("nodes", []):
-                    refs = entry.pop("managed_assets", {})
-                    if refs:
-                        files = {}
-                        for name, member in refs.items():
-                            if not member.startswith("assets/"):
-                                raise GraphError("Invalid managed file asset reference")
-                            raw = reader.read_bytes(member)
-                            if raw is None:
-                                raise GraphError(f"Missing managed file: {name}")
-                            files[name] = base64.b64encode(raw).decode("ascii")
-                        entry.setdefault("params", {})[FILES_PARAM] = files
-                text = json.dumps(payload)
+        try:
+            with container.BundleReader(path) as reader:
+                text = _project_text(reader.read_bytes)
+        except (zipfile.BadZipFile, zlib.error, EOFError) as exc:
+            raise DamagedProject(
+                f"the project file is damaged ({exc})") from exc
         if text is None:
             raise GraphError(
                 "not a flograph project: the bundle has no project.json")
@@ -687,12 +728,18 @@ def load(path: str | Path, registry: NodeRegistry) -> Graph:
         # never the locale's encoding: on Windows that is cp1252, which
         # garbles or refuses a file holding anything beyond ASCII
         text = Path(path).read_text(encoding="utf-8")
+    return _graph_from_text(text, path, registry)
+
+
+def salvage(path: str | Path, registry: NodeRegistry) -> "Graph | None":
+    """The graph out of a bundle `load` called damaged, or None if that part
+    of the file is gone too. Reads the file and never writes to it."""
+    from . import container
+    found = container.salvage_project(path)
+    if found is None:
+        return None
     try:
-        data = json.loads(text)
-    except json.JSONDecodeError as exc:
-        raise GraphError(f"not a flograph project: invalid JSON ({exc})") from exc
-    graph = graph_from_dict(data, registry)
-    # Secrets are loaded here because this is the only place that knows where
-    # the project file sits, and `env_path` is stored relative to it.
-    dotenv.bind(graph, dotenv.resolve_path(graph.env_path, str(path)))
-    return graph
+        text = _project_text(found.get)
+        return None if text is None else _graph_from_text(text, path, registry)
+    except (GraphError, KeyError):
+        return None

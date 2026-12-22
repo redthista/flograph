@@ -673,12 +673,14 @@ class SettingsDialog(QDialog):
         compress_check.setChecked(window.cache_compression_enabled)
         compress_check.toggled.connect(window.set_cache_compression_enabled)
         rows.add("Compress cache", compress_check,
-                 "Cached results live in a folder beside the project file. "
+                 "Cached results are kept inside the project file. "
                  "Compressed they take a fraction of the room — most for "
-                 "tables with text in them — at the cost of a little extra "
-                 "time when saving. Turn off if you would rather have raw "
-                 "speed; blobs already written either way keep working, and "
-                 "old projects read as they always did.")
+                 "tables with text in them — at the cost of extra time the "
+                 "first time each one is saved; later saves copy the ones "
+                 "that haven't changed. Turn off if you would rather have "
+                 "raw speed. Changing this rewrites loaded results at the "
+                 "next save; ones not loaded yet stay as they are. Both "
+                 "kinds always open.")
 
         rows.add_group("Updates")
 

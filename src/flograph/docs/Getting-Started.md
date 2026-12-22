@@ -81,6 +81,24 @@ in: open one, click a node to see the data on it, press **F5** to re-run.
    A failed save keeps the current project open. **Stay in project** stops
    the switch while the background save continues.
 
+## If something goes wrong
+
+- **flograph closed before you saved.** A copy of unsaved changes is kept
+  within a few seconds of each edit. Next time flograph starts it lists what
+  was left: **Restore** opens it as unsaved work, **Delete** throws it away,
+  **Not Now** asks again next time. Restoring changes no file until you save.
+  It brings back the flow and any saved results that still match it, but not
+  the undo history, nor results from runs since your last save. If the project
+  file has been saved again since, the restored flow opens as a separate copy.
+- **A project file is damaged**, by a copy or sync that never finished, say.
+  If the flow inside can still be read, flograph offers to open it as a new
+  copy. The saved results are lost, so run it again. The damaged file is left
+  as it is.
+- **"Another program is using" the project file.** On Windows a save waits a
+  few seconds for a sync tool or virus scanner to let go of the file. If it
+  doesn't, the save is stopped and your last save is untouched. Wait a moment
+  and save again.
+
 ## Where to go next
 
 - [[The Canvas]] for how to move around and edit the graph.

@@ -22,7 +22,14 @@ are kept:
     ``commit()`` has been called and the archive closed cleanly. A crash
     mid-write leaves the previous file untouched — there is no
     half-written state to recover, which is simpler than the per-blob
-    atomicity the folder needed.
+    atomicity the folder needed. The archive is forced to the disk before
+    the swap, so a power cut cannot leave the name pointing at a file whose
+    contents never landed.
+
+A zip keeps its directory at the *end*, so a file that lost its tail (a copy
+cut short, a sync that stopped) will not open as a zip at all although the
+graph, written first, is still whole. ``salvage_project`` reads it from the
+front instead.
 
 Blobs are stored, not deflated: the pickles they hold are already
 zlib-framed when cache compression is on (the reader sniffs each one — a
@@ -34,9 +41,14 @@ from __future__ import annotations
 
 import json
 import os
+import struct
+import sys
+import threading
+import time
 import zipfile
+import zlib
 from pathlib import Path
-from typing import IO, Any
+from typing import IO, Any, Iterator
 
 #: First four bytes of every zip file (local file header signature).
 ZIP_MAGIC = b"PK\x03\x04"
@@ -45,6 +57,73 @@ PROJECT_MEMBER = "project.json"
 CACHE_PREFIX = "cache/"
 MANIFEST_MEMBER = "cache/manifest.json"
 RUNS_MEMBER = "cache/runs.json"
+ASSET_PREFIX = "assets/"
+
+#: How long a finished save keeps trying to take the old file's place while
+#: something else has that file open. Windows refuses the swap for as long as
+#: anyone is reading: flograph loading a result, a second window, a sync tool,
+#: a virus scanner. Those are over in moments; a save is not worth losing to
+#: one. Only ever waited out on a pool thread — see BundleWriter.
+SWAP_PATIENCE_S = 6.0
+
+#: Elsewhere a file can be replaced while it is being read, so a refusal
+#: there means the folder is not ours to write in, and waiting changes nothing.
+_READERS_BLOCK_SWAP = sys.platform == "win32"
+
+
+class DamagedBlob(zipfile.BadZipFile):
+    """One stored result is damaged; the bundle around it still opens."""
+
+
+class FileInUse(PermissionError):
+    """A complete new file could not take the old one's place, because
+    another program has the old one open. The old file is untouched."""
+
+
+def replace_file(tmp: str | Path, target: str | Path,
+                 patience: float = SWAP_PATIENCE_S) -> None:
+    """``os.replace``, waiting out a reader for up to `patience` seconds.
+
+    Only a PermissionError is waited on, and only where the target is a file
+    and not simply read-only: nothing else gets better with time."""
+    deadline = time.monotonic() + patience
+    pause = 0.02
+    while True:
+        try:
+            os.replace(tmp, target)
+            return
+        except PermissionError as exc:
+            if (not _READERS_BLOCK_SWAP or not os.path.isfile(target)
+                    or not os.access(target, os.W_OK)):
+                raise
+            if time.monotonic() + pause > deadline:
+                raise FileInUse(exc.errno, exc.strerror, str(target)) from exc
+        time.sleep(pause)
+        pause = min(pause * 2, 0.5)
+
+
+def flush_to_disk(path: str | Path) -> None:
+    """Make sure a file just written is on the disk and not only in the
+    system's memory, before anything is replaced by it."""
+    with open(path, "rb+") as fh:
+        os.fsync(fh.fileno())
+
+
+def _flush_folder(folder: Path) -> None:
+    """The same for the rename itself, where a folder can be flushed.
+    Best effort: the swap has already happened."""
+    if sys.platform == "win32":
+        return
+    try:
+        fd = os.open(folder, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
 
 
 def blob_member(node_id: str) -> str:
@@ -138,8 +217,12 @@ class BundleWriter:
     has not changed from re-pickling gigabytes.
     """
 
-    def __init__(self, path: str | Path) -> None:
+    def __init__(self, path: str | Path,
+                 patience: float = SWAP_PATIENCE_S) -> None:
+        """`patience`: see SWAP_PATIENCE_S. 0 on the GUI thread, which must
+        not wait — the caller there retries on a pool thread instead."""
         self._path = Path(path)
+        self._patience = patience
         self._tmp = self._path.with_name(self._path.name + ".tmp")
         self._zip: "zipfile.ZipFile | None" = None
         self._committed = False
@@ -151,11 +234,19 @@ class BundleWriter:
 
     def __exit__(self, exc_type: Any, *rest: Any) -> None:
         assert self._zip is not None
-        self._zip.close()
-        if exc_type is None and self._committed:
-            os.replace(self._tmp, self._path)
-        else:
-            self._tmp.unlink(missing_ok=True)
+        swapped = False
+        try:
+            self._zip.close()
+            if exc_type is None and self._committed:
+                flush_to_disk(self._tmp)
+                replace_file(self._tmp, self._path, self._patience)
+                swapped = True
+                _flush_folder(self._path.parent)
+        finally:
+            # A save that could not be finished leaves no second copy of
+            # the project lying beside it.
+            if not swapped:
+                self._tmp.unlink(missing_ok=True)
 
     # -- JSON members ----------------------------------------------------
 
@@ -202,21 +293,139 @@ class BundleWriter:
         assert self._zip is not None
         info = zipfile.ZipInfo(blob_member(node_id))
         info.compress_type = zipfile.ZIP_STORED
-        return self._zip.open(info, "w")
+        # The size is not known until it has all gone past, and zipfile
+        # assumes it will be under 2 GB unless told otherwise: a result
+        # bigger than that failed at its last byte and was left out.
+        return self._zip.open(info, "w", force_zip64=True)
 
     def copy_blob(self, source: IO[bytes], node_id: str) -> int:
-        """Stream an existing blob in unchanged. Returns bytes written."""
+        """Stream an existing blob in unchanged. Returns bytes written, or
+        -1 if the source turned out to be damaged, which a zip only finds at
+        the end of reading it. What went in by then is taken off the list
+        again, so the caller can write the result afresh, or leave it out:
+        one bad result must not be what stops a whole project saving."""
+        assert self._zip is not None
         written = 0
-        with self.open_blob(node_id) as dst:
-            while True:
-                chunk = source.read(1 << 20)
-                if not chunk:
-                    break
-                dst.write(chunk)
-                written += len(chunk)
+        try:
+            with self.open_blob(node_id) as dst:
+                while True:
+                    chunk = source.read(1 << 20)
+                    if not chunk:
+                        break
+                    dst.write(chunk)
+                    written += len(chunk)
+        except (zipfile.BadZipFile, zlib.error, EOFError):
+            info = self._zip.NameToInfo.pop(blob_member(node_id), None)
+            if info is not None:
+                self._zip.filelist.remove(info)
+            return -1
         return written
 
     def commit(self) -> None:
         """Mark the archive complete. Without this the ``.tmp`` is discarded
         on close and the previous file is left in place."""
         self._committed = True
+
+
+# -- reading one blob at a time ----------------------------------------------
+#
+# Opening a zip parses its whole directory. Results are read back one node at
+# a time, from more than one thread, so doing that per blob parsed the whole
+# directory once for every node in the flow: 464,440 entries to read back 680
+# results. The directory of the last bundle read is kept instead, and thrown
+# away the moment the file on disk is a different one. The *file* is not kept
+# open between blobs, because on Windows that would stop a save replacing it.
+
+_index_lock = threading.Lock()
+_index: "tuple[str, tuple[int, int], dict[str, zipfile.ZipInfo]] | None" = None
+
+
+def _index_of(path: str, fh: IO[bytes]) -> "dict[str, zipfile.ZipInfo]":
+    global _index
+    stat = os.fstat(fh.fileno())
+    stamp = (stat.st_mtime_ns, stat.st_size)
+    with _index_lock:
+        if _index is not None and _index[:2] == (path, stamp):
+            return _index[2]
+    with zipfile.ZipFile(fh) as archive:
+        members = {info.filename: info for info in archive.infolist()}
+    with _index_lock:
+        _index = (path, stamp, members)
+    return members
+
+
+def read_blob(path: str | Path, node_id: str) -> bytes:
+    """One node's stored bytes, checked against the archive's checksum.
+
+    Raises FileNotFoundError when the bundle holds nothing for the node,
+    DamagedBlob when that one result is damaged, and zipfile.BadZipFile when
+    the bundle will not open at all."""
+    path = str(path)
+    with open(path, "rb") as fh:
+        info = _index_of(path, fh).get(blob_member(node_id))
+        if info is None:
+            raise FileNotFoundError(blob_member(node_id))
+        if info.compress_type != zipfile.ZIP_STORED:
+            # not how flograph writes one, but a file somebody re-zipped
+            # by hand still reads
+            with zipfile.ZipFile(fh) as archive:
+                return archive.read(info)
+        fh.seek(info.header_offset)
+        header = fh.read(_LOCAL_HEADER.size)
+        if len(header) < _LOCAL_HEADER.size or header[:4] != ZIP_MAGIC:
+            raise DamagedBlob(f"no entry where {node_id} should be")
+        *_, name_length, extra_length = _LOCAL_HEADER.unpack(header)
+        fh.seek(name_length + extra_length, os.SEEK_CUR)
+        data = fh.read(info.file_size)
+    if len(data) != info.file_size or zlib.crc32(data) != info.CRC:
+        raise DamagedBlob(f"the stored result for {node_id} is damaged")
+    return data
+
+
+# -- a bundle with its end missing ---------------------------------------------
+
+# signature, version, flags, method, time, date, crc, packed size, full size,
+# name length, extra length
+_LOCAL_HEADER = struct.Struct("<4s5H3I2H")
+_SIZE_IN_EXTRA = 0xFFFFFFFF
+
+
+def _members_from_front(fh: IO[bytes]) -> "Iterator[tuple[str, bytes]]":
+    """The archive's members in the order they were written, read from their
+    own headers without the directory at the end. Stops, rather than raises,
+    at the first one that is cut short, fails its checksum, or is a result:
+    everything the graph needs is written before those."""
+    while True:
+        header = fh.read(_LOCAL_HEADER.size)
+        if len(header) < _LOCAL_HEADER.size or header[:4] != ZIP_MAGIC:
+            return
+        (_, _, flags, method, _, _, crc, packed, _,
+         name_length, extra_length) = _LOCAL_HEADER.unpack(header)
+        name = fh.read(name_length).decode("utf-8", errors="replace")
+        fh.seek(extra_length, os.SEEK_CUR)
+        # flag 8: sizes come after the data. flograph never writes one.
+        if name.startswith(CACHE_PREFIX) or flags & 8 or packed == _SIZE_IN_EXTRA:
+            return
+        data = fh.read(packed)
+        try:
+            if method == zipfile.ZIP_DEFLATED:
+                data = zlib.decompressobj(-15).decompress(data)
+        except zlib.error:
+            return
+        if zlib.crc32(data) != crc:
+            return
+        yield name, data
+
+
+def salvage_project(path: str | Path) -> "dict[str, bytes] | None":
+    """What can still be read of a damaged bundle: ``project.json`` and the
+    managed files it names, by member name. None when the graph itself is
+    gone. Saved results are not attempted — the list that says which of them
+    are current is written after them, in the part most likely missing."""
+    found: dict[str, bytes] = {}
+    try:
+        with open(path, "rb") as fh:
+            found.update(_members_from_front(fh))
+    except OSError:
+        return None
+    return found if PROJECT_MEMBER in found else None

@@ -37,6 +37,7 @@ from flograph.engine import (
     CacheLoadSignals, CacheSaveRunnable, CacheSaveSignals, ExecutionEngine,
     cache_persistence, is_exclusive,
 )
+from flograph.core.container import FileInUse
 from flograph.engine.cache_persistence import save_failure_text
 from flograph.paths import user_nodes_dir
 
@@ -233,6 +234,12 @@ class MainWindow(QMainWindow):
         self._cache_save_signals: Optional[CacheSaveSignals] = None
         self._save_failed = False
         self._confirming_discard = False
+        # Keeps a copy of unsaved work in case of a crash. None until
+        # start_recovery, which only the real app calls.
+        self.recovery_keeper = None
+        # What Save As offers for a flow that has a name but no file of its
+        # own: one restored after a crash, or read out of a damaged file.
+        self._suggested_name: Optional[str] = None
         # Nodes already told about, this session, as having a result a save
         # could not store — so a flow that always holds one is told once,
         # not on every Ctrl+S.
@@ -485,6 +492,40 @@ class MainWindow(QMainWindow):
         self.statusBar().addPermanentWidget(self.resource_monitor)
         self._apply_stats_settings()
         self.show_status("Ready")
+
+    def start_recovery(self) -> None:
+        """Keep a copy of unsaved work, in case flograph does not get to
+        close properly (ui/recovery.py). The real app only: a test window
+        has nothing to lose, and its timer and thread would outlive it."""
+        from .recovery import RecoveryKeeper
+        self.recovery_keeper = RecoveryKeeper(self)
+
+    def offer_recovery(self) -> None:
+        """Ask about unsaved work an earlier session left behind."""
+        from .recovery import offer
+        offer(self)
+
+    def show_unsaved_graph(self, loaded: Graph, path: Optional[str],
+                           name: str, note: str) -> None:
+        """Show a graph that no file holds in this form: unsaved from the
+        start, so closing asks about it and nothing on disk changes until it
+        is saved. `path` is the project it is an unsaved version of, whose
+        results it takes where they still match, or None when Save should
+        ask where to put it, suggesting `name`."""
+        with busy(self):
+            self._replace_graph(loaded)
+        self._project_path = path
+        self._suggested_name = None if path else name
+        self.resource_monitor.set_disk_watch_path(path)
+        self.engine.history.clear()
+        self._restore_view_state()
+        if path:
+            self._restore_cache(path, quiet=True)
+            for record in cache_persistence.load_run_history(path):
+                self.engine.history.add(record)
+        self.undo_stack.resetClean()
+        self._update_title()
+        self.show_status(note, 12000)
 
     def watch_for_stalls(self) -> None:
         """Notice when the window stops answering and, once it answers
@@ -6587,6 +6628,8 @@ class MainWindow(QMainWindow):
                 return
             self._save_window_state()
             self._report_exporter.close()
+            if self.recovery_keeper is not None:
+                self.recovery_keeper.finish()
             event.accept()
         else:
             event.ignore()
@@ -6773,6 +6816,8 @@ class MainWindow(QMainWindow):
         try:
             with busy(self, f"Opening {Path(path).name}…"):
                 loaded = serialization.load(path, self.registry)
+        except serialization.DamagedProject as exc:
+            return self._offer_salvage(path, exc)
         except (GraphError, OSError, KeyError) as exc:
             QMessageBox.critical(self, "Open failed", str(exc))
             return False
@@ -6812,6 +6857,41 @@ class MainWindow(QMainWindow):
         for record in cache_persistence.load_run_history(path):
             self.engine.history.add(record)
         self._offer_requirements()
+        return True
+
+    def _offer_salvage(self, path: str, problem: Exception) -> bool:
+        """A project file that is damaged rather than wrong — cut short by a
+        copy or a sync that never finished, usually. The graph is written
+        first, so it often outlives the end of the file. True if the user
+        took what was left; the damaged file itself is never written to."""
+        name = Path(path).name
+        try:
+            with busy(self, f"Reading what is left of {name}…"):
+                loaded = serialization.salvage(path, self.registry)
+        except OSError:
+            loaded = None
+        if loaded is None:
+            self.show_status("")
+            QMessageBox.critical(
+                self, "Open failed",
+                f"{name} is damaged, and the flow inside it couldn't be "
+                f"read.\n\n{problem}")
+            return False
+        count = len(loaded.nodes)
+        answer = QMessageBox.question(
+            self, "Damaged project",
+            f"{name} is damaged, but the flow inside it can still be read "
+            f"({count} node{'' if count == 1 else 's'}).\n\n"
+            f"Open it as a new copy? Its saved results are lost, so the "
+            f"nodes will need to run again. The damaged file is left as "
+            f"it is.",
+            QMessageBox.Open | QMessageBox.Cancel, QMessageBox.Open)
+        if answer != QMessageBox.Open:
+            self.show_status("")
+            return False
+        self.show_unsaved_graph(
+            loaded, None, f"{Path(path).stem} (recovered).flograph",
+            f"Recovered the flow from {name} — use Save As to keep it")
         return True
 
     @perf.timed('open: restore cache')
@@ -7035,6 +7115,7 @@ class MainWindow(QMainWindow):
         # project's own entries are registered right after (open_path ->
         # _restore_cache).
         self.engine.cache.clear()
+        self._suggested_name = None
         self._restoring_pages = True
         # Folding is re-derived from scratch on every graph event, which is
         # the right trade everywhere except here: a 500-node load would run
@@ -7157,16 +7238,19 @@ class MainWindow(QMainWindow):
             try:
                 cache_persistence.write_project(
                     path, plan, prev_path=carry_from,
-                    compress=self.cache_compression_enabled)
+                    compress=self.cache_compression_enabled, patience=0)
+            except FileInUse:
+                pass    # wait for whoever is reading it on a thread, below
             except OSError as exc:
                 self._save_failed = True
                 QMessageBox.critical(self, "Save failed", save_failure_text(
                     f'"{path}"', exc))
                 return False
-            if self.undo_stack.index() == self._save_clean_index:
-                self.undo_stack.setClean()
-            self._announce_saved()
-            return True
+            else:
+                if self.undo_stack.index() == self._save_clean_index:
+                    self.undo_stack.setClean()
+                self._announce_saved()
+                return True
 
         signals = CacheSaveSignals(parent=self)
         signals.progressed.connect(self._on_cache_save_progress)
@@ -7297,7 +7381,7 @@ class MainWindow(QMainWindow):
         if old_path:
             suggested = str(Path(old_path).with_suffix(".flograph"))
         else:
-            suggested = "untitled.flograph"
+            suggested = self._suggested_name or "untitled.flograph"
         path, _ = QFileDialog.getSaveFileName(
             self, "Save project", suggested,
             "flograph projects (*.flograph)")

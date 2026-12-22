@@ -45,6 +45,7 @@ import json
 import os
 import pickle
 import shutil
+import uuid
 import zipfile
 import zlib
 from dataclasses import dataclass, field
@@ -72,6 +73,7 @@ CACHE_SCHEMA = 3
 # arrived later and deliberately did *not* bump the schema: it is purely
 # additive, its absence is handled, and a bump would have made every older
 # flograph throw away the whole cache of a project this one had saved.
+# "blob_id" (see CacheEntry.blob_id) joined it later on the same terms.
 SUPPORTED_SCHEMAS = (1, 2, 3)
 
 # zlib level 1, chosen by measurement over levels 6/9 and lzma: string-heavy
@@ -202,6 +204,10 @@ def save_failure_text(what: str, exc: BaseException) -> str:
     the project JSON on the GUI thread and the cache blobs on the pool
     thread — so the wording cannot drift between them.
     """
+    if isinstance(exc, container.FileInUse):
+        return (f"Another program is using {what}: a sync tool, a virus "
+                f"scanner or a second flograph window, perhaps. Your last "
+                f"save is untouched. Wait a moment and save again.")
     if isinstance(exc, OSError) and exc.errno in (errno.ENOSPC, errno.EDQUOT):
         return (f"The disk holding {what} is full. Free some space "
                 f"(Reset Caches releases this project's cached results) "
@@ -1030,6 +1036,20 @@ def load_run_history(project_path: str | Path) -> list[RunRecord]:
     return [r for r in records if isinstance(r, RunRecord)]
 
 
+def _stored_bytes(project_path: str | Path, node_id: str) -> bytes:
+    """One blob as stored, through container.read_blob for a bundle so that
+    reading back a whole flow does not parse the zip's directory per node.
+    Falls back to a side-car folder exactly where open_cache_source does."""
+    if container.is_bundle(project_path):
+        try:
+            return container.read_blob(project_path, node_id)
+        except container.DamagedBlob:
+            raise
+        except zipfile.BadZipFile:
+            pass
+    return _DirSource(_cache_dir_for(project_path)).blob_bytes(node_id)
+
+
 def load_blob(project_path: str | Path, node_id: str) -> Any:
     """Expensive half: unpickle one node's cached output. This is the part
     that can take a long time for large DataFrames/figures — callers that
@@ -1043,11 +1063,7 @@ def load_blob(project_path: str | Path, node_id: str) -> Any:
     blobs since schema 3, and the mixed directory a project accumulates when
     the setting was toggled — all one code path, and no trust placed in a
     manifest that may be older or newer than its blobs."""
-    source = open_cache_source(project_path)
-    try:
-        data = source.blob_bytes(node_id)
-    finally:
-        source.close()
+    data = _stored_bytes(project_path, node_id)
     if data[:1] != b"\x80":
         data = zlib.decompress(data)
     return pickle.loads(data)
@@ -1162,6 +1178,7 @@ def register_cache(graph: Graph, cache: OutputCache,
                     memory_bytes=_known_size(meta, source, node_id),
                     port_names=tuple(meta.get("ports") or ()),
                     column_names=_columns_from(meta),
+                    blob_id=meta.get("blob_id"),
                 )
             registered.append(node_id)
             registered_ids.add(node_id)
@@ -1261,13 +1278,19 @@ def plan_project_save(graph: Graph, cache: OutputCache,
 def write_project(project_path: str | Path, plan: ProjectSavePlan, *,
                   prev_path: "str | Path | None" = None,
                   compress: bool = True, progress: Any = None,
-                  skipped: "list[str] | None" = None) -> int:
+                  skipped: "list[str] | None" = None,
+                  patience: float = container.SWAP_PATIENCE_S) -> int:
     """Write the whole .flograph bundle, atomically. Returns the number of
     cache entries recorded.
 
     `project.json`, then each planned blob streamed out (spilled and
     unchanged ones copied verbatim from `prev_path` — the same path on a
     plain Save, the old path on Save As), then the manifest and run history.
+    So what a save costs follows what changed since the last one, not what
+    the project holds.
+
+    `patience` is how long to wait for a reader to let go of the file being
+    replaced (container.FileInUse if it never does); the GUI thread passes 0.
 
     An `OSError` from the writes propagates (a full disk is the user's to
     fix — see the module docstring); anything else while pickling one entry
@@ -1276,6 +1299,7 @@ def write_project(project_path: str | Path, plan: ProjectSavePlan, *,
     so now rather than leave it to be found on reopen.
     """
     prev = open_cache_source(prev_path) if prev_path is not None else None
+    stamps: list[tuple[CacheEntry, str]] = []
     done = 0
     total = len(plan.blobs)
 
@@ -1286,10 +1310,10 @@ def write_project(project_path: str | Path, plan: ProjectSavePlan, *,
             progress(done, total)
 
     try:
-        with container.BundleWriter(project_path) as writer:
+        with container.BundleWriter(project_path, patience) as writer:
             writer.write_project(plan.project)
             manifest = _write_planned_blobs(
-                writer, plan.blobs, prev, compress, tick, skipped)
+                writer, plan.blobs, prev, compress, tick, skipped, stamps)
             writer.write_manifest(
                 {"cache_schema": CACHE_SCHEMA, "nodes": manifest})
             writer.write_runs(plan.runs)
@@ -1305,6 +1329,11 @@ def write_project(project_path: str | Path, plan: ProjectSavePlan, *,
         if prev is not None:
             prev.close()
 
+    # The file is in place, so these values have a stored copy the next save
+    # can take. Writing to the entries from here is safe: the plan holds the
+    # entry itself, and a node that has run again since has a different one.
+    for entry, blob_id in stamps:
+        entry.blob_id = blob_id
     discard_sidecar(project_path)
     return len(manifest)
 
@@ -1328,12 +1357,12 @@ def _pickle_blob(writer: "container.BundleWriter", node_id: str,
         return counter.raw_bytes, counter.raw_bytes
 
 
-def _copy_spilled(writer: "container.BundleWriter", prev: "Any",
-                  node_id: str) -> int:
-    """Copy a not-in-memory entry's blob straight into the new bundle,
-    never loading it. Returns bytes copied, or -1 if the source blob is
-    gone (the node then loads dirty next open). `OSError` from the write
-    side — a full disk — propagates."""
+def _copy_stored(writer: "container.BundleWriter", prev: "Any",
+                 node_id: str) -> int:
+    """Copy an entry's blob straight from the previous file into the new
+    bundle, never unpickling it. Returns bytes copied, or -1 if the source
+    blob is gone or damaged. `OSError` from the write side — a full disk —
+    propagates."""
     if prev is None:
         return -1
     try:
@@ -1344,16 +1373,58 @@ def _copy_spilled(writer: "container.BundleWriter", prev: "Any",
         return writer.copy_blob(src, node_id)
 
 
+def _stored_entries(source: "Any") -> dict[str, dict]:
+    """The previous file's manifest entries, or {} if it has none to offer."""
+    if source is None:
+        return {}
+    try:
+        nodes = json.loads(source.read_text("manifest.json") or "{}")["nodes"]
+    except (KeyError, TypeError, ValueError, zipfile.BadZipFile, zlib.error):
+        return {}
+    if not isinstance(nodes, dict):
+        return {}
+    return {n: meta for n, meta in nodes.items() if isinstance(meta, dict)}
+
+
+def _is_stored_as(entry: CacheEntry, stored: dict, fingerprint: str,
+                  codec: str) -> bool:
+    """Whether the blob `stored` describes, in the file being replaced, holds
+    this entry's value.
+
+    In memory, only the stamp will do. Going by the fingerprint would bring
+    back issue 8: a node re-run over a source that had changed has the same
+    fingerprint and a different value. It must also be stored the way saving
+    is set now, or switching compression would never reach a result that
+    does not change.
+
+    Not in memory, the stored blob *is* the value and there is nothing to
+    write in its place, so it is refused only if it is known to be another
+    one: a second window saved over the file with different settings. An
+    entry from before stamps has none to compare, but a stamp in the file
+    says someone has saved it since.
+    """
+    stamp = stored.get("blob_id")
+    if entry.resident:
+        return (stamp is not None and stamp == entry.blob_id
+                and stored.get("codec", codec) == codec)
+    return (stamp == entry.blob_id
+            or stored.get("fingerprint") == fingerprint)
+
+
 def _write_planned_blobs(writer: "container.BundleWriter",
                          plan: list[tuple[str, CacheEntry, str, bool]],
                          prev: "Any", compress: bool, tick: "Any",
-                         skipped: "list[str] | None" = None) -> dict[str, Any]:
+                         skipped: "list[str] | None" = None,
+                         stamps: "list[tuple[CacheEntry, str]] | None" = None,
+                         ) -> dict[str, Any]:
     """The bundle equivalent of write_cache_plan's loop: one manifest entry
-    per planned node, its blob either streamed out or (spilled/unchanged)
-    copied from the previous file. A node that gets no entry is appended to
-    `skipped`, when one is given."""
+    per planned node, its blob either copied from the previous file, when
+    that already holds this value, or pickled out. A node that gets no entry
+    is appended to `skipped`, when one is given; `stamps` collects what each
+    entry's stored copy is now called."""
     manifest: dict[str, Any] = {}
     codec = "zlib" if compress else "raw"
+    before = _stored_entries(prev)
     for node_id, entry, fingerprint, frozen in plan:
         base = {
             "fingerprint": fingerprint,
@@ -1369,16 +1440,28 @@ def _write_planned_blobs(writer: "container.BundleWriter",
             tick()
             continue
 
-        if not entry.resident:
-            size = _copy_spilled(writer, prev, node_id)
-            if size < 0:
-                if skipped is not None:
-                    skipped.append(node_id)
-                tick()
-                continue        # source blob gone — loads dirty next open
-            manifest[node_id] = {**base, "disk_bytes": size}
+        stored = before.get(node_id, {})
+        size = (_copy_stored(writer, prev, node_id)
+                if _is_stored_as(entry, stored, fingerprint, codec) else -1)
+        if size >= 0:
+            # a file from before stamps gives its blobs one as they pass
+            blob_id = stored.get("blob_id") or uuid.uuid4().hex
+            manifest[node_id] = {
+                **base,
+                **{key: stored[key] for key in ("codec", "raw_bytes")
+                   if key in stored},
+                "disk_bytes": size, "blob_id": blob_id}
+            if stamps is not None:
+                stamps.append((entry, blob_id))
             tick()
             continue
+        # Asked now, not remembered from above: a load finishing on the GUI
+        # thread can bring the value into memory partway through this.
+        if not entry.resident:
+            if skipped is not None:
+                skipped.append(node_id)
+            tick()
+            continue            # source blob gone — loads dirty next open
 
         try:
             raw_bytes, disk_bytes = _pickle_blob(
@@ -1390,7 +1473,10 @@ def _write_planned_blobs(writer: "container.BundleWriter",
                 skipped.append(node_id)
             tick()
             continue            # unpicklable output — loads dirty next open
-        manifest[node_id] = {**base, "codec": codec,
-                             "raw_bytes": raw_bytes, "disk_bytes": disk_bytes}
+        blob_id = uuid.uuid4().hex
+        manifest[node_id] = {**base, "codec": codec, "raw_bytes": raw_bytes,
+                             "disk_bytes": disk_bytes, "blob_id": blob_id}
+        if stamps is not None:
+            stamps.append((entry, blob_id))
         tick()
     return manifest

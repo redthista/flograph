@@ -72,6 +72,13 @@ class CacheEntry:
     # answer for an entry that carries no frame, while None means "nobody
     # wrote this down" and is the only case worth a disk read.
     column_names: Optional[dict[str, tuple[str, ...]]] = None
+    # The stamp of the stored copy of this very value, once there is one: set
+    # when a save writes it or when it is registered from a file, and kept
+    # when it is loaded. A save that finds the same stamp in the file it is
+    # replacing copies those bytes instead of pickling the value again. It
+    # belongs to the entry, not the node: a node that runs again gets a new
+    # entry with no stamp, so an old copy can never stand in for a new value.
+    blob_id: Optional[str] = None
 
     @property
     def resident(self) -> bool:
@@ -147,6 +154,7 @@ class OutputCache:
         memory_bytes: int = 0, port_names: tuple[str, ...] = (),
         alias_of: Optional[str] = None, alias_port: Optional[str] = None,
         column_names: Optional[dict[str, tuple[str, ...]]] = None,
+        blob_id: Optional[str] = None,
     ) -> None:
         """Record that a node's outputs are cached, on disk, and not loaded.
 
@@ -165,7 +173,7 @@ class OutputCache:
             outputs={}, wall_time=wall_time, memory_bytes=memory_bytes,
             alias_of=alias_of, alias_port=alias_port,
             spilled=True, blob=blob, port_names=tuple(port_names),
-            column_names=column_names,
+            column_names=column_names, blob_id=blob_id,
         )
 
     def mark_resident(self, node_id: str, outputs: dict[str, Any]) -> None:
