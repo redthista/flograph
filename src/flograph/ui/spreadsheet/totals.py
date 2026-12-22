@@ -141,7 +141,7 @@ class TotalsBar(QWidget):
         rows = self._visible_rows()
         painter.setClipRect(QRect(label.right() + 1, 0, self.width(),
                                   self.height()))
-        grid_pen = QPen(theme.NODE_BORDER, 1)
+        grid_pen = QPen(theme.GRID_LINE, 1)
         for col, rect in self.column_rects():
             painter.setPen(grid_pen)
             painter.drawLine(rect.right(), 3, rect.right(), self.height())

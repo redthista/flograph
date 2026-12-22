@@ -89,6 +89,9 @@ NODE_HEADER_BROKEN = "#4c2626"
 NODE_BORDER = "#17181c"
 NODE_BORDER_BROKEN = "#7f1d1d"
 NODE_TEXT = "#e5e7eb"
+GRID_LINE = "#17181d"         # lines between table cells; follows NODE_BORDER.
+                              # One off it on purpose: stylesheets are matched
+                              # to their setting by this hex, so it is unique
 NODE_TITLE = "#363943"        # a node's title strip; follows NODE_HEADER
 NODE_TITLE_TEXT = "#e5e7eb"   # titles, when they read better in it
 NODE_SUBTEXT = "#9ca3af"

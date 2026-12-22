@@ -89,6 +89,28 @@ class TestStructure:
         assert t.get("canvas", "NODE_TITLE") == "#abcdef"
         assert t.get("ui", "panel_title_text") == "#102030"
 
+    @pytest.mark.parametrize("name", ["light", "light_steel", "dark_slate"])
+    def test_grid_lines_follow_the_node_outline_unless_set(self, name):
+        t = themes.load(name)
+        assert t.get("canvas", "GRID_LINE") == t.get("canvas", "NODE_BORDER")
+
+    @pytest.mark.parametrize("name", ["daylight", "studio", "press"])
+    def test_grid_lines_are_softer_than_strong_outlines(self, qapp, name):
+        """...and still visible, and they reach the table's stylesheet."""
+        from PySide6.QtWidgets import QTableView
+        from flograph.ui import theme
+        t = themes.load(name)
+        line, body = t.get("canvas", "GRID_LINE"), t.get("canvas", "NODE_BODY")
+        assert 1.5 <= _ratio(line, body) < _ratio(
+            t.get("canvas", "NODE_BORDER"), body)
+        try:
+            theme.apply_theme(qapp, name)
+            view = QTableView()
+            theme.style_scroll_area(view, theme.grid_stylesheet())
+            assert f"gridline-color: {line}" in view.styleSheet()
+        finally:
+            theme.apply_theme(qapp, "dark")
+
     def test_header_ink_is_the_one_that_reads(self, qapp):
         from PySide6.QtGui import QColor
         from flograph.ui import theme

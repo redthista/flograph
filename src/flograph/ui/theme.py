@@ -42,7 +42,7 @@ CANVAS_BG = GRID_FINE = GRID_COARSE = QColor()
 NODE_BODY = NODE_HEADER = NODE_HEADER_BROKEN = QColor()
 NODE_BORDER = NODE_BORDER_BROKEN = NODE_TEXT = NODE_SUBTEXT = QColor()
 NODE_TITLE = NODE_TITLE_TEXT = QColor()
-SELECTION_OUTLINE = QColor()
+SELECTION_OUTLINE = GRID_LINE = QColor()
 # PIN_STALE: frozen, but the inputs have moved since (amber — deliberate but
 # no longer true). PIN_HELD: frozen and still true; ice, apart from every
 # status colour, since the minimap must tell it from all four at 4px.
@@ -214,8 +214,8 @@ _roles("surface", "ok_text", "#86efac")
 # The canvas constants are written *into* stylesheets as `dark_hex(NAME)`,
 # so the reference canvas colours are roles too, and win over the above.
 for _name in ("CANVAS_BG", "GRID_FINE", "GRID_COARSE", "NODE_BODY",
-              "NODE_HEADER", "NODE_BORDER", "NODE_TEXT", "NODE_SUBTEXT",
-              "SELECTION_OUTLINE", "FRAME_TITLE"):
+              "NODE_HEADER", "NODE_BORDER", "GRID_LINE", "NODE_TEXT",
+              "NODE_SUBTEXT", "SELECTION_OUTLINE", "FRAME_TITLE"):
     _roles("canvas", _name, _REFERENCE.get("canvas", _name))
 
 #: dark hex -> the active theme's hex; empty while the reference is active.
@@ -735,16 +735,16 @@ def grid_stylesheet() -> str:
     points = table_text_size() or GRID_FONT_PT
     return (f"QTableView {{ background: {dark_hex('NODE_BODY')};"
             f" color: {dark_hex('NODE_TEXT')}; border: none;"
-            f" gridline-color: {dark_hex('NODE_BORDER')};"
+            f" gridline-color: {dark_hex('GRID_LINE')};"
             f" font-size: {points:g}pt; }}"
             f"QHeaderView::section {{ background: {dark_hex('NODE_HEADER')};"
             f" color: {dark_hex('NODE_SUBTEXT')};"
-            f" border: 1px solid {dark_hex('NODE_BORDER')}; padding: 2px; }}"
+            f" border: 1px solid {dark_hex('GRID_LINE')}; padding: 2px; }}"
             # the corner above the row numbers, and a header's empty stretch
             # past its last section: without these the app palette shows
             # through, which is a light square in light mode
             f"QTableCornerButton::section {{ background: {dark_hex('NODE_HEADER')};"
-            f" border: 1px solid {dark_hex('NODE_BORDER')}; }}"
+            f" border: 1px solid {dark_hex('GRID_LINE')}; }}"
             f"QHeaderView {{ background: {dark_hex('NODE_BODY')}; }}")
 
 

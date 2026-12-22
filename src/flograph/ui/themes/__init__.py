@@ -61,6 +61,7 @@ SECTIONS = ("ui", "chrome", "canvas", "status", "wires", "frame",
 FOLLOWS = {
     ("canvas", "NODE_TITLE"): "NODE_HEADER",
     ("canvas", "NODE_TITLE_TEXT"): "NODE_TEXT",
+    ("canvas", "GRID_LINE"): "NODE_BORDER",
     ("ui", "panel_title_text"): "window_text",
     ("ui", "tab_selected_text"): "window_text",
 }

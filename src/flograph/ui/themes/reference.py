@@ -79,6 +79,7 @@ canvas.NODE_BODY: Node body fill. Also dashboard tile and Table card surfaces. A
 canvas.NODE_HEADER: Column headers and control faces on cards and tiles, and the base a node's own colour is tinted over. The title strip itself is NODE_TITLE.
 canvas.NODE_HEADER_BROKEN: Header of a node whose script failed to load. Wins over every other header colour.
 canvas.NODE_BORDER: Node outline (idle). With style.category_colours on, a node's category colour replaces it.
+canvas.GRID_LINE: Lines between the cells and headers of tables on cards and dashboard tiles, and in the totals row. Follows NODE_BORDER when a theme sets that and not this.
 canvas.NODE_BORDER_BROKEN: Outline of a broken node.
 canvas.NODE_TEXT: Node titles and card text.
 canvas.NODE_TITLE: A node's title strip, unless style.one_tone_header is on. Follows NODE_HEADER when a theme sets that and not this.

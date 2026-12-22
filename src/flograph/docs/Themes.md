@@ -206,6 +206,7 @@ The node graph and the things drawn like it (dashboard tiles, minimap, monitors)
 | `NODE_BORDER` | `#17181c` | Node outline (idle). With style.category_colours on, a node's category colour replaces it. |
 | `NODE_BORDER_BROKEN` | `#7f1d1d` | Outline of a broken node. |
 | `NODE_TEXT` | `#e5e7eb` | Node titles and card text. |
+| `GRID_LINE` | `#17181d` | Lines between the cells and headers of tables on cards and dashboard tiles, and in the totals row. Follows NODE_BORDER when a theme sets that and not this. |
 | `NODE_TITLE` | `#363943` | A node's title strip, unless style.one_tone_header is on. Follows NODE_HEADER when a theme sets that and not this. |
 | `NODE_TITLE_TEXT` | `#e5e7eb` | The other ink for node titles: a title is drawn in this or in NODE_TEXT, whichever reads better on its strip. Set it pale to use dark strips. Follows NODE_TEXT. |
 | `NODE_SUBTEXT` | `#9ca3af` | Secondary node text: port names, counts, the compact node's caption. |
