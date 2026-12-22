@@ -36,6 +36,7 @@ from PySide6.QtWidgets import (
 )
 
 from flograph import packages
+from flograph.processes import end_process_tree
 from flograph.ui import theme as _theme  # noqa: E402
 
 #: Settings ▸ Packages — the index an install uses, over pip's own settings
@@ -416,7 +417,7 @@ class PackagesDialog(QDialog):
         if (not self._stopped_for_login and self.busy
                 and packages.asks_for_login(self._run_output[-500:])):
             self._stopped_for_login = True
-            self._process.kill()
+            self._stop_installer()
 
     def _on_finished(self, action: str, code: int) -> None:
         if action != "uninstall" and self._index_host() and (
@@ -462,9 +463,13 @@ class PackagesDialog(QDialog):
         else:
             self._append_log("— not signed in; nothing installed —")
 
+    def _stop_installer(self) -> None:
+        """End the running installer and any build it has going."""
+        end_process_tree(self._process.processId())
+
     def _cancel_process(self) -> None:
         if self.busy:
-            self._process.kill()
+            self._stop_installer()
 
     def _set_busy(self, busy: bool) -> None:
         for btn in (self._install_btn, self._upgrade_btn,
@@ -482,6 +487,6 @@ class PackagesDialog(QDialog):
 
     def closeEvent(self, event) -> None:
         if self.busy:
-            self._process.kill()
+            self._stop_installer()
             self._process.waitForFinished(2000)
         super().closeEvent(event)

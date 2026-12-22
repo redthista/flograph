@@ -90,10 +90,11 @@ def run(ctx):
                             f"child flow exceeded its {timeout}s timeout")
                     time.sleep(0.1)
             except BaseException:
-                # The whole tree, not just the process we started: a Windows
-                # venv's python.exe is a launcher with the real interpreter
-                # beneath it, and ending only the launcher leaves the child
-                # flow running with its log still open.
+                # The whole tree, waited for, not just the process we
+                # started: a Windows venv's python.exe is a launcher, and the
+                # real interpreter beneath it exits a moment later, with the
+                # log still open until it does. Anything the child flow
+                # itself started would otherwise outlive it.
                 try:
                     root = psutil.Process(process.pid)
                     tree = [*root.children(recursive=True), root]
