@@ -10,6 +10,7 @@ from PySide6.QtWidgets import QDialogButtonBox
 from flograph.core.sheet.dedupe import duplicate_rows, summary
 from flograph.ui.spreadsheet import SheetModel, SpreadsheetView
 from flograph.ui.spreadsheet.dedupe_dialog import DedupeDialog
+from tests.conftest import RIBBON_ROOM
 
 GRID = [["North", "Pen", "2"], ["north ", "Pen", "2"], ["South", "Pen", "2"],
         ["North", "Pad", "2"], ["NORTH", "pen", "2"]]
@@ -131,4 +132,4 @@ class TestDialog:
         stack = bench.ribbon._stacks["full"]
         widths = [stack.widget(i).sizeHint().width()
                   for i in range(stack.count())]
-        assert max(widths) <= 1100, widths
+        assert max(widths) <= RIBBON_ROOM, widths

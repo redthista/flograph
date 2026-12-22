@@ -11,6 +11,7 @@ from flograph.core.params import ParamSpec
 from flograph.core.sheet import ColumnSpec, Sheet, parse_sheet, sheet_to_dict
 from flograph.core.sheet.engine import merge_linked_sheet
 from flograph.ui.spreadsheet import SheetModel, SpreadsheetView
+from tests.conftest import RIBBON_ROOM
 
 
 class TestPresentationParam:
@@ -211,4 +212,4 @@ class TestView:
         qtbot.addWidget(bench)
         stack = bench.ribbon._stacks["full"]
         assert max(stack.widget(i).sizeHint().width()
-                   for i in range(stack.count())) <= 1100
+                   for i in range(stack.count())) <= RIBBON_ROOM

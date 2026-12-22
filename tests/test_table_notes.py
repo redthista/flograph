@@ -12,6 +12,7 @@ from flograph.core.sheet.engine import merge_linked_sheet
 from flograph.ui.spreadsheet import SheetModel, SpreadsheetView
 from flograph.ui.spreadsheet.note_dialog import NoteDialog
 from flograph.ui.table_delegate import NOTE_ROLE
+from tests.conftest import RIBBON_ROOM
 
 
 def _sheet():
@@ -200,4 +201,4 @@ class TestDialog:
         stack = bench.ribbon._stacks["full"]
         widths = [stack.widget(i).sizeHint().width()
                   for i in range(stack.count())]
-        assert max(widths) <= 1100, widths
+        assert max(widths) <= RIBBON_ROOM, widths

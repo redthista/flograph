@@ -352,7 +352,9 @@ class TestNothingIsLost:
         inbox, look = pending
         drop(inbox, "a.csv")
         (tmp_path / "file").write_text("")
-        with pytest.raises(OSError):
+        # Linux already finds out when it goes to read the list. Either way
+        # the error says where.
+        with pytest.raises((OSError, ValueError), match=tmp_path.name):
             look(seen_file=str(tmp_path / "file" / "seen.json"))
 
     def test_a_confirmation_that_fails_only_says_so(self, pending, tmp_path):

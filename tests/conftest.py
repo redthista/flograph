@@ -24,7 +24,29 @@ import sys
 from pathlib import Path
 
 import pytest
+import shiboken6
+from PySide6 import QtGui
 from PySide6.QtCore import QCoreApplication, QEvent, QSettings
+
+
+class _UndoStack(QtGui.QUndoStack):
+    """An undo list that empties itself before Python's collector takes it.
+
+    Most tests make one with no parent, so it goes when the collector finds
+    it. Collecting one that still held steps could corrupt memory and kill the
+    process: every time in one test with some versions of Python and PySide,
+    never with others (flograph issue #154). The app's own lists belong to a
+    window and are deleted with it, long before that.
+    """
+
+    def __del__(self):
+        if shiboken6.isValid(self):
+            self.blockSignals(True)     # whoever listens is going too
+            self.clear()
+
+
+# before any test or flograph module takes the name from QtGui
+QtGui.QUndoStack = _UndoStack
 
 # Also before any window exists: every QSettings the suite opens lands in a
 # throwaway folder, one per worker, never in the developer's real
@@ -51,6 +73,11 @@ if sys.platform == "win32" and "QT_QPA_FONTDIR" not in os.environ:
             shutil.copy(_FONTS / _name, _FONT_DIR)
     os.environ["QT_QPA_FONTDIR"] = _FONT_DIR
     atexit.register(shutil.rmtree, _FONT_DIR, ignore_errors=True)
+
+# How wide the Table ribbon may be before it no longer fits the full editor
+# and shows icons alone. Measured in Segoe UI on Windows. A bare Linux has only
+# DejaVu Sans, which is wider than any desktop's own font (issue #154).
+RIBBON_ROOM = 1100 if sys.platform == "win32" else 1150
 
 # The same for the user folder and for secrets. AI connection profiles are
 # saved in the user folder and their keys in the system keychain, and the

@@ -8,6 +8,7 @@ from PySide6.QtCore import QItemSelection, QItemSelectionModel, Qt
 from PySide6.QtTest import QTest
 
 from flograph.ui.spreadsheet import SheetModel, SpreadsheetView
+from tests.conftest import RIBBON_ROOM
 
 DATA = {"version": 2,
         "columns": [{"name": "A"}, {"name": "B"}, {"name": "C"}],
@@ -125,4 +126,4 @@ class TestPainter:
         qtbot.addWidget(bench)
         stack = bench.ribbon._stacks["full"]
         assert max(stack.widget(i).sizeHint().width()
-                   for i in range(stack.count())) <= 1100
+                   for i in range(stack.count())) <= RIBBON_ROOM

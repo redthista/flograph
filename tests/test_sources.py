@@ -334,7 +334,9 @@ def run(ctx):
             node.params["pattern"] = pattern
             with sources.reading_for(node, node.params, {}) as reading:
                 pass
-            (tmp_path / f"{time.time_ns()}.txt").write_text("")
+            # not named by the clock: Python 3.11's stands still for 15 ms on
+            # Windows, and two rounds got one name
+            (tmp_path / f"{len(list(tmp_path.iterdir()))}.txt").write_text("")
             assert sources.compare(reading.record())[0] == (
                 CHANGED if seen else SAME), pattern
 

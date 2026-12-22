@@ -8,6 +8,7 @@ from PySide6.QtCore import QItemSelection, QItemSelectionModel
 
 from flograph.core.sheet import ColumnSpec, Sheet, parse_sheet, sheet_to_dict
 from flograph.ui.spreadsheet import SheetModel, SpreadsheetView
+from tests.conftest import RIBBON_ROOM
 
 LONG = ("A note long enough to run well past the edge of a narrow column "
         "and onto several lines")
@@ -161,4 +162,4 @@ class TestHeights:
         qtbot.addWidget(bench)
         stack = bench.ribbon._stacks["full"]
         assert max(stack.widget(i).sizeHint().width()
-                   for i in range(stack.count())) <= 1100
+                   for i in range(stack.count())) <= RIBBON_ROOM

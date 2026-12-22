@@ -8,6 +8,7 @@ from PySide6.QtWidgets import QDialogButtonBox
 from flograph.core.sheet import split as s
 from flograph.ui.spreadsheet import SheetModel, SpreadsheetView
 from flograph.ui.spreadsheet.split_dialog import SplitDialog
+from tests.conftest import RIBBON_ROOM
 
 
 class TestCore:
@@ -151,4 +152,4 @@ class TestDialog:
         assert {"Text to Columns", "Rename"} <= labels
         stack = bench.ribbon._stacks["full"]
         assert max(stack.widget(i).sizeHint().width()
-                   for i in range(stack.count())) <= 1100
+                   for i in range(stack.count())) <= RIBBON_ROOM

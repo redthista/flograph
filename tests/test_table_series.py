@@ -9,6 +9,7 @@ from PySide6.QtWidgets import QDialogButtonBox
 from flograph.core.sheet.series import check, series_values
 from flograph.ui.spreadsheet import SheetModel, SpreadsheetView
 from flograph.ui.spreadsheet.series_dialog import SeriesDialog
+from tests.conftest import RIBBON_ROOM
 
 
 class TestCore:
@@ -152,4 +153,4 @@ class TestDialog:
         qtbot.addWidget(bench)
         stack = bench.ribbon._stacks["full"]
         assert max(stack.widget(i).sizeHint().width()
-                   for i in range(stack.count())) <= 1100
+                   for i in range(stack.count())) <= RIBBON_ROOM
