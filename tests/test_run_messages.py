@@ -74,6 +74,24 @@ def test_a_changed_file_is_named_when_the_run_ends(qtbot, opened):
     assert "read again" not in win.status_message()
 
 
+@pytest.mark.parametrize("fails", [False, True])
+def test_no_file_is_said_to_have_changed_that_may_not_have(
+        qtbot, opened, monkeypatch, fails):
+    """A flow from before steps wrote down what they read, and that doesn't
+    say when it was run either. Or the look at the file went wrong."""
+    win, *_ = opened
+    win.engine.cache.reads.clear()
+    win.engine.history.clear()
+    with monkeypatch.context() as patched:
+        if fails:
+            patched.setattr(sources, "from_before", lambda *_, **__: 1 / 0)
+        _run(qtbot, win)
+    assert win.status_message() == (
+        "Run finished · Read CSV was run again, to be sure")
+    _run(qtbot, win)
+    assert win.status_message().startswith("Everything is up to date.")
+
+
 def test_a_step_that_goes_by_the_date_says_that_instead(
         qtbot, opened, monkeypatch):
     from flograph import sources

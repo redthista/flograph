@@ -742,7 +742,7 @@ class GraphTab(QWidget):
     def refresh(self) -> None:
         graph, cache = self._engine.graph, self._engine.cache
         nodes = list(graph.nodes.values())
-        cached = sum(1 for n in nodes if cache.has(n.id))
+        cached = sum(1 for n in nodes if cache.get(n.id) is not None)
         dirty = sum(1 for n in nodes if n.dirty)
         frozen = sum(1 for n in nodes if n.frozen)
         manual = sum(1 for n in nodes if n.manual)

@@ -235,6 +235,7 @@ class SettingsDialog(QDialog):
         from .editor.spell_check import spell_check_enabled, spell_language
         from .spreadsheet import autosize_default_enabled, date_formats_setting
         from .properties.params_panel import wheel_changes_choices
+        from .what_changed import SETTING as CHECK_RESULTS
         from flograph.core.spelling import LANGUAGES
 
         combo_values = {
@@ -255,6 +256,8 @@ class SettingsDialog(QDialog):
                 "window/titlebar_compact", False, type=bool),
             "update_notify_checkbox": window.settings.value(
                 "updates/notify", False, type=bool),
+            "check_results_checkbox": window.settings.value(
+                CHECK_RESULTS, True, type=bool),
             "flo_enabled_checkbox": window.flo_enabled(),
             "gpu_viewport_checkbox": window.action_gpu_viewport.isChecked(),
             "lod_enabled_checkbox": window.lod_enabled,
@@ -699,6 +702,24 @@ class SettingsDialog(QDialog):
                  "behind a private mirror and stays silent when there is no "
                  "connection. You can also check on demand from the About "
                  "page.")
+
+        from .what_changed import SETTING as CHECK_RESULTS
+        results_check = QCheckBox("Check which results change")
+        results_check.setObjectName("check_results_checkbox")
+        results_check.setChecked(
+            window.settings.value(CHECK_RESULTS, True, type=bool))
+        results_check.toggled.connect(
+            lambda on: window.settings.setValue(CHECK_RESULTS, bool(on)))
+        rows.add("After an update", results_check,
+                 "A newer flograph can give another figure than the one "
+                 "saved in a flow, because something that was wrong has been "
+                 "put right. When you open a flow with results from before "
+                 "the update, they are compared in the background, and a "
+                 "small notice in the corner says so if any of them change. "
+                 "Nothing is written. Steps with your own code, big steps and "
+                 "files on a network drive are left out. "
+                 "Tools ▸ What Changed has the list, and checks everything "
+                 "when you ask for it.")
 
         rows.add_group("Flo Assistant")
 

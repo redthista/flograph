@@ -131,6 +131,15 @@ class CacheEntry:
     # be saved: the fingerprint it would be saved under is the new question's
     # (flograph issue #143).
     stale: bool = False
+    # Which flograph worked this out, and which edition of the step:
+    # {"flograph": "0.1.31", "step": "1.6"}. None when it was this session,
+    # so one that has it is still the result that was in the file.
+    # It stays with the result through every save, so that a file saved again
+    # after an update still says which of its results are older than that
+    # (flograph issue #156). One that ExecutionEngine.adopt took over has a
+    # "was" as well: [[flograph, fingerprint], ...], what it was saved under
+    # before that and by which, the oldest first.
+    made: Optional[dict[str, Any]] = None
 
     @property
     def resident(self) -> bool:
@@ -206,6 +215,18 @@ class OutputCache:
         # one whose result could not go into the file has nothing else to say
         # it by. Until they next run.
         self.behind: set[str] = set()
+        # {node id: the fingerprint its result has in the file}, for the
+        # results that were made before an update and may not be what the node
+        # would give now. Something to look at, not something to work from: it
+        # is on show, marked out of date, and for a run it is not there at all
+        # (`has`). A save writes it back under this same fingerprint.
+        self.before: dict[str, str] = {}
+        # {node id: the same as CacheEntry.made}, for the nodes that have no
+        # result here to say it: Drop Output let go of it, or it could not go
+        # into the file. As long as they have not run since the project was
+        # opened, and saved with it: a file saved again after an update would
+        # otherwise name the new edition of a step that has yet to run.
+        self.unkept: dict[str, dict[str, str]] = {}
         # Fired (node_id) when a spilled entry comes back to life. This is
         # the notification the whole lazy-open design was missing: cards are
         # built against a cache where everything is on disk, and without it
@@ -268,6 +289,11 @@ class OutputCache:
         for this.
         """
         old = self._entries.pop(node_id, None)
+        self.before.pop(node_id, None)
+        if entry is not None:
+            self.unkept.pop(node_id, None)
+        elif old is not None and old.made is not None:
+            self.unkept[node_id] = old.made     # gone, and still not run
         arrived = {}
         if old is not None:
             if old.alias_of is not None:
@@ -306,6 +332,8 @@ class OutputCache:
         column_names: Optional[dict[str, tuple[str, ...]]] = None,
         blob_id: Optional[str] = None,
         timestamp: Optional[float] = None,
+        made: Optional[dict[str, str]] = None,
+        before: Optional[str] = None,
     ) -> None:
         """Record that a node's outputs are cached, on disk, and not loaded.
 
@@ -320,12 +348,15 @@ class OutputCache:
         `column_names` stays None for a side-car that never recorded them —
         the one case where listing a spilled entry's columns still costs a
         read (see CacheEntry.columns).
+
+        `before` is the fingerprint of a result from before an update, which
+        is only there to be looked at: see `OutputCache.before`.
         """
         entry = CacheEntry(
             outputs={}, wall_time=wall_time, memory_bytes=memory_bytes,
             alias_of=alias_of, alias_port=alias_port,
             spilled=True, port_names=tuple(port_names),
-            column_names=column_names,
+            column_names=column_names, made=made,
             # when the value was computed, not when the project was opened
             **({"timestamp": timestamp} if timestamp else {}),
         )
@@ -335,6 +366,8 @@ class OutputCache:
         elif blob is not None:
             entry.stored = Stored(blob, node_id, blob_id, timestamp)
         self._put(node_id, entry)
+        if before is not None:
+            self.before[node_id] = before
 
     def mark_resident(self, node_id: str, outputs: dict[str, Any]) -> None:
         """Attach values loaded elsewhere (a pool thread) to a spilled entry.
@@ -385,14 +418,24 @@ class OutputCache:
         return self._entries.get(node_id)
 
     def has(self, node_id: str) -> bool:
-        """Whether the node's outputs are cached — resident *or* spilled.
+        """Whether there is a result to work from — resident *or* spilled.
 
         Spilled has to count: this is what the engine asks before deciding a
         clean node needs no re-run, and what _blocking_problem asks before
         declaring an upstream produced nothing. It is not a promise that the
         value can still be read: only `outputs_for` finds that out.
+
+        One from before an update does not count (`before`). What decides only
+        what to *show* asks `get`, which has that one too.
         """
-        return node_id in self._entries
+        return node_id in self._entries and node_id not in self.before
+
+    def as_opened(self, node_id: str) -> bool:
+        """Whether the node has not run since the project was opened: the
+        result it has, or had, is the one from the file."""
+        entry = self._entries.get(node_id)
+        return (node_id in self.unkept if entry is None
+                else entry.made is not None)
 
     def is_resident(self, node_id: str) -> bool:
         entry = self._entries.get(node_id)
@@ -579,12 +622,15 @@ class OutputCache:
         self.evict(node_id)
         self.reads.pop(node_id, None)
         self.behind.discard(node_id)
+        self.unkept.pop(node_id, None)
 
     def clear(self) -> None:
         self._entries.clear()
         self._aliases.clear()
         self.reads.clear()
         self.behind.clear()
+        self.before.clear()
+        self.unkept.clear()
 
 
 def column_names_of(value: Any) -> tuple[str, ...]:

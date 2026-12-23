@@ -291,7 +291,8 @@ class ResourceMonitorWidget(QWidget):
             _WARN_LABEL_STYLE if under_pressure else _LABEL_STYLE)
 
         cached_nodes = sum(
-            1 for nid in self._engine.graph.nodes if self._engine.cache.has(nid))
+            1 for nid in self._engine.graph.nodes
+            if self._engine.cache.get(nid) is not None)
         tip = (f"Cached outputs\t{format_bytes(cache)}  ({cached_nodes} nodes)\n"
                f"flograph process\t{format_bytes(process)}\n"
                f"System\t\t{format_bytes(vm.used)} / {format_bytes(vm.total)}"

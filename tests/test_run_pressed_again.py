@@ -926,17 +926,17 @@ def run(ctx):
         node = NodeInstance.create(shelf.get("flograph.transform.filter_rows"))
         node.params.update(column="due", match="equals", value="this month")
         now = datetime.datetime.now().timestamp()
-        assert sources.from_before(node, None)[0] == sources.CHANGED
-        assert sources.from_before(node, now - 90000)[0] == sources.CHANGED
+        assert sources.from_before(node, None)[0] == sources.UNSURE
+        assert sources.from_before(node, now - 90000)[0] == sources.UNSURE
         state, record = sources.from_before(node, now)
         assert state == sources.SAME and sources.is_record(record)
         node.params.update(value="last name", column="Last Modified")
         assert sources.from_before(node, None)[0] == sources.SAME
         # somebody else's word for it, come by a wire or from a variable
         assert sources.from_before(node, None, wired=["table", "value"])[0] \
-            == sources.CHANGED
+            == sources.UNSURE
         node.params.update(value="${period}")
-        assert sources.from_before(node, None)[0] == sources.CHANGED
+        assert sources.from_before(node, None)[0] == sources.UNSURE
 
     def test_a_file_is_not_forgotten_for_the_date(self, shelf, tmp_path):
         """Read SQLite goes by both."""
@@ -960,7 +960,7 @@ def run(ctx):
         assert sources.from_before(node, None)[0] == sources.MISSING
         (tmp_path / "child.flograph").write_text("{}")
         later = datetime.datetime.now().timestamp() + 60
-        assert sources.from_before(node, later)[0] == sources.CHANGED
+        assert sources.from_before(node, later)[0] == sources.UNSURE
 
     def test_a_step_that_writes_leaves_the_date_alone(self, flow, tomorrow):
         """The word is in its code, as the name of a column."""

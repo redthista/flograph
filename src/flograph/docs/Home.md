@@ -30,6 +30,8 @@ Documentation** or **F1**.
   secrets that stay out of the project file.
 - **[[Running Headless]]** — run a `.flograph` from a terminal, a scheduler,
   or another Python program.
+- **[[After an Update]]** — which saved figures a new flograph changes, and
+  why.
 - **[[Keyboard Shortcuts]]** — the full default binding list.
 
 ## The shape of it

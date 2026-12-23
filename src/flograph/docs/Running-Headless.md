@@ -79,8 +79,15 @@ for** seconds. One that is still being copied in at that moment is handed over
 by a later run, like anything that arrives afterwards, even if that first run
 failed further down.
 
-`flograph` with no `run` subcommand — or with a path, `--version`, or nothing
-— opens the GUI exactly as before.
+`flograph` on its own, or with the path of a flow, opens the app.
+
+## After an update
+
+`flograph check project.flograph` says which of the saved results a new
+flograph changes, and by how much, without running the flow or writing
+anything. Exit code **0** if no figure changes, **1** if one does, **2** if not
+everything could be checked. A scheduled run doesn't stop to tell you, so check
+its flows before you update the computer it runs on: see [[After an Update]].
 
 ## Run one flow from another
 

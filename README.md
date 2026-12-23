@@ -90,6 +90,11 @@ Variables node declares, so one flow runs per region or per date with nothing
 edited in between; repeat the flag per variable, and a name the flow does not
 declare is refused rather than ignored.
 
+`flograph check project.flograph` shows what an update changes in the results
+saved in a flow: which figures, from what to what, and which corrected step
+did it. In the app the same check runs by itself when you open a flow saved
+before the update, and **Tools ▸ What Changed** has the list.
+
 From Python, `flograph.run("project.flograph", variables={"region": "North"})`
 does the same and raises `RuntimeError` if a node fails.
 

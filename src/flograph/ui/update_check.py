@@ -103,9 +103,16 @@ class NoticeToast(QFrame):
 
     Deliberately not a QMessageBox: a modal dialog on startup or on opening
     a file is exactly the "bugs the user" behaviour these notices avoid.
+
+    One that comes while another is open goes above it, and moves down when
+    that one goes: opening a flow can have two things to say.
     """
 
     DISMISS_MS = 20_000
+    MARGIN, GAP = 18, 8
+    #: A longer line goes on in the next one, or a small window cuts it off,
+    #: and the button that closes it as well.
+    WIDEST = 500
 
     def __init__(self, window: QWidget, headline: str, sub: str = "",
                  on_click=None, name: str = "notice_toast") -> None:
@@ -118,15 +125,18 @@ class NoticeToast(QFrame):
         _theme.set_qss(self, 
             f"#{name} {{ background: palette(window); "
             "border: 1px solid palette(mid); border-radius: 8px; }"
-            f"#{name} QLabel {{ border: none; background: transparent; }}")
+            f"#{name} QLabel {{ border: none; background: transparent; }}"
+            f"#{name} #notice_sub {{ color: #9ca3af; }}")
 
-        headline = QLabel(headline)
-        sub = QLabel(sub)
-        sub.setVisible(bool(sub.text()))
-        font = sub.font()
+        headline, self.sub = QLabel(headline), QLabel()
+        # the name of a step can have a < in it
+        headline.setTextFormat(Qt.PlainText)
+        self.sub.setTextFormat(Qt.PlainText)
+        font = self.sub.font()
         font.setPointSizeF(font.pointSizeF() * 0.9)
-        sub.setFont(font)
-        sub.setEnabled(False)
+        self.sub.setFont(font)
+        self.sub.setObjectName("notice_sub")
+        self._fit(headline)
 
         close = QToolButton()
         close.setText("×")
@@ -139,7 +149,8 @@ class NoticeToast(QFrame):
         column.setContentsMargins(0, 0, 0, 0)
         column.setSpacing(1)
         column.addWidget(headline)
-        column.addWidget(sub)
+        column.addWidget(self.sub)
+        self.set_sub(sub)
 
         row = QHBoxLayout(self)
         row.setContentsMargins(12, 8, 8, 8)
@@ -151,15 +162,37 @@ class NoticeToast(QFrame):
         self._timer.setSingleShot(True)
         self._timer.timeout.connect(self.close)
 
+    def _fit(self, label: QLabel) -> None:
+        label.setWordWrap(False)
+        long = label.sizeHint().width() > self.WIDEST
+        label.setWordWrap(long)
+        label.setMinimumWidth(self.WIDEST if long else 0)
+        label.setMaximumWidth(self.WIDEST)
+
+    def set_sub(self, text: str) -> None:
+        """What the second line says, also when it is open already."""
+        self.sub.setText(text)
+        self.sub.setVisible(bool(text))
+        self._fit(self.sub)
+        if self.isVisible():
+            self.layout().activate()
+            self.adjustSize()
+            self._reposition()
+
     def show_in_corner(self) -> None:
         self.adjustSize()
-        self._reposition()
         self.show()
         self.raise_()
+        self._reposition()
         self._timer.start(self.DISMISS_MS)
 
+    def hideEvent(self, event) -> None:
+        super().hideEvent(event)
+        self._reposition()
+
     def _reposition(self) -> None:
-        margin = 18
+        """Put every notice that is open in its place, the oldest at the
+        bottom."""
         parent = self.parentWidget()
         if parent is None:
             return
@@ -170,9 +203,15 @@ class NoticeToast(QFrame):
                 lift = status().height()
             except Exception:
                 lift = 0
-        x = parent.width() - self.width() - margin
-        y = parent.height() - self.height() - margin - lift
-        self.move(max(margin, x), max(margin, y))
+        bottom = parent.height() - self.MARGIN - lift
+        for notice in parent.findChildren(
+                NoticeToast, options=Qt.FindDirectChildrenOnly):
+            if notice.isHidden():
+                continue
+            notice.move(
+                max(self.MARGIN, parent.width() - notice.width() - self.MARGIN),
+                max(self.MARGIN, bottom - notice.height()))
+            bottom -= notice.height() + self.GAP
 
     def mouseReleaseEvent(self, event) -> None:
         if event.button() == Qt.LeftButton:

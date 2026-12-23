@@ -21,7 +21,7 @@ import time
 from collections import deque
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from typing import Callable, Iterable, Optional
+from typing import Callable, Iterable, NamedTuple, Optional
 
 from PySide6.QtCore import QObject, QThreadPool, QTimer, Signal
 
@@ -29,7 +29,7 @@ from flograph.core import perf
 from flograph.core.bypass import bypass_outputs, passthrough
 from flograph.core.control_apply import required_problem
 from flograph.core.graph import Graph
-from flograph.core.drop_output import readers
+from flograph.core.drop_output import readers, settled_on_open
 from flograph.core.links import from_problem
 from flograph.core.node import NodeInstance, NodeStatus
 from flograph.core.reportlinks import is_reader, report_problem, saves_anyway
@@ -38,7 +38,9 @@ from flograph import sources
 
 from . import pressure, varsubst
 from .cache import OutputCache
+from .cache_persistence import _made_here, _unmarked
 from .cache_worker import CacheWarmRunnable, CacheWarmSignals
+from .check_steps import hands_on
 from .context import CancellationToken
 from .errors import NodeError
 from .runstats import (SAMPLE_MS, NodeRun, ProcessSampler, RunHistory,
@@ -143,6 +145,8 @@ class SourceCheck:
     changed: list[str] = field(default_factory=list)
     #: those of them whose files are the same, and only the date is not
     dated: list[str] = field(default_factory=list)
+    #: those of them where nothing says so: they are run to be sure
+    unsure: list[str] = field(default_factory=list)
     #: (node id, path) for a file that is not there; the last result stands
     missing: list[tuple[str, str]] = field(default_factory=list)
     #: records for results saved before nodes kept one, to go on with
@@ -230,11 +234,13 @@ class _FileCheck:
             except Exception:
                 # Could not tell. Running it again is the safe answer, and
                 # the node itself will say what is wrong with the file.
-                state, missing, dated = sources.CHANGED, [], False
-            if state == sources.CHANGED:
+                state, missing, dated = sources.UNSURE, [], False
+            if state in (sources.CHANGED, sources.UNSURE):
                 found.changed.append(node_id)
                 if dated:
                     found.dated.append(node_id)
+                if state == sources.UNSURE:
+                    found.unsure.append(node_id)
             else:
                 found.missing.extend((node_id, path) for path in missing)
         with self._lock:
@@ -383,6 +389,54 @@ def _read_only_view(value, _nested: bool = False):
         except (ValueError, AttributeError, TypeError):
             return value
     return value
+
+
+class NoValue(Exception):
+    """A node is down as having a result, and there is none to be had."""
+
+
+class Prepared(NamedTuple):
+    """What a node is given to run on: see `prepare`."""
+    #: its settings, every `${name}` filled in
+    params: dict
+    #: what those names stood for, for the ones in its code
+    variables: dict
+    #: {port: a guarded view of what is wired to it, or None}
+    inputs: dict
+    #: {port: (the node it came from, its port there, the value itself)}
+    sources: dict
+
+
+def prepare(graph: Graph, node_id: str, cache: OutputCache) -> Prepared:
+    """Get a node's settings and inputs together, from the results in `cache`.
+
+    The one place that is done, for a run and for a check of what an update
+    changed (engine.check): prepared in two ways, a step could come out
+    different for no other reason. `cache` needs nothing but `outputs_for`.
+
+    The `${name}` substitution happens here because this is the one place a
+    node's params are handed to a worker: below this line nothing knows a
+    variable was ever involved, which is what keeps the node contract
+    unchanged. Raises VariableError for a name that cannot be filled in, and
+    NoValue when what is above can no longer be read: run on nothing, a total
+    would leave it out and show green.
+    """
+    node = graph.nodes[node_id]
+    params, variables = varsubst.resolve(graph, node_id, cache)
+    inputs: dict = {}
+    came_from: dict = {}
+    for port in node.spec.inputs:
+        conn = graph.input_connection(node_id, port.name)
+        if conn is None:
+            inputs[port.name] = None
+            continue
+        held = cache.outputs_for(conn.src_node)
+        if conn.src_port not in held:
+            raise NoValue(conn.src_node)
+        value = held[conn.src_port]
+        inputs[port.name] = _read_only_view(value)
+        came_from[port.name] = (conn.src_node, conn.src_port, value)
+    return Prepared(params, variables, inputs, came_from)
 
 
 def _frame_token(value) -> tuple:
@@ -996,6 +1050,7 @@ class ExecutionEngine(QObject):
 
         graph.events.dirty_changed.connect(self._on_dirty_changed)
         graph.events.dirtied_again.connect(self._on_dirtied_again)
+        graph.events.frozen_changed.connect(self._on_frozen_changed)
         graph.events.drop_output_changed.connect(self._on_drop_output_changed)
         graph.events.node_removed.connect(self._on_node_removed)
         graph.events.disconnected.connect(self._on_disconnected)
@@ -1157,6 +1212,68 @@ class ExecutionEngine(QObject):
             for nid in pinned:
                 self.graph.mark_behind(nid)
         self._put_behind([nid for nid in node_ids if nid not in pinned], flags)
+
+    def adopt(self, node_ids: Iterable[str]) -> list[str]:
+        """These results from before an update (`OutputCache.before`) were
+        worked out again and came out the same: count them as current, and
+        return the ones that are now.
+
+        Only one whose whole way up is up to date, and still as the file had
+        it: what was compared was the file. Anything above that has run since
+        may have read newer data, so the step below it runs again as well. So
+        does what is below one that has been frozen on an old figure since:
+        the check gave it the new one. And one that lacks an output its step
+        has by now: whoever is wired to that would wait for it for good.
+        One that dropped its output has nothing to go by but what is above it
+        and, as on opening, the word of all that read it (settled_on_open).
+        They can't speak for what an updated step writes, only for what it
+        hands on: that one runs again.
+
+        From here on this flograph and this edition of the step stand for the
+        result, as if they had given it. "was" keeps the fingerprint it had,
+        and the ones before that: the results below it that are not the same
+        were saved with one of those in theirs, and go by it still.
+        """
+        if self.active:
+            return []
+        graph, cache, nodes = self.graph, self.cache, self.graph.nodes
+        same = {nid for nid in node_ids if nid in cache.before
+                and {port.name for port in nodes[nid].spec.outputs}.issubset(
+                    cache.get(nid).ports())}
+        as_saved = {nid for nid, node in nodes.items()
+                    if cache.as_opened(nid) and (not node.dirty or (
+                        node.frozen and cache.has(nid)
+                        and nid not in cache.behind))}
+        good, adopted = set(as_saved), []
+        for nid in graph.topo_order():
+            node = nodes[nid]
+            if (nid in as_saved or node.status is NodeStatus.ERROR
+                    or not good.issuperset(graph.predecessors(nid))):
+                continue
+            if nid in same:
+                adopted.append(nid)
+                good.add(nid)
+            elif (node.drop_output and nid in cache.unkept
+                    and nid not in cache.behind and not uses_env(node)
+                    and not (hands_on(node) and cache.unkept[nid].get("step")
+                             != node.spec.version)):
+                good.add(nid)
+        for nid in adopted:
+            entry = cache.get(nid)
+            entry.made = {**_made_here(nodes[nid]), "was": [
+                *entry.made.get("was", ()),
+                [entry.made.get("flograph", ""),
+                 _unmarked(cache.before.pop(nid))]]}
+            graph.mark_clean(nid)
+        for nid in settled_on_open(graph, as_saved.union(adopted),
+                                   cache.behind | cache.before.keys()):
+            if (nid in good and nid not in as_saved
+                    and not as_saved.issuperset(readers(graph, nid))):
+                cache.unkept[nid] = _made_here(nodes[nid])
+                graph.mark_clean(nid)
+                graph.set_status(nid, NodeStatus.DONE)
+                graph.set_released(nid, True)
+        return adopted
 
     def _begin(self, request: tuple, check: SourceCheck) -> None:
         """Build the plan and start it, or join the run in flight."""
@@ -1329,7 +1446,7 @@ class ExecutionEngine(QObject):
                     continue
                 seen.add(above)
                 node, entry = nodes[above], self.cache.get(above)
-                if (node.dirty and entry is not None and not entry.stale
+                if (node.dirty and self.cache.has(above) and not entry.stale
                         and flags.active(above) and not node.bypassed):
                     if not (node.frozen or flags.manual(above)):
                         flags.held.add(above)
@@ -1420,6 +1537,12 @@ class ExecutionEngine(QObject):
                         or nid in self.cache.behind
                         or not _same_every_time(node)):
                     moving.add(nid)
+                elif (follows and flags.active(nid) and not flags.manual(nid)
+                        and not self.cache.has(nid)):
+                    # Nor does one that this run has no need of. But where it
+                    # keeps no result, what is below it may count as current,
+                    # and was made from the older one.
+                    moving.add(nid)
             elif follows:
                 late.append(nid)
                 serves = (node.frozen
@@ -1504,9 +1627,8 @@ class ExecutionEngine(QObject):
                     and not any(True for _ in self.graph.predecessors(nid))):
                 # a database or a web address: nothing can say whether it has
                 # changed, so when it was read is the one thing to tell
-                entry = self.cache.get(nid)
-                if entry is not None:
-                    read_at.append(entry.timestamp)
+                if self.cache.has(nid):
+                    read_at.append(self.cache.get(nid).timestamp)
         why.last_read = min(read_at) if read_at else None
         return why
 
@@ -1740,11 +1862,17 @@ class ExecutionEngine(QObject):
         """
         # none, if it was dealt with already or the node has run again since
         old = {nid for nid in self.graph.nodes if self.graph.nodes[nid].dirty}
+        only_shown = set(self.cache.before)
         gone = [nid for nid in self.cache.lose(node_id)
                 if nid in self.graph.nodes]
-        self.cache.behind.update(old.intersection(gone))
+        self.cache.behind.update(old.intersection(gone) - only_shown)
         for nid in gone:
+            if (nid in only_shown
+                    and self.graph.nodes[nid].status is NodeStatus.DONE):
+                self._put_to_rest(nid)
             self.cache_load_failed.emit(nid)
+        # one from before an update was never going to be handed to anybody
+        gone = [nid for nid in gone if nid not in only_shown]
         # one that is running has its replacement on the way
         gone = [nid for nid in gone if nid not in self._running]
         for nid in gone:
@@ -2007,8 +2135,8 @@ class ExecutionEngine(QObject):
         a result keeps the done light, which is drawn hollow while the node
         is out of date. Grey says there is nothing to see."""
         self.graph.set_status(
-            node_id, NodeStatus.DONE if self.cache.has(node_id)
-            else NodeStatus.IDLE)
+            node_id, NodeStatus.IDLE if self.cache.get(node_id) is None
+            else NodeStatus.DONE)
 
     def _on_frame_changed(self, _frame) -> None:
         self._flags_moved = True
@@ -2391,36 +2519,23 @@ class ExecutionEngine(QObject):
     def _start_node(self, node_id: str) -> Optional[str]:
         """Dispatch a node, or return why it could not be dispatched.
 
-        The `${name}` substitution happens here because this is the one
-        place a node's params are handed to a worker — below this line
-        nothing knows a variable was ever involved, which is what keeps the
-        node contract unchanged. It runs before any state is registered, so
-        a refusal leaves nothing half-started behind.
+        `prepare` comes before any state is registered, so a refusal leaves
+        nothing half-started behind.
         """
         node = self.graph.nodes[node_id]
         try:
-            params, variables = varsubst.resolve(self.graph, node_id, self.cache)
+            params, variables, inputs, came_from = prepare(
+                self.graph, node_id, self.cache)
         except VariableError as exc:
             return f"not configured: {exc}"
+        except NoValue:
+            return "upstream result could not be read"
         inflight = _InFlight(node_id=node_id, changes=node.changes)
-        inputs = {}
-        for port in node.spec.inputs:
-            conn = self.graph.input_connection(node_id, port.name)
-            if conn is None:
-                inputs[port.name] = None
-                continue
-            held = self.cache.outputs_for(conn.src_node)
-            if conn.src_port not in held:
-                # Down as having a result, and there is none to be had. Run
-                # on nothing, a total would leave it out and show green.
-                return "upstream result could not be read"
-            value = held[conn.src_port]
-            guarded = _read_only_view(value)
-            inputs[port.name] = guarded
+        for name, (src_node, src_port, value) in came_from.items():
+            guarded = inputs[name]
             if guarded is not value:
                 inflight.handed_in[id(guarded)] = (
-                    conn.src_node, conn.src_port,
-                    _input_token(guarded, value))
+                    src_node, src_port, _input_token(guarded, value))
 
         if node.type_id == "flograph.io.table":
             inflight.wired_columns = len(getattr(
@@ -2854,8 +2969,8 @@ class ExecutionEngine(QObject):
         run.wall_time = (wall_time if wall_time is not None
                          else max(0.0, time.perf_counter()
                                   - self._run_started - run.started))
-        entry = self.cache.get(node_id)
-        if entry is not None:
+        if self.cache.has(node_id):
+            entry = self.cache.get(node_id)
             run.output_bytes = entry.memory_bytes
             first = next(iter(entry.outputs), None)
             if first is not None:
@@ -2927,7 +3042,17 @@ class ExecutionEngine(QObject):
         is marked released so the canvas can say so, and build_plan brings
         it back when a run needs the value again."""
         node = self.graph.nodes.get(node_id)
-        if node is None or not node.drop_output or not self.cache.has(node_id):
+        if node is None or not node.drop_output:
+            return
+        if node_id in self.cache.before:
+            # Nobody was going to read that one, so it can go now. The node
+            # has not run, and says so.
+            self.cache.evict(node_id)
+            if node.status is NodeStatus.DONE:
+                self._put_to_rest(node_id)
+            self.output_released.emit(node_id)
+            return
+        if not self.cache.has(node_id):
             return
         self._let_go(node_id)
         self.graph.set_released(node_id, True)
@@ -2968,6 +3093,13 @@ class ExecutionEngine(QObject):
             if self._keep_results:
                 return      # until its replacement arrives: see _refreshing
             self.cache.evict(node_id)
+
+    def _on_frozen_changed(self, node_id: str, frozen: bool) -> None:
+        """A freeze keeps the figure on show and has runs work from it. One
+        from before an update as well, which they would not do otherwise: from
+        here on that is a last result like any other, and out of date."""
+        if frozen and self.cache.before.pop(node_id, None) is not None:
+            self.cache.behind.add(node_id)
 
     def _on_dirtied_again(self, node_id: str) -> None:
         """An edit reached a node that was out of date already.

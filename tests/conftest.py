@@ -25,7 +25,7 @@ from pathlib import Path
 
 import pytest
 import shiboken6
-from PySide6 import QtGui
+from PySide6 import QtCore, QtGui
 from PySide6.QtCore import QCoreApplication, QEvent, QSettings
 
 
@@ -49,14 +49,27 @@ class _UndoStack(QtGui.QUndoStack):
 QtGui.QUndoStack = _UndoStack
 
 # Also before any window exists: every QSettings the suite opens lands in a
-# throwaway folder, one per worker, never in the developer's real
-# flograph.conf. Most tests patch mainwindow.QSettings themselves. The ones
-# that forgot — test_project_lifecycle's saves, for one — were writing their
-# pytest tmp paths into the real recent-files list on every run, and the
-# start screen then offered those as the user's own recent work.
+# throwaway folder, one per worker, never in the developer's real settings.
+# Most tests patch mainwindow.QSettings themselves. The ones that forgot —
+# test_project_lifecycle's saves, for one — were writing their pytest tmp
+# paths into the real recent-files list on every run, and the start screen
+# then offered those as the user's own recent work. The class is swapped
+# because QSettings.setPath, which did this before, moves a file: on Windows
+# the settings are in the registry and stayed the real ones.
 _SETTINGS_DIR = tempfile.mkdtemp(prefix="flograph-test-settings-")
-for _format in (QSettings.NativeFormat, QSettings.IniFormat):
-    QSettings.setPath(_format, QSettings.UserScope, _SETTINGS_DIR)
+
+
+class _Settings(QSettings):
+    def __init__(self, *args):
+        if any(isinstance(arg, QSettings.Format) for arg in args):
+            super().__init__(*args)     # a file the test named itself
+        else:
+            name = "-".join(str(arg) for arg in args) or "default"
+            super().__init__(os.path.join(_SETTINGS_DIR, name + ".ini"),
+                             QSettings.IniFormat)
+
+
+QtCore.QSettings = _Settings
 atexit.register(shutil.rmtree, _SETTINGS_DIR, ignore_errors=True)
 
 # Qt's offscreen platform finds no fonts at all on Windows: every glyph is a

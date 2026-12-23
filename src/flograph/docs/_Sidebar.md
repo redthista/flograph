@@ -4,6 +4,7 @@
   - [[The Canvas]]
   - [[Themes]]
   - [[Keyboard Shortcuts]]
+  - [[After an Update]]
 - **Building flows**
   - [[Nodes and the Library]]
   - [[The Table Spreadsheet]]

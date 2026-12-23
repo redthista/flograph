@@ -57,8 +57,10 @@ from typing import IO, Any, Iterable, Optional
 
 from flograph import dated, secrets, sources
 from flograph.core import container
+from flograph.core.corrections import since
 from flograph.core.graph import Graph
-from flograph.core.serialization import graph_to_dict
+from flograph.core.node import NodeInstance
+from flograph.core.serialization import FLOGRAPH_VERSION, graph_to_dict
 from flograph.core.varlinks import uses_env
 
 from .cache import CacheEntry, OutputCache, Stored
@@ -78,7 +80,8 @@ CACHE_SCHEMA = 3
 # additive, its absence is handled, and a bump would have made every older
 # flograph throw away the whole cache of a project this one had saved.
 # "blob_id" (see cache.Stored.stamp) joined it later on the same terms, and
-# so did "searched" (see KeepOut) and, beside "nodes", "reads" (plan_reads).
+# so did "searched" (see KeepOut), "made" (see plan_made) and, beside "nodes",
+# "reads" (plan_reads) and a "made" for the nodes that have no entry.
 SUPPORTED_SCHEMAS = (1, 2, 3)
 
 # zlib level 1, chosen by measurement over levels 6/9 and lzma: string-heavy
@@ -398,6 +401,7 @@ def _fingerprint_one(graph: Graph, node_id: str, resolved: bool,
         "upstream": sorted(memo[p] for p in parents),
         **_input_bindings(graph, node_id, memo),
         **_report_content(graph, node),
+        **_corrected(node),
         # only when set, so no existing hash moves: a bypassed node's cached
         # value is its input, not its result, and must never be served for
         # the real thing (or the other way round) across a reopen
@@ -425,6 +429,19 @@ def _input_bindings(graph: Graph, node_id: str,
         ambiguous |= len(graph.node(conn.src_node).spec.outputs) > 1
         bindings.append((port.name, conn.src_port, memo[conn.src_node]))
     return {"input_bindings": sorted(bindings)} if ambiguous and bindings else {}
+
+
+def _corrected(node: NodeInstance) -> dict:
+    """The corrections an edited copy of a built-in step has had since it was
+    copied. They are made in shared code as often as not, so they can reach
+    it, and nothing else would say so: its own code and version are as they
+    were. Empty for every other node, so their hashes are exactly what they
+    were."""
+    if not node.forked:
+        return {}
+    versions = [entry.version for entry in
+                since(node.type_id, node.spec.version, None)]
+    return {"corrected": versions} if versions else {}
 
 
 def _report_content(graph: Graph, node) -> dict:
@@ -498,6 +515,7 @@ def freeze_fingerprint(graph: Graph, node_id: str) -> str:
         "params": node.params,
         "upstream": sorted(upstream_fps),
         **_input_bindings(graph, node_id, memo),
+        **_corrected(node),
     }, sort_keys=True, default=str)
     return hashlib.sha256(payload.encode()).hexdigest()
 
@@ -720,21 +738,39 @@ def plan_cache_save(
     one a node waiting to be asked goes on serving. It goes in marked as what
     it is, and comes back the same way: on show, out of date, and first in
     line at the next Run.
+
+    One from before an update (`cache.before`) goes back as it came, under
+    the fingerprint it had: opening and saving a file must not wear it down,
+    and the flograph it is from still finds its own result again. But only
+    while all that is above it is as the file had it. A total next to a newer
+    source than it was made from would be taken for the total of that one, by
+    that flograph and by the check of what the update changed. So it goes in
+    like any other that is out of date.
     """
     plan: list[BlobPlan] = []
     memo: dict[str, str] = {}
     behind: set[str] = set()        # out of date, or made from what is
+    moved: set[str] = set()         # not as the file had it, or below that
     for node_id in graph.topo_order():
         node = graph.nodes[node_id]
+        above = graph.predecessors(node_id)
         mark = ""
         if not node.frozen:
             if node.dirty:
                 mark = _BEHIND
-            elif behind and not behind.isdisjoint(graph.predecessors(node_id)):
+            elif not behind.isdisjoint(above):
                 mark = _FROM_BEHIND
         if mark:
             behind.add(node_id)
         entry = cache.get(node_id)
+        if not cache.as_opened(node_id):
+            moved.add(node_id)      # it has run
+        elif node.frozen and entry is not None:
+            pass                    # it hands on what it had, whatever is above
+        elif not moved.isdisjoint(above) or (
+                node.dirty and cache.has(node_id)
+                and node_id not in cache.behind):
+            moved.add(node_id)      # its result has gone out of date since
         if entry is None:
             continue
         if uses_env(node):
@@ -749,10 +785,37 @@ def plan_cache_save(
             # The answer to a question that has since changed, still on show
             # until its re-run lands. The fingerprint is the *new* question's.
             continue
+        as_it_came = (None if node_id in moved
+                      else cache.before.get(node_id))
         plan.append((node_id, entry,
-                     mark + node_fingerprint(graph, node_id, memo),
+                     as_it_came
+                     or mark + node_fingerprint(graph, node_id, memo),
                      _link_of(graph, node_id, entry)))
     return plan
+
+
+def _made_here(node: NodeInstance) -> dict[str, str]:
+    """What a result this node gives now is down as made by."""
+    return {"flograph": FLOGRAPH_VERSION,
+            **({"step": node.spec.version} if node.spec.version else {})}
+
+
+def plan_made(graph: Graph, cache: OutputCache,
+              plan: list[BlobPlan]) -> dict[str, dict[str, str]]:
+    """Which flograph, and which edition of the step, worked each planned
+    result out (CacheEntry.made), and last ran the nodes that have none
+    (OutputCache.unkept), where that is not what the project says anyway.
+
+    Said for each result and not once for the file: a flow opened after an
+    update, run in part and saved holds results from both.
+    """
+    made = {node_id: said for node_id, said in cache.unkept.items()
+            if node_id in graph.nodes
+            and said != _made_here(graph.nodes[node_id])}
+    for node_id, entry, *_ in plan:
+        made[node_id] = (entry.made if entry.made is not None
+                         else _made_here(graph.nodes[node_id]))
+    return made
 
 
 def plan_behind(graph: Graph, cache: OutputCache) -> list[str]:
@@ -794,7 +857,8 @@ def write_cache_plan(project_path: str | Path,
                      progress: Any = None,
                      compress: bool = True,
                      reads: "dict[str, dict] | None" = None,
-                     behind: "Iterable[str]" = ()) -> int:
+                     behind: "Iterable[str]" = (),
+                     made: "dict[str, dict] | None" = None) -> int:
     """The expensive half: pickle every planned blob out and write the
     manifest. Returns how many entries were recorded.
 
@@ -942,7 +1006,7 @@ def write_cache_plan(project_path: str | Path,
     manifest_path = cache_dir / "manifest.json"
     tmp_manifest = cache_dir / "manifest.json.tmp"
     tmp_manifest.write_text(
-        json.dumps(_manifest(manifest, reads, behind), indent=2))
+        json.dumps(_manifest(manifest, reads, behind, made), indent=2))
     os.replace(tmp_manifest, manifest_path)
     for stale in cache_dir.glob("*.pkl"):
         if stale.name not in keep_files:
@@ -955,16 +1019,31 @@ def write_cache_plan(project_path: str | Path,
 
 
 def _manifest(nodes: dict[str, Any], reads: "dict[str, dict] | None",
-              behind: "Iterable[str]" = ()) -> dict:
+              behind: "Iterable[str]" = (),
+              made: "dict[str, dict] | None" = None) -> dict:
     """The manifest as written. `reads` is a key of its own, which a version
     from before it simply does not look at. So is `behind`: the nodes that
     were out of date and have no entry here to say so, or a frozen one, whose
-    entry an older flograph must still take."""
+    entry an older flograph must still take. `made` goes in with each entry,
+    and for a node without one beside them (plan_made)."""
     unsaid = [node_id for node_id in behind if not str(
         nodes.get(node_id, {}).get("fingerprint", "")).startswith(_BEHIND)]
+    unkept = {node_id: said for node_id, said in (made or {}).items()
+              if node_id not in nodes}
+    if made:
+        nodes = {node_id: {**meta, "made": made[node_id]}
+                 for node_id, meta in nodes.items()}
     return {"cache_schema": CACHE_SCHEMA, "nodes": nodes,
             **({"reads": reads} if reads else {}),
-            **({"behind": unsaid} if unsaid else {})}
+            **({"behind": unsaid} if unsaid else {}),
+            **({"made": unkept} if unkept else {})}
+
+
+def _said_behind(manifest: dict) -> set[str]:
+    """The steps without a result here that were out of date at the save."""
+    ids = manifest.get("behind")
+    return ({n for n in ids if isinstance(n, str)}
+            if isinstance(ids, list) else set())
 
 
 def _read_manifest(project_path: str | Path) -> "tuple[dict | None, bool]":
@@ -995,10 +1074,12 @@ def save_cache(graph: Graph, cache: OutputCache, project_path: str | Path,
     The form tests and headless tools use; the GUI splits the two halves so
     the expensive one runs off the UI thread with progress to show for it.
     Returns the number of entries recorded."""
-    return write_cache_plan(project_path, plan_cache_save(graph, cache),
+    plan = plan_cache_save(graph, cache)
+    return write_cache_plan(project_path, plan,
                             progress=progress, compress=compress,
                             reads=plan_reads(graph, cache),
-                            behind=plan_behind(graph, cache))
+                            behind=plan_behind(graph, cache),
+                            made=plan_made(graph, cache, plan))
 
 
 def saved_reads(project_path: str | Path) -> dict[str, dict]:
@@ -1010,6 +1091,88 @@ def saved_reads(project_path: str | Path) -> dict[str, dict]:
         return {}
     return {node_id: record for node_id, record in reads.items()
             if sources.is_record(record)}
+
+
+def _saved_by(project_path: str | Path,
+              ) -> tuple[Optional[str], dict[str, Optional[str]]]:
+    """`(the flograph that saved a project, {node id: the edition of its
+    step})`, as far as the file says: None for what it does not. Never
+    raises."""
+    try:
+        if container.is_bundle(project_path):
+            with container.BundleReader(project_path) as reader:
+                text = reader.read_text(container.PROJECT_MEMBER)
+        else:
+            text = Path(project_path).read_text(encoding="utf-8")
+        data = json.loads(text)
+        flograph = data.get("flograph_version")
+        steps = {node["id"]: node.get("version")
+                 for node in data["graph"]["nodes"]}
+    except Exception:
+        return None, {}
+    return (flograph if isinstance(flograph, str) else None), {
+        node_id: step if isinstance(step, str) and step else None
+        for node_id, step in steps.items()}
+
+
+def _saved(project_path: str | Path) -> tuple[dict, dict[str, dict[str, Any]]]:
+    """`(the manifest of a project's file, saved_made of it)`. {} for one
+    that is not there, or that can't be read. Never raises."""
+    manifest = _read_manifest(project_path)[0] or {}
+    if manifest.get("cache_schema") not in SUPPORTED_SCHEMAS:
+        manifest = {}
+    flograph, steps = _saved_by(project_path)
+    made = {node_id: {**({"flograph": flograph} if flograph else {}),
+                      **({"step": step} if step else {})}
+            for node_id, step in steps.items()}
+    unkept, nodes = manifest.get("made"), manifest.get("nodes", {})
+    said = dict(unkept) if isinstance(unkept, dict) else {}
+    said.update((node_id, meta.get("made"))
+                for node_id, meta in nodes.items() if isinstance(meta, dict))
+    for node_id, each in said.items():
+        if isinstance(each, dict):
+            good = {key: value for key, value in each.items()
+                    if (_is_history if key == "was" else _is_text)(value)}
+            if good or not each:        # {}: nobody knew, and still doesn't
+                made[node_id] = good
+    return manifest, made
+
+
+def _is_text(value: Any) -> bool:
+    return isinstance(value, str)
+
+
+def _is_history(value: Any) -> bool:
+    """Whether this is a "was", as CacheEntry.made has it."""
+    return isinstance(value, list) and bool(value) and all(
+        isinstance(each, list) and len(each) == 2 and all(map(_is_text, each))
+        for each in value)
+
+
+def saved_made(project_path: str | Path) -> dict[str, dict[str, Any]]:
+    """`{node id: which flograph and which edition of the step last worked it
+    out}`, as in CacheEntry.made, for every step of a project, with a result
+    in the file or without. Never raises.
+
+    What a file from before 0.1.32 does not say of each is taken from the
+    project itself: the flograph that saved it. The edition of the step is
+    not in there either, and then there is no "step".
+    """
+    return _saved(project_path)[1]
+
+
+def saved_results(project_path: str | Path) -> dict[str, dict[str, Any]]:
+    """`{node id: its manifest entry}` for every result in a project's file,
+    current or not, each with a "made" (saved_made). {} for a project without
+    any. Never raises.
+    """
+    return _results(*_saved(project_path))
+
+
+def _results(manifest: dict, made: dict) -> dict[str, dict[str, Any]]:
+    return {node_id: {**meta, "made": made.get(node_id, {})}
+            for node_id, meta in manifest.get("nodes", {}).items()
+            if isinstance(meta, dict)}
 
 
 def reads_behind(graph: Graph, reads: dict[str, dict],
@@ -1057,10 +1220,15 @@ def resolve_entries(
     if (manifest is None
             or manifest.get("cache_schema") not in SUPPORTED_SCHEMAS):
         return []
+    return _current(graph, manifest.get("nodes", {}))
 
+
+def _current(graph: Graph, found: dict[str, Any],
+             ) -> list[tuple[str, dict[str, Any]]]:
+    """Those of a file's entries that `resolve_entries` returns."""
     memo: dict[str, str] = {}
     entries = []
-    for node_id, meta in manifest.get("nodes", {}).items():
+    for node_id, meta in found.items():
         if node_id not in graph.nodes or not isinstance(meta, dict):
             continue
         try:
@@ -1073,6 +1241,39 @@ def resolve_entries(
         entries.append((node_id, {**meta, "behind": True}
                         if saved.startswith(_BEHIND) else meta))
     return entries
+
+
+def _from_before_update(graph: Graph, saved: dict[str, dict[str, Any]],
+                        current: "Iterable[str]") -> dict[str, str]:
+    """`{node id: the fingerprint in the file}` for the results an update
+    left behind (`OutputCache.before`): not among the `current` ones, and made
+    by another flograph or by another edition of the step.
+
+    What hangs below one of those is one as well, whoever made it: a new
+    version of a node pack raises only its own steps. Not a result that was
+    out of date already when it was saved, or that was made by just this
+    flograph: something else changed, and it goes as it always has.
+    """
+    before: dict[str, str] = {}
+    fed_by: set[str] = set()        # those, and what keeps no result below one
+    current = set(current)
+    for node_id in graph.topo_order():
+        if node_id in current:
+            continue
+        below = not fed_by.isdisjoint(graph.predecessors(node_id))
+        meta = saved.get(node_id)
+        if meta is not None:
+            fingerprint = str(meta.get("fingerprint"))
+            made, here = meta["made"], _made_here(graph.nodes[node_id])
+            if fingerprint.startswith(_BEHIND) or not (
+                    below or made.get("flograph") != here["flograph"]
+                    or made.get("step", here.get("step")) != here.get("step")):
+                continue
+            before[node_id] = fingerprint
+        elif not below:
+            continue
+        fed_by.add(node_id)
+    return before
 
 
 @dataclass
@@ -1381,7 +1582,8 @@ def _with_sources(metas: dict[str, dict], wanted: "Iterable[str]") -> set[str]:
 
 def register_cache(graph: Graph, cache: OutputCache,
                    project_path: str | Path,
-                   only: "Iterable[str] | None" = None) -> list[str]:
+                   only: "Iterable[str] | None" = None,
+                   before_update: bool = False) -> list[str]:
     """Register every still-valid cache entry *without loading anything*.
 
     The counterpart to load_cache, and what opening a project should do. It
@@ -1400,6 +1602,12 @@ def register_cache(graph: Graph, cache: OutputCache,
     A result that was out of date when it was saved is registered as well, and
     its node goes into `cache.behind`: whoever marks the others as done must
     leave that one marked out of date.
+
+    With `before_update` so is one that an update has left behind, and its
+    node goes into `cache.before`. That is for the window, which has a card
+    to show it on; it would otherwise be blank, and the next save would throw
+    the old figure away before anybody could compare it with the new one
+    (flograph issue #156). To be left marked out of date in the same way.
     """
     cache.set_loader(load_stored)
     project = str(project_path)
@@ -1407,8 +1615,18 @@ def register_cache(graph: Graph, cache: OutputCache,
     registered_ids: set[str] = set()
     source = open_cache_source(project_path)
     try:
-        entries = resolve_entries(graph, project_path)
-        metas = dict(entries)
+        manifest, made = _saved(project_path)
+        saved = _results(manifest, made)
+        entries = _current(graph, saved)
+        metas = current = dict(entries)
+        before = (_from_before_update(graph, saved, current)
+                  if before_update else {})
+        if before:
+            # in the order of the file, where what is only another name for
+            # a result comes after it
+            entries = [(n, metas.get(n, meta)) for n, meta in saved.items()
+                       if n in metas or n in before]
+            metas = dict(entries)
         if only is not None:
             kept = _with_sources(metas, only)
             entries = [(n, meta) for n, meta in entries if n in kept]
@@ -1437,6 +1655,7 @@ def register_cache(graph: Graph, cache: OutputCache,
                     alias_of=alias["node"], alias_port=alias.get("port"),
                     column_names=_columns_from(meta),
                     timestamp=meta.get("timestamp"),
+                    made=meta["made"], before=before.get(node_id),
                 )
             else:
                 cache.register_spilled(
@@ -1446,6 +1665,7 @@ def register_cache(graph: Graph, cache: OutputCache,
                     column_names=_columns_from(meta),
                     blob_id=meta.get("blob_id"),
                     timestamp=meta.get("timestamp"),
+                    made=meta["made"], before=before.get(node_id),
                 )
             registered.append(node_id)
             registered_ids.add(node_id)
@@ -1453,9 +1673,14 @@ def register_cache(graph: Graph, cache: OutputCache,
                 cache.behind.add(node_id)
     finally:
         source.close()
-    unsaid = (_read_manifest(project_path)[0] or {}).get("behind")
-    if isinstance(unsaid, list):
-        cache.behind.update(n for n in unsaid if n in graph.nodes)
+    # One that was out of date, and that an update has left behind since, does
+    # not come back. That it was is still to be said by the next save.
+    cache.behind.update(
+        n for n, meta in saved.items() if n in graph.nodes and n not in current
+        and str(meta.get("fingerprint")).startswith(_BEHIND))
+    cache.behind |= _said_behind(manifest) & graph.nodes.keys()
+    cache.unkept.update((n, made[n]) for n in graph.nodes
+                        if n in made and n not in registered_ids)
     # For every node, not only the ones with a value to show: one with Drop
     # Output on comes back as clean on its readers' word (settled_on_open).
     # A record for a node that comes back dirty does nothing; its next run
@@ -1536,6 +1761,7 @@ class ProjectSavePlan:
     runs: dict
     reads: dict = field(default_factory=dict)
     behind: list = field(default_factory=list)
+    made: dict = field(default_factory=dict)
     keep_out: "KeepOut" = field(default_factory=lambda: KeepOut(), repr=False)
 
 
@@ -1559,9 +1785,11 @@ def plan_project_save(graph: Graph, cache: OutputCache,
     if history is not None:
         runs = {"runs": [keep_out.clean_run(r.to_dict())
                          for r in reversed(history.all())]}
-    return ProjectSavePlan(graph_to_dict(graph), plan_cache_save(graph, cache),
-                           runs, copy.deepcopy(plan_reads(graph, cache)),
-                           plan_behind(graph, cache), keep_out)
+    blobs = plan_cache_save(graph, cache)
+    return ProjectSavePlan(graph_to_dict(graph), blobs, runs,
+                           copy.deepcopy(plan_reads(graph, cache)),
+                           plan_behind(graph, cache),
+                           plan_made(graph, cache, blobs), keep_out)
 
 
 def write_project(project_path: str | Path, plan: ProjectSavePlan, *,
@@ -1615,7 +1843,7 @@ def write_project(project_path: str | Path, plan: ProjectSavePlan, *,
                 writer, plan.blobs, files, compress, tick, skipped,
                 plan.keep_out, rescued)
             writer.write_manifest(
-                _manifest(manifest, plan.reads, plan.behind))
+                _manifest(manifest, plan.reads, plan.behind, plan.made))
             writer.write_runs(plan.runs)
             # Close what was copied from *before* BundleWriter.__exit__ does
             # its os.replace: on Windows, replacing a file another handle still

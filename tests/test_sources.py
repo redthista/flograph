@@ -13,7 +13,7 @@ import pytest
 from flograph import folders, sources
 from flograph.core import Graph, NodeInstance, NodeStatus, parse_spec
 from flograph.engine import ExecutionEngine
-from flograph.sources import CHANGED, MISSING, SAME, Reading
+from flograph.sources import CHANGED, MISSING, SAME, UNSURE, Reading
 
 
 def node_of(run, params="", inputs="", type_id="user.step", **values):
@@ -486,13 +486,13 @@ class TestResultsSavedBefore:
     def test_a_path_that_came_by_wire(self, registry, tmp_path):
         reader = registry.instantiate("flograph.io.read_csv_folder")
         now = time.time() + 60
-        assert sources.from_before(reader, now, wired=True)[0] == CHANGED
+        assert sources.from_before(reader, now, wired=True)[0] == UNSURE
         # whatever is left in the box
         (tmp_path / "a.csv").write_text("n\n1\n")
         reader = registry.instantiate("flograph.io.read_csv")
         reader.params["path"] = str(tmp_path / "a.csv")
         assert sources.from_before(reader, now)[0] == SAME
-        assert sources.from_before(reader, now, wired=True)[0] == CHANGED
+        assert sources.from_before(reader, now, wired=True)[0] == UNSURE
         # one that may do more than read is left alone
         own = node_of(READ, FILE, path=str(tmp_path / "a.csv"))
         assert sources.from_before(own, now, wired=True)[0] == SAME

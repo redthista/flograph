@@ -69,7 +69,7 @@ import json
 NODE = {
     "label": "Table",
     "category": "IO",
-    "version": "1.6",
+    "version": "1.7",
     "card": "grid",
     "inputs": [
         ("table", "dataframe", {"optional": True}),

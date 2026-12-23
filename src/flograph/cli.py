@@ -4,6 +4,7 @@
     flograph path/to/flow.flograph       open the GUI with that project loaded
     flograph run flow.flograph           run the flow to completion, no GUI
     flograph run flow.flograph --var region=North   ... with a Variables override
+    flograph check flow.flograph         what an update changes (see check_cli)
     flograph pack list|install|link|...  manage node packs (see pack_cli)
     flograph --version
 
@@ -52,6 +53,10 @@ def main(argv: list[str] | None = None) -> int:
     if args and args[0] == "run":
         from flograph.engine.headless import main as headless_main
         return headless_main(args[1:])
+
+    if args and args[0] == "check":
+        from flograph.check_cli import main as check_main
+        return check_main(args[1:])
 
     if args and args[0] == "pack":
         from flograph.pack_cli import main as pack_main

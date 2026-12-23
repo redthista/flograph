@@ -37,6 +37,7 @@ from flograph.core.reportlinks import (
 )
 from flograph.core import dotenv
 from flograph.core import serialization
+from flograph.core.corrections import number as version_number
 from flograph.core import user_nodes
 from flograph.engine import (
     CacheLoadSignals, CacheSaveRunnable, CacheSaveSignals, ExecutionEngine,
@@ -104,6 +105,7 @@ from . import toolbar as toolbar_style
 from . import update_check
 from . import win_frame
 from . import window_frame
+from .what_changed import CHECKING, WhatChanged
 
 MAX_RECENT = 8
 PASTE_OFFSET = 30.0
@@ -273,6 +275,7 @@ class MainWindow(QMainWindow):
         self._settings_dialog: Optional[SettingsDialog] = None
         self._stats_window: Optional[StatsWindow] = None
         self._docs_window: Optional[DocsWindow] = None
+        self.what_changed = WhatChanged(self)
         # Floating per-node Properties/Code windows, keyed by node id — one
         # per node, several nodes at once. See ui.node_window.
         self._node_windows: dict = {}
@@ -530,7 +533,7 @@ class MainWindow(QMainWindow):
         self.engine.history.clear()
         self._restore_view_state()
         if path:
-            self._restore_cache(path, quiet=True)
+            self._restore_cache(path, quiet=True, unsaved=True)
             for record in cache_persistence.load_run_history(path):
                 self.engine.history.add(record)
         self.undo_stack.resetClean()
@@ -1020,6 +1023,8 @@ class MainWindow(QMainWindow):
                                      self._show_node_packs)
         self.action_requirements = act("What This Flow &Needs…", None,
                                        self._show_requirements)
+        self.action_what_changed = act("What &Changed…", None,
+                                       self.what_changed.show)
         self.action_ai_settings = act("AI Assistant &Settings…", None,
                                       self._show_ai_settings)
         self.action_flo = act("&Flo Assistant", QKeySequence("Ctrl+Shift+A"),
@@ -1075,6 +1080,7 @@ class MainWindow(QMainWindow):
         tools_menu.addAction(self.action_weblibs)
         tools_menu.addAction(self.action_node_packs)
         tools_menu.addAction(self.action_requirements)
+        tools_menu.addAction(self.action_what_changed)
         tools_menu.addAction(self.action_flo)
         tools_menu.addAction(self.action_ai_settings)
         tools_menu.addAction(self.action_secrets)
@@ -1877,10 +1883,17 @@ class MainWindow(QMainWindow):
         if unread:
             notes.append(f"{self._node_names(self._down_the_canvas(unread))} "
                          "could not be read, so the last results were kept")
-        again = [n for n in changed if n in self._ran_this_run]
+        changed = [n for n in changed if n in self._ran_this_run]
+        again = [n for n in changed if n not in found.unsure]
         if again:
             notes.append("read again because its file had changed: "
                          + self._node_names(self._down_the_canvas(again)))
+        unsure = [n for n in changed if n in found.unsure]
+        if unsure:
+            # the names first: "run again" could be taken for an order
+            notes.append(f"{self._node_names(self._down_the_canvas(unsure))} "
+                         f"{'was' if len(unsure) == 1 else 'were'} run again, "
+                         f"to be sure")
         dated = [n for n in dated if n in self._ran_this_run]
         if dated:
             notes.append("run again because the date has changed: "
@@ -1894,7 +1907,8 @@ class MainWindow(QMainWindow):
         if node is None or node.spec.reads_report or not (
                 reads_file or not any(self.graph.predecessors(node_id))):
             return False
-        return any(self.graph.nodes[n].dirty and self.engine.cache.has(n)
+        return any(self.graph.nodes[n].dirty
+                   and self.engine.cache.get(n) is not None
                    for n in (node_id, *self.graph.downstream(node_id)))
 
     def _down_the_canvas(self, node_ids) -> list[str]:
@@ -6833,6 +6847,7 @@ class MainWindow(QMainWindow):
                 event.ignore()
                 return
             self._save_window_state()
+            self.what_changed.forget(wait=True)
             # A Watch Folder may be noting down, on a thread of its own, which
             # files the last run used. Lost, they would be handed over again.
             sources.settle(timeout=self._NOTES_CLOSE_TIMEOUT_S)
@@ -7061,6 +7076,7 @@ class MainWindow(QMainWindow):
         else:
             self.show_status(f"Opened {path}", 4000)
         self._restore_cache(path, quiet=bool(broken or dropped))
+        self.what_changed.opened(path, quiet=bool(broken or dropped))
         # The statistics window opens on this project's saved runs rather
         # than whatever the previous session had in memory.
         self.engine.history.clear()
@@ -7105,7 +7121,8 @@ class MainWindow(QMainWindow):
         return True
 
     @perf.timed('open: restore cache')
-    def _restore_cache(self, path: str, quiet: bool = False) -> None:
+    def _restore_cache(self, path: str, quiet: bool = False,
+                       unsaved: bool = False) -> None:
         """Register the just-opened project's cached results without reading
         any of them.
 
@@ -7125,22 +7142,31 @@ class MainWindow(QMainWindow):
         looking the way it was left rather than as placeholders waiting for
         a re-run. Only card-visible values load — not the bulk intermediates,
         which is what keeps this from being the 4 GB open it used to be.
+
+        Results an update has left behind come back too, to be looked at and
+        no more: marked out of date, and run again like any other step that is
+        (OutputCache.before). Not when what is shown is an `unsaved` version
+        of the file: a result may then be missing because its step was
+        edited, and the update would get the blame.
         """
         self._finish_warm_watch()       # drop any watch from a prior open
+        before = self.engine.cache.before
         registered = cache_persistence.register_cache(
-            self.graph, self.engine.cache, path)
-        report = cache_persistence.restore_report(self.graph, path, registered)
+            self.graph, self.engine.cache, path, before_update=not unsaved)
+        report = cache_persistence.restore_report(
+            self.graph, path, [n for n in registered if n not in before])
         if not registered:
             if (report.cached or report.unreadable) and not quiet:
                 self.show_status(
                     self._restore_summary(path, registered, report), 8000)
             return
         behind = self.engine.cache.behind.union(
-            cache_persistence.stale_frozen(self.graph))
+            before, cache_persistence.stale_frozen(self.graph))
         for node_id in registered:
             # One that was out of date when it was saved still is, and so is
-            # a frozen one on an older result. Done all the same: its light
-            # says it has something to show, and that it is not today's.
+            # a frozen one on an older result, and one from before an update.
+            # Done all the same: its light says it has something to show, and
+            # that it is not today's.
             if node_id not in behind:
                 self.graph.mark_clean(node_id)
             self.graph.set_status(node_id, NodeStatus.DONE)
@@ -7171,22 +7197,67 @@ class MainWindow(QMainWindow):
                          report: "cache_persistence.RestoreReport") -> str:
         """The 'Opened…' line, and what the cache could not give back.
 
+        What is out of date comes first, and the name of the file without its
+        folders: the line is cut off at its end when the window is narrow.
+
         Out-of-date results are named by where they start — the topmost of
         them is where the flow, or the script behind a node, changed. Silent
         was how a flow losing most of its cache to an upgrade came to look
         like a cache bug (issue 8)."""
-        line = f"Opened {path} — {len(restored)} node(s) restored from cache"
-        behind = sum(self.graph.nodes[n].dirty
-                     and not self.graph.nodes[n].frozen for n in restored)
-        if behind:
-            line += f", {behind} of them already out of date"
+        cache = self.engine.cache
+        said = []
         if report.unreadable:
-            return (line + " · the saved results couldn't be read (damaged, "
-                    "or saved by a newer flograph)")
-        if report.stale:
-            line += (f" · {len(report.stale)} out of date and will re-run, "
-                     f"starting at {self._node_names(report.starts)}")
-        return line
+            said.append("the saved results couldn't be read (damaged, or "
+                        "saved by a newer flograph)")
+        if cache.before:
+            here = version_number(serialization.FLOGRAPH_VERSION)
+            newer = any(
+                version_number(cache.get(n).made.get("flograph")) > here
+                for n in cache.before)
+            said.append(f"{len(cache.before)} "
+                        f"{'result is' if len(cache.before) == 1 else 'results are'}"
+                        f" from {'a newer flograph' if newer else 'before the update'}"
+                        + (f", {CHECKING}"
+                           if self.what_changed.wanted(path) else ""))
+        back = [n for n in restored if n not in cache.before]
+        behind = sum(self.graph.nodes[n].dirty
+                     and not self.graph.nodes[n].frozen for n in back)
+        if behind:
+            said.append(f"{behind} already out of date")
+        stale = [n for n in report.stale if n not in cache.before]
+        if stale:
+            starts = [n for n in report.starts if n in stale]
+            said.append(f"{len(stale)} out of date and will re-run"
+                        + (f", starting at {self._node_names(starts)}"
+                           if starts else ""))
+        if back or not cache.before:
+            said.append(f"{len(back)} node(s) restored from cache")
+        return f"Opened {Path(path).stem}: {' · '.join(said)}"
+
+    def adopt_checked(self, ids) -> list[str]:
+        """The check of what an update changed found these results the same:
+        they are current again, and nothing has to run for them. Returns the
+        ones that are; the rest stay marked out of date.
+
+        Nothing, while a run is going, or when what is on the canvas is not
+        what the file has: the check read the file. And none that the file
+        has another result for by now, because it was saved in another window.
+        They are told apart by when they were worked out, which a save from
+        here leaves as it is.
+        """
+        if self.undo_stack.cleanIndex() < 0:
+            return []
+        try:
+            in_file = cache_persistence.stored_stamps(self._project_path)
+        except OSError:
+            return []
+        cache = self.engine.cache
+        adopted = self.engine.adopt(
+            [n for n in ids if n in in_file and n in cache.before
+             and in_file[n][1] == cache.get(n).timestamp])
+        if adopted:
+            self._refresh_stale_pins()
+        return adopted
 
     def _node_names(self, node_ids: list[str], limit: int = 3) -> str:
         """'Slicer, Action Button and 3 more' — node labels for one line."""
@@ -7334,6 +7405,7 @@ class MainWindow(QMainWindow):
         # write into the incoming one; this also closes any open undo step
         # before the stack is cleared below
         self.flo_panel.graph_replaced()
+        self.what_changed.forget()
         # a warm from the outgoing project is about to be irrelevant
         self._finish_warm_watch()
         # pages opened in a browser belong to the project being closed; the
@@ -7532,6 +7604,7 @@ class MainWindow(QMainWindow):
         # unsaved, as it should.
         if self.undo_stack.index() == self._save_clean_index:
             self.undo_stack.setClean()
+        self.what_changed.adopt()
         if self.engine.checking:
             # what Run is waiting for, which the saving was written over
             self.show_status(CHECKING_SOURCES)

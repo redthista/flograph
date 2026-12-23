@@ -37,10 +37,6 @@ jobs:
     name: ${{ matrix.system }}, ${{ matrix.libraries }} libraries (${{ matrix.shard }} of 3)
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
-    # Linux is shown but does not fail the run: flograph is developed there
-    # too, but this suite has not yet been seen to pass on GitHub's Linux.
-    # Delete the line in the matrix once it has.
-    continue-on-error: ${{ matrix.informational || false }}
     strategy:
       # one shard failing says nothing about the others
       fail-fast: false
@@ -59,7 +55,6 @@ jobs:
           - system: Linux
             # a named release, because the package names below belong to it
             runner: ubuntu-24.04
-            informational: true
           # what `pip install flograph` gives somebody today
           - libraries: newest
             python: "3.13"

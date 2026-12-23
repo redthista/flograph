@@ -55,6 +55,8 @@ GLOB, NEWEST = "glob", "newest"
 CLOCK = "clock"
 
 SAME, CHANGED, MISSING = "same", "changed", "missing"
+#: Only from `from_before`: it can't be told, and running it again is safe.
+UNSURE = "unsure"
 
 #: The signature of something a step looked for and did not find.
 _NOT_THERE: list = []
@@ -544,20 +546,20 @@ def from_before(node, ran: "Optional[float]", memo: "Optional[dict]" = None,
 
     `ran` is when the step last ran, from the run history. A file older than
     that is the one it read. With no such time to go by, a step that only
-    reads is worth running once more: the alternative is to adopt whatever
-    is on disk today as "unchanged" and hide a difference for good. `wired`
-    names the ports something is wired to. A path may have come by one: the
-    settings can't say what was read then, so the same goes for that whatever
-    they name.
+    reads is worth running once more (UNSURE): the alternative is to adopt
+    whatever is on disk today as "unchanged" and hide a difference for good.
+    `wired` names the ports something is wired to. A path may have come by
+    one: the settings can't say what was read then, so the same goes for that
+    whatever they name.
     """
     reads = []
     if dated.did_go_by(node.type_id, node.params, wired):
         now = {"kind": CLOCK, "path": clock.DAY, "sig": _tick(clock.DAY)}
         reads.append(now)
     unsure = False
-    newer = bool(reads) and (ran is None or datetime.date.fromtimestamp(
+    other_day = bool(reads) and (ran is None or datetime.date.fromtimestamp(
         ran).toordinal() != now["sig"][0])
-    missing = False
+    newer = missing = False
     for read in planned(node, node.params, {}):
         if "${" in read["path"]:
             unsure = True
@@ -581,9 +583,11 @@ def from_before(node, ran: "Optional[float]", memo: "Optional[dict]" = None,
     record = {"when": ran or time.time(), "reads": reads}
     only_reads = node.type_id.startswith(_READ_ONLY)
     # What a flow run by another one read is written down nowhere either.
-    if newer or ((unsure or wired) and only_reads) or (
-            node.type_id == _RUN_FLOW and not missing):
+    if newer:
         return CHANGED, record
+    if other_day or ((unsure or wired) and only_reads) or (
+            node.type_id == _RUN_FLOW and not missing):
+        return UNSURE, record
     return (MISSING if missing else SAME), record
 
 
