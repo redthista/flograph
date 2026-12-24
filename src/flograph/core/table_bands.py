@@ -226,12 +226,71 @@ def resolve(plan: BandPlan, columns, frame_columns=None) -> Tree:
 
 # --------------------------------------------------------------- summaries
 
-def row_aggregate(part, how: str):
-    """`how` across each row of `part` — a summary column's values."""
-    import pandas as pd
-    from pandas.api.types import is_bool_dtype, is_numeric_dtype
+def _as_text(series, how: str, name: str = "") -> str:
+    """Why a heading has no summary with this column under it, but in the
+    rows that `_unharmed` finds: its amounts are text, and a sum without them
+    would be too low. "" where it has one, as over names, which no summary
+    counts."""
+    from .table_totals import _NUMBER_AGGS, _fit, _kind_of
 
-    from .table_totals import _NUMBER_AGGS, canonical_agg
+    if how not in _NUMBER_AGGS and how not in ("min", "max") \
+            or _kind_of(series) != "text":
+        return ""
+    return _fit(series, "sum", name)[1]
+
+
+def _unharmed(series, got, how: str):
+    """The rows whose summary `got` is right without this column of amounts
+    held as text: its cell is blank, or no larger than the largest there."""
+    from .amounts import BLANK_WORDS, look, read
+
+    filled = series.notna() & ~series.astype("string").str.strip() \
+        .str.lower().isin([*BLANK_WORDS, ""]).astype(bool)
+    if how not in ("min", "max"):
+        return ~filled
+    k, fine, got = look(series), True, got.astype(float)
+    for marks in filter(None, (k.marks, k.other)):
+        n = read(series, marks)
+        fine &= n <= got if how == "max" else n >= got
+    return ~filled | fine
+
+
+def say_blanks(rules, frame, ctx, shown=(), hidden=()) -> None:
+    """Say which headings have no summary to show when they are folded, for
+    a step to do once: the card and the page only draw them."""
+    from itertools import repeat
+
+    import pandas as pd
+
+    from .table_format import visible_columns
+    from .table_totals import column_of
+
+    plan = plan_from_rules(rules)
+    if not plan.active:
+        return
+    names = [str(c) for c in frame.columns]
+    tree = resolve(plan, visible_columns(names, shown, hidden), names)
+    for head in tree.headings.values():
+        part = [column_of(frame, name) for name in head.sources]
+        why = next(filter(None, map(
+            _as_text, part, repeat(head.fold), head.sources)), "")
+        if not why:
+            continue
+        part = pd.concat(part, axis=1)
+        gone = (row_aggregate(part, head.fold).isna()
+                & part.notna().any(axis=1))
+        if gone.any():
+            ctx.lost(f"Folded, '{path_text(head.path)}' shows no {head.fold}"
+                     f"{'' if gone.all() else ' in some rows'}. {why}")
+
+
+def row_aggregate(part, how: str):
+    """`how` across each row of `part` — a summary column's values. Blank
+    where amounts held as text would change it (`_as_text`)."""
+    import pandas as pd
+    from pandas.api.types import is_bool_dtype
+
+    from .table_totals import _NUMBER_AGGS, _kind_of, canonical_agg
 
     how = canonical_agg(how) or "sum"
     none = pd.Series([None] * len(part), index=part.index, dtype=object)
@@ -241,10 +300,23 @@ def row_aggregate(part, how: str):
         return part.notna().sum(axis=1)
     if how == "distinct":
         return part.nunique(axis=1)
-    nums = part.iloc[:, [i for i in range(part.shape[1])
-                         if is_numeric_dtype(part.dtypes.iloc[i])]]
+    each = [part.iloc[:, i] for i in range(part.shape[1])]
+    texts = [series for series in each if _as_text(series, how)]
+    if texts:
+        got = row_aggregate(part.iloc[:, [
+            i for i, series in enumerate(each)
+            if not any(series is text for text in texts)]], how)
+        for series in texts:
+            got = got.where(_unharmed(series, got, how))
+        return got
+    nums = part.iloc[:, [i for i, series in enumerate(each)
+                         if _kind_of(series) == "number"
+                         or is_bool_dtype(series.dtype)]]
     nums = nums.astype({c: int for i, c in enumerate(nums.columns)
                         if is_bool_dtype(nums.dtypes.iloc[i])})
+    for i, dtype in enumerate(nums.dtypes):
+        if dtype == object:                 # Decimals
+            nums.isetitem(i, pd.to_numeric(nums.iloc[:, i]))
     try:
         if how in _NUMBER_AGGS or how in ("min", "max"):
             if not nums.shape[1]:

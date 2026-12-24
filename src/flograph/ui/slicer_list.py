@@ -41,6 +41,7 @@ from flograph.core.slicer import (SlicerOptions, TreeNode, dump_paths,
 
 from . import theme
 from .canvas import popup_lift
+from .controls import in_order
 from .flow_layout import FlowLayout
 from flograph.ui import theme as _theme  # noqa: E402
 
@@ -1405,7 +1406,7 @@ class SlicerPanel(QWidget):
         self._has_options = True
         self._read_params(params)
         self.model.set_options(options)
-        self.model.set_paths(selected_paths(params.get("selected", "")))
+        self._tick(params)
         self._placeholder.hide()
         self.set_layout_name(str(params.get("layout", "list") or "list"))
         self._apply_chrome()
@@ -1422,7 +1423,7 @@ class SlicerPanel(QWidget):
         entering_single = (str(params.get("mode", "multi") or "multi")
                            == "single" and self.model.mode != "single")
         self._read_params(params)
-        self.model.set_paths(selected_paths(params.get("selected", "")))
+        self._tick(params)
         self.set_layout_name(str(params.get("layout", "list") or "list"))
         self._apply_chrome()
         # flipping to single with several ticked trims to the first, so the
@@ -1434,6 +1435,13 @@ class SlicerPanel(QWidget):
             return
         self.view.rebuild()
         self.toolbar.refresh_summary()
+
+    def _tick(self, params: dict) -> None:
+        """Tick what the "selected" param holds, on the rows as they are
+        listed now: one saved as 2026.0 is the row that says 2026."""
+        with in_order(self):
+            self.model.set_paths(self.model.options.listed(
+                selected_paths(params.get("selected", ""))))
 
     def _read_params(self, params: dict) -> None:
         mode = str(params.get("mode", "multi") or "multi")

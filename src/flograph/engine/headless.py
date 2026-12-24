@@ -7,7 +7,9 @@
 The internal ``--capture-output NAME --capture-file PATH`` options return
 the value from the named Flow Output node to a Run Flow parent node. They
 use a current saved result when available; ``--always-run`` bypasses it.
-What the value was read from goes beside it, in ``PATH.reads``.
+What the value was read from goes beside it, in ``PATH.reads``, and what the
+steps behind it left out, in ``PATH.lost``. ``--date-order day`` (or month) is
+the parent's order, for a project that doesn't say.
 
 `--var name=value` overrides what the project's Variables node declares, so
 one flow becomes a parameterisable job: the same canvas, run per region or
@@ -19,6 +21,12 @@ So is one whose step is frozen, switched off or waiting to be asked.
 Every node runs, except the ones the app would not run either (flograph
 issue #145): a node or a frame that is switched off, and what is frozen or
 runs only when asked, which is served from its saved result.
+
+A step that worked and still left something out, such as a date it couldn't
+read, says so in a line of its own, and the last line counts them. That is no
+failure. Dates like 03/04/2026 are read day first or month first as the file
+says; one saved before files did is read as this PC writes its dates, or as
+the flow that runs it does.
 
 Exit code 0 if everything that should run ran, 1 if something failed, 2 if
 nothing was started. Useful for debugging and for treating a canvas project
@@ -33,7 +41,7 @@ from typing import Iterable
 from PySide6.QtCore import QCoreApplication
 
 from flograph import sources
-from flograph.core import GraphError, NodeRegistry, serialization
+from flograph.core import GraphError, NodeRegistry, dates, losses, serialization
 from flograph.core.controls import RANGE_PRESETS, as_moment, is_range
 from flograph.core.varlinks import (
     ASSIGNMENTS_PARAM, BINDABLE, VariableError, coerce_bound, is_vars,
@@ -41,10 +49,12 @@ from flograph.core.varlinks import (
 )
 from flograph.paths import user_data_dir, user_nodes_dir
 
+from . import date_order
 from .cache import OutputCache
 from .cache_persistence import (
-    _dump, load_cached_outputs, reads_behind, register_cache, resolve_entries,
-    restore_report, saved_reads, stale_frozen,
+    KeepOut, _dump, load_cached_outputs, lost_for_a_file, reads_behind,
+    register_cache, resolve_entries, restore_report, saved_lost, saved_reads,
+    stale_frozen,
 )
 from .scheduler import (
     ExecutionEngine, RunFlags, build_plan, runs_every_time, taken_along,
@@ -108,6 +118,18 @@ def parse_args(
     if always_run and output_name is None:
         raise ValueError("--always-run requires output capture")
     return project, overrides, output_name, output_file, always_run
+
+
+def _parents_order(argv: list[str]) -> tuple[list[str], str]:
+    """`(the rest of the arguments, the date order of the flow that runs this
+    one)`, "" if there is none."""
+    if "--date-order" not in argv:
+        return argv, ""
+    at = argv.index("--date-order")
+    order = "".join(argv[at + 1:at + 2])
+    if order not in (dates.DAY, dates.MONTH):
+        raise ValueError("--date-order is day or month")
+    return argv[:at] + argv[at + 2:], order
 
 
 def apply_overrides(graph, overrides: dict[str, str]
@@ -396,9 +418,11 @@ def _not_settable(graph, project: str, stored: _Stored, flags: RunFlags,
 
 
 def _saved_output(graph, project: str, stored: _Stored, flags: RunFlags,
-                  node_id: str, name: str) -> "tuple[dict, dict] | None":
+                  node_id: str, name: str, order: bool,
+                  ) -> "tuple[dict, dict] | None":
     """`(its saved outputs, what they were read from)` for a flow output that
-    is still what a run would give, or None if the flow has to run."""
+    is still what a run would give, or None if the flow has to run. `order`
+    as in `reads_behind`."""
     served = _kept_back(graph, flags) & set(stored)
     behind = {n for n, meta in stored.items() if meta.get("behind")} - served
     if node_id not in stored or node_id in behind:
@@ -408,12 +432,14 @@ def _saved_output(graph, project: str, stored: _Stored, flags: RunFlags,
     idle = served | out
     above = graph.upstream(node_id) - idle
     missing: list[str] = []
-    record, complete = reads_behind(
-        graph, _without(saved_reads(project), idle), node_id)
+    reads = _without(saved_reads(project), idle)
+    record, complete = reads_behind(graph, reads, node_id, order)
     if node_id in idle:
         # A run would leave it as it is, whatever has changed above it.
         record = {**record, "reads": []}
     elif (not complete or not above.isdisjoint(behind)
+            or any(sources.other_order(reads.get(n), graph.date_order)
+                   for n in {node_id, *above} if not graph.nodes[n].bypassed)
             or any(runs_every_time(graph.nodes[n]) for n in above)):
         return None
     else:
@@ -454,8 +480,32 @@ def _write_reads(record: dict, output_file: str) -> None:
               file=sys.stderr)
 
 
+def _write_lost(graph, node_id: str, output_file: str) -> None:
+    """Leave what the steps behind a captured value left out beside it, so
+    that the parent flow can say it as well."""
+    # It ends up in the parent's file, and is as this flow's own may have it.
+    keep_out = KeepOut.of(graph)
+    lines = [f"{graph.nodes[n].label}: {line}"
+             for n in losses.above(graph).get(node_id, ())
+             for line in lost_for_a_file(graph, n, keep_out)]
+    try:
+        with open(output_file + ".lost", "w", encoding="utf-8") as stream:
+            json.dump(lines, stream)
+    except OSError as exc:
+        print(f"couldn't note what the output leaves out: {exc}",
+              file=sys.stderr)
+
+
+def _say_lost(graph, node_ids: Iterable[str]) -> None:
+    """What saved results leave out, as their steps said when they ran."""
+    for node_id in node_ids:
+        node = graph.nodes[node_id]
+        for line in node.lost:
+            print(f"[{node.label}] {_LEFT_OUT}: {line}", file=sys.stderr)
+
+
 def _summary(total: int, ran: int, served: int, out: int, failed: int,
-             missed: int) -> str:
+             missed: int, lost: int = 0) -> str:
     """One line that accounts for every node."""
     parts = [f"{ran}/{total} nodes completed"]
     if served:
@@ -467,7 +517,13 @@ def _summary(total: int, ran: int, served: int, out: int, failed: int,
         parts.append(f"{failed} failed")
     if missed:
         parts.append(f"{missed} not reached")
+    if lost:
+        parts.append(losses.in_words(lost))
     return ", ".join(parts)
+
+
+#: before what a step says with ctx.lost
+_LEFT_OUT = "left something out"
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -510,9 +566,10 @@ def _run(argv: list[str] | None) -> int:
     if any(a in ("-h", "--help") for a in argv):
         print(__doc__.strip())
         print("\nInternal output capture: --capture-output NAME --capture-file PATH"
-              " [--always-run]")
+              " [--always-run] [--date-order day|month]")
         return 0
     try:
+        argv, parents = _parents_order(argv)
         project, overrides, output_name, output_file, always_run = parse_args(argv)
     except ValueError as exc:
         print(f"{exc}\n\n{__doc__.strip()}", file=sys.stderr)
@@ -530,6 +587,16 @@ def _run(argv: list[str] | None) -> int:
         # must not take that for a step that failed.
         print(f"Can't open {project}. {_why_not_opened(exc)}", file=sys.stderr)
         return 2
+    borrowed = bool(parents and not graph.date_order)
+    if not graph.date_order:
+        graph.set_date_order(parents or date_order.for_this_pc())
+        first, day = (("month", "4 March") if graph.date_order == dates.MONTH
+                      else ("day", "3 April"))
+        by = ("in the flow that runs it" if borrowed
+              else "this PC writes them")
+        print(f"{project} doesn't say which way round its dates are, so they "
+              f"are read {first} first, as {by}: 03/04/2026 is {day}. Open "
+              f"and save it in flograph to settle it.", file=sys.stderr)
     for line in graph.dropped_connections:
         print(f"wire left off, it no longer fits its nodes: {line}",
               file=sys.stderr)
@@ -561,7 +628,7 @@ def _run(argv: list[str] | None) -> int:
         # outside world every time, or a file replaced under the same name.
         saved = (None if always_run else
                  _saved_output(graph, project, stored, flags, output_node_id,
-                               output_name))
+                               output_name, borrowed))
         if saved is not None:
             outputs, record = saved
             try:
@@ -572,6 +639,11 @@ def _run(argv: list[str] | None) -> int:
                       file=sys.stderr)
                 return 1
             _write_reads(record, output_file)
+            for node_id, lines in saved_lost(project).items():
+                if node_id in graph.nodes:
+                    graph.set_lost(node_id, lines)
+            _write_lost(graph, output_node_id, output_file)
+            _say_lost(graph, losses.above(graph).get(output_node_id, ()))
             print(f"using saved output {output_name!r}", file=sys.stderr)
             return 0
     if unknown:
@@ -600,22 +672,27 @@ def _run(argv: list[str] | None) -> int:
     for node_id in filter(served.__contains__, graph.topo_order()):
         if node_id in moved_on:
             why = "is frozen"
-        elif stored.get(node_id, {}).get("behind"):
-            why = _held_by(graph, holds, node_id, "manual")
+        elif node_id in engine.cache.behind:
+            why = ("is frozen" if graph.nodes[node_id].frozen else
+                   _held_by(graph, holds, node_id, "manual"))
         else:
             continue
         print(f"[{graph.nodes[node_id].label}] {why}, so its saved result "
               f"is used although its settings, or something above it, have "
               f"changed since", file=sys.stderr)
+    _say_lost(graph, filter(served.__contains__, graph.topo_order()))
 
     engine.node_log.connect(
         lambda nid, line, stream:
-        print(f"[{graph.nodes[nid].label}] {line}",
-              file=sys.stderr if stream == "stderr" else sys.stdout)
+        print(f"[{graph.nodes[nid].label}] "
+              + (f"{_LEFT_OUT}: {line}" if stream == "lost" else line),
+              file=sys.stderr if stream in ("stderr", "lost")
+              else sys.stdout)
     )
     engine.node_failed.connect(
         lambda nid, err:
-        print(f"[{graph.nodes[nid].label}] FAILED: {err.message}", file=sys.stderr)
+        print(f"[{graph.nodes[nid].label}] FAILED: "
+              f"{err.by_hand or err.message}", file=sys.stderr)
     )
 
     ran: set[str] = set()
@@ -645,7 +722,9 @@ def _run(argv: list[str] | None) -> int:
 
     missed = planned - ran - failed
     print(_summary(len(graph.nodes), len(ran), len(served), len(out),
-                   len(failed), len(missed)), file=sys.stderr)
+                   len(failed), len(missed),
+                   sum(bool(graph.nodes[n].lost) for n in ran | served)),
+          file=sys.stderr)
     if not result.get("ok") or missed:
         return 1
     if output_node_id is not None:
@@ -664,8 +743,10 @@ def _run(argv: list[str] | None) -> int:
                   file=sys.stderr)
             return 1
         record, _complete = reads_behind(
-            graph, _without(engine.cache.reads, served), output_node_id)
+            graph, _without(engine.cache.reads, served), output_node_id,
+            borrowed)
         _write_reads(record, output_file)
+        _write_lost(graph, output_node_id, output_file)
     return 0
 
 

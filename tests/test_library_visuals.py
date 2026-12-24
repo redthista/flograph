@@ -584,7 +584,7 @@ class TestCirclePack:
     def test_missing_columns_are_named(self, registry, libraries, sales):
         with pytest.raises(ValueError, match="Group by"):
             run_node(registry, self.TYPE, {}, table=sales)
-        with pytest.raises(ValueError, match="'nope' is not in the table"):
+        with pytest.raises(ValueError, match="No column called 'nope'"):
             run_node(registry, self.TYPE, {"group_by": "nope"}, table=sales)
 
     def test_a_grouping_column_with_a_space_still_works(self, registry,

@@ -1282,13 +1282,14 @@ class SettingsDialog(QDialog):
         formats_edit.setText(date_formats_setting())
         formats_edit.textChanged.connect(set_date_formats_setting)
         rows.add("Custom date formats", formats_edit,
-                 "Extra date formats for the Table node's date columns, "
-                 "comma-separated, in Python strptime notation (%d day, "
-                 "%m month number, %b month name, %y two-digit year, "
-                 "%Y four-digit year — e.g. 07-Mar-12 is %d-%b-%y). Tried "
-                 "before the built-in formats when validating cells and when "
-                 "converting a column to the date type, so they win for "
-                 "ambiguous dates.")
+                 "Your own ways of writing a date, for when you type or paste "
+                 "into a Date column of a Table, or turn a column into dates. "
+                 "Separate them with commas: %d is the day, %m the month as a "
+                 "number, %b its name, %y a two-digit year and %Y a "
+                 "four-digit one, so 07-Mar-12 is %d-%b-%y. A date that fits "
+                 "one of them is stored as year-month-day straight away, and "
+                 "means the same on every PC. Dates already in a table go by "
+                 "the flow's date order instead.")
 
         return page
 

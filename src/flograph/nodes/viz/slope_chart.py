@@ -23,11 +23,17 @@ printed into a report, and in a browser with the app closed.
 **Click a line** to filter — that series goes to **selected**, and **table**
 is your rows cut down to it. Colours and type come from a **Visual Style**
 node on the `style` input.
+
+In a long table, rows for the same series in the same period are added
+together, and the log says so. In a wide one every row is a line of its own.
+The numbers may be text if they are plain digits; one written £1,250 or 12%
+needs Convert Types in front. A row with a number but no series or no period
+is left out, and the step says so.
 """
 NODE = {
     "label": "Slope Chart",
     "category": "Viz",
-    "version": "1.0",
+    "version": "1.1",
     "card": "webview",
     "interactive": True,
     "inputs": [("table", "dataframe"),
@@ -103,30 +109,80 @@ _UP = "#10b981"
 _DOWN = "#ef4444"
 
 
-def _columns_of(rows):
-    return list(rows[0].keys()) if rows else []
+def _named(ctx, table, *settings):
+    """The columns these settings name, "" for one left empty."""
+    from flograph.core.headings import find
+
+    names = [str(ctx.params.get(setting, "") or "") for setting in settings]
+    return [str(find(table, name)) if name.strip() else "" for name in names]
 
 
-def _need(name, columns, what):
-    if name and name not in columns:
-        raise ValueError(f"no column called {name!r} for {what} — the table "
-                         "has: " + ", ".join(map(str, columns)))
+def _texts(table, column):
+    """A column as the names drawn, "" where there is none."""
+    from flograph.core.conditions import shown_text
+    from flograph.core.headings import find
+    from flograph.core.svgplot import text_of
+
+    return shown_text(table[find(table, column)]).map(text_of)
 
 
-def _series(rows, params):
-    """`[(name, before, after)]`, plus the two headings.
+def _figures(ctx, table, column):
+    """A column as numbers, None where a cell is blank."""
+    from flograph.core.amounts import amounts, is_number, read
+    from flograph.core.headings import find
+    from flograph.core.svgplot import to_number
+
+    cells = amounts(table[find(table, column)], column, "chart", ctx,
+                    plain=True)
+    return [to_number(cell) for cell in
+            (read(cells) if is_number(cells) else cells)]
+
+
+def _first_number(ctx, table, rows, taken):
+    """The first other column with a number in it, for a setting left empty.
+    The log names the ones that hold amounts as text."""
+    from flograph.core.amounts import value_columns
+    from flograph.core.svgplot import to_number
+
+    others = table.loc[:, [str(c) not in taken for c in table.columns]]
+    found = next((c for c in map(str, others.columns)
+                  if any(to_number(row.get(c)) is not None for row in rows)),
+                 "")
+    value_columns(others.loc[:, [str(c) != found for c in others.columns]],
+                  ctx=ctx)
+    return found
+
+
+def _say_added(ctx, rows_in):
+    """Which places on the chart had more than one row, in the log."""
+    several = [(name, when, rows) for (name, when), rows in rows_in.items()
+               if rows > 1]
+    if several:
+        name, when, rows = several[0]
+        ctx.log(f"added up {rows} rows for '{name}' in '{when}'"
+                + (f", and {len(several) - 1:,} more like it"
+                   if len(several) > 1 else ""))
+
+
+def _series(ctx, table, rows):
+    """`[(name, before, after)]`, plus the two headings, and what each row of
+    the table is called. No rows, nothing: the settings are looked at first.
 
     Long tables (a period column) and wide ones (two value columns) both
     land here, because which of the two you have is an accident of where
     the data came from, not a different chart.
     """
-    from flograph.core.svgplot import text_of, to_number
+    from flograph.core.amounts import value_columns
+    from flograph.core.svgplot import to_number
 
-    columns = _columns_of(rows)
-    label = str(params.get("label_column", "") or "").strip()
-    period = str(params.get("period_column", "") or "").strip()
-    _need(label, columns, "Series")
-    _need(period, columns, "Period")
+    columns = list(dict.fromkeys(map(str, table.columns)))
+    label, period = _named(ctx, table, "label_column", "period_column")
+    if period:
+        value, = _named(ctx, table, "value_column")
+    else:
+        start, end = _named(ctx, table, "start_column", "end_column")
+    if not rows:
+        return None
 
     if not label:
         for column in columns:
@@ -139,50 +195,47 @@ def _series(rows, params):
     if not label:
         raise ValueError("a slope chart needs a Series column — the thing "
                          "each line stands for")
+    names = _texts(table, label)
 
     if period:
-        value = str(params.get("value_column", "") or "").strip()
-        _need(value, columns, "Value")
-        if not value:
-            for column in columns:
-                if column not in (label, period) and any(
-                        to_number(row.get(column)) is not None
-                        for row in rows):
-                    value = column
-                    break
+        value = value or _first_number(ctx, table, rows, {label, period})
         if not value:
             raise ValueError("a slope chart needs a Value column")
 
-        periods = []
-        for row in rows:
-            key = row.get(period)
-            text = text_of(key)
-            if text and text not in periods:
-                periods.append(text)
+        whens = _texts(table, period)
+        periods = [text for text in dict.fromkeys(whens) if text]
         if len(periods) < 2:
-            raise ValueError(
+            from flograph.core.losses import mark, showing
+
+            raise showing(
                 f"{period!r} has "
-                + (f"only one period ({periods[0]!r})" if periods
+                + (f"only one period ({mark(repr(periods[0]))})" if periods
                    else "no periods")
                 + " — a slope chart needs two moments to join up")
         first, last = periods[0], periods[-1]
 
         found: dict[str, list] = {}
-        for row in rows:
-            name = text_of(row.get(label))
-            when = text_of(row.get(period))
-            if not name or when not in (first, last):
+        rows_in, nameless = {}, []
+        for name, when, number in zip(names, whens,
+                                      _figures(ctx, table, value)):
+            if when and when not in (first, last):
+                continue
+            if not name or not when:
+                nameless.append(number)
                 continue
             pair = found.setdefault(name, [None, None])
-            pair[0 if when == first else 1] = to_number(row.get(value))
+            if number is not None:
+                at = 0 if when == first else 1
+                rows_in[name, when] = rows_in.get((name, when), 0) + 1
+                pair[at] = number if pair[at] is None else pair[at] + number
+        _say_added(ctx, rows_in)
+        _say_nameless(ctx, nameless, len(rows), f"'{label}' or '{period}'")
         series = [(name, pair[0], pair[1]) for name, pair in found.items()]
-        return series, first, last, label, len(periods)
+        return series, first, last, names, len(periods)
 
-    start = str(params.get("start_column", "") or "").strip()
-    end = str(params.get("end_column", "") or "").strip()
-    _need(start, columns, "Before")
-    _need(end, columns, "After")
     if not (start and end):
+        value_columns(table.loc[:, [str(c) != label for c in table.columns]],
+                      ctx=ctx)
         numeric = [c for c in columns if c != label
                    and any(to_number(row.get(c)) is not None for row in rows)]
         start = start or (numeric[0] if numeric else "")
@@ -192,14 +245,22 @@ def _series(rows, params):
             "a slope chart needs two moments: either a Period column and a "
             "Value column, or a Before column and an After column")
 
-    series = []
-    for row in rows:
-        name = text_of(row.get(label))
-        if not name:
-            continue
-        series.append((name, to_number(row.get(start)),
-                       to_number(row.get(end))))
-    return series, start, end, label, 2
+    figures = {column: _figures(ctx, table, column)
+               for column in dict.fromkeys((start, end))}
+    series = list(zip(names, figures[start], figures[end]))
+    _say_nameless(ctx, [before if after is None else after
+                        for name, before, after in series if not name],
+                  len(rows), f"'{label}'")
+    return ([line for line in series if line[0]], start.strip(), end.strip(),
+            names, 2)
+
+
+def _say_nameless(ctx, numbers, rows, where):
+    """How many rows hold a number but nothing to draw it by."""
+    left = sum(number is not None for number in numbers)
+    if left:
+        ctx.lost(f"{left:,} of {rows:,} rows have nothing in {where} and are "
+                 f"not drawn. Missing Values can fill them in.")
 
 
 def _draw(series, params, tok, colours, picked, mode, moments):
@@ -339,17 +400,26 @@ def _draw(series, params, tok, colours, picked, mode, moments):
 
 
 def run(ctx, table, style=None):
-    import pandas as pd
-
     from flograph.core import infographic, svgplot, visual_style
     from flograph.core.controls import selected_values
 
     params = ctx.params
     rows = infographic.rows_from_frame(table)
-    if not rows:
-        raise ValueError("nothing to draw — the table is empty")
+    found = _series(ctx, table, rows)
 
-    series, start_name, end_name, label, periods = _series(rows, params)
+    merged_style = visual_style.merge_styles(
+        style if visual_style.is_style(style) else None, None)
+    tok = visual_style.tokens(merged_style)
+    headings = {name: str(params.get(name, "") or "")
+                for name in ("title", "subtitle")}
+    if not rows:
+        ctx.log("no rows to draw")
+        return {"html": svgplot.chart_page(
+                    "<div class='note'>No rows to draw</div>", tok,
+                    **headings),
+                "table": table, "selected": [], "style": merged_style}
+
+    series, start_name, end_name, called, periods = found
     complete = [(name, before, after) for name, before, after in series
                 if before is not None and after is not None]
     dropped = len(series) - len(complete)
@@ -362,9 +432,6 @@ def run(ctx, table, style=None):
     if limit > 0:
         complete = sorted(complete, key=lambda s: -abs(s[2] - s[1]))[:limit]
 
-    merged_style = visual_style.merge_styles(
-        style if visual_style.is_style(style) else None, None)
-    tok = visual_style.tokens(merged_style)
     names = [name for name, _, _ in complete]
     colours = svgplot.series_colours(names, tok["palette"])
 
@@ -372,7 +439,7 @@ def run(ctx, table, style=None):
     mode = str(params.get("on_click", "select one") or "nothing")
     if mode == "nothing":
         picked = []
-    picked = [name for name in picked if name in set(names)]
+    picked = infographic.still_drawn(ctx, picked, names)
 
     drawing = _draw(complete, params, tok, colours, picked, mode,
                     (start_name, end_name))
@@ -395,9 +462,7 @@ def run(ctx, table, style=None):
             [(name, colours[name], "") for name in names], mode, picked)
 
     html = svgplot.chart_page(
-        drawing, tok,
-        title=str(params.get("title", "") or ""),
-        subtitle=str(params.get("subtitle", "") or ""),
+        drawing, tok, **headings,
         legend_html=legend_html, note=note, mode=mode, picked=picked)
 
     ctx.log(f"{len(complete)} series, {start_name} -> {end_name}: "
@@ -405,13 +470,10 @@ def run(ctx, table, style=None):
             + (f", {dropped} incomplete" if dropped else ""))
 
     filtered = table
-    if picked and label in table.columns:
-        keep = table[label].astype(str).str.strip().isin(set(picked))
-        filtered = table[keep]
+    if picked:
+        filtered = table[called.isin(picked)]
         ctx.log(f"clicked {', '.join(picked)}: kept {len(filtered)} of "
                 f"{len(table)} rows")
-    elif picked:
-        filtered = pd.DataFrame(columns=table.columns)
 
     return {"html": html, "table": filtered, "selected": picked,
             "style": merged_style}

@@ -36,8 +36,8 @@ def will_see(level: int, privacy: disc.Privacy) -> list[str]:
                    "and the lowest and highest value")
     if level >= disc.FULL:
         out.append("Rows of your data — a sample with each table, and more "
-                   "when it asks (up to 200 at a time) — and error messages "
-                   "as they are")
+                   "when it asks (up to 200 at a time) — and error messages, "
+                   "without the values of hidden columns")
     return out
 
 

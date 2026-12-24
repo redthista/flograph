@@ -2,12 +2,13 @@
 
 Apply a string operation to one column: case
 changes, whitespace strip, or find & replace (plain text or regex). Write
-the result in place or into a new column.
+the result in place or into a new column. A column of numbers becomes text,
+with a whole number as 1001 and not 1001.0.
 """
 NODE = {
     "label": "String Manipulation",
     "category": "Transform",
-    "version": "1.0",
+    "version": "1.1",
     "inputs": [("table", "dataframe")],
     "outputs": [("table", "dataframe")],
 }
@@ -29,13 +30,14 @@ PARAMS = [
 
 
 def run(ctx, table):
-    column = ctx.params["column"].strip()
-    if not column:
-        raise ValueError("no column selected")
-    if column not in table.columns:
-        raise ValueError(f"column {column!r} not in table")
+    from flograph.core import headings
+    from flograph.core.amounts import whole_text
 
-    series = table[column].astype("string")
+    if not ctx.params["column"].strip():
+        raise ValueError("no column selected")
+    column = headings.find(table, ctx.params["column"])
+
+    series = whole_text(table[column])
     operation = ctx.params["operation"]
     if operation == "replace":
         find = ctx.params["find"]
@@ -46,7 +48,7 @@ def run(ctx, table):
     else:
         series = getattr(series.str, operation)()
 
-    result = table.copy()
+    result = table.copy(deep=False)
     target = ctx.params["output_column"].strip() or column
     result[target] = series
     ctx.log(f"{operation} on {column!r} -> {target!r}")

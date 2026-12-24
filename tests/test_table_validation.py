@@ -137,6 +137,18 @@ class TestGrid:
         assert model.data(model.index(1, 1), Qt.BackgroundRole) is not None
         assert model.problem_cells() == [(1, 1), (2, 1)]
 
+    def test_a_date_rule_reads_a_cell_as_its_column_does(self, qtbot):
+        rule = {"kind": "date", "op": "ge", "a": "2026-01-01"}
+        for col_type, red in (("date", 0), ("text", 1)):
+            model = SheetModel({"version": 2, "columns": [
+                {"name": "Due", "type": col_type, "validation": rule}],
+                "rows": [["12-05-26"], ["2026-05-12"]]})
+            view = SpreadsheetView()
+            view.setModel(model)
+            qtbot.addWidget(view)
+            assert len(model.problem_cells()) == red
+            assert ValidationDialog(view, [0])._broken(rule) == red
+
     def test_set_rule_is_one_undo_step_and_values_stay(self, qtbot):
         _v, model = _view(qtbot)
         edits = []

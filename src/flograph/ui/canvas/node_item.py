@@ -1,6 +1,7 @@
 """NodeItem and PortItem — how a node looks and feels on the canvas."""
 from __future__ import annotations
 
+from numbers import Number
 from typing import Optional
 
 from PySide6.QtCore import (
@@ -8,8 +9,8 @@ from PySide6.QtCore import (
 )
 from PySide6.QtGui import (
     QAbstractTextDocumentLayout, QBrush, QColor, QDesktopServices, QFont,
-    QFontMetrics, QPainter, QPainterPath, QPalette, QPen, QTextCursor,
-    QTextDocument,
+    QFontMetrics, QPainter, QPainterPath, QPalette, QPen, QPolygonF,
+    QTextCursor, QTextDocument,
 )
 from PySide6.QtWidgets import (
     QApplication, QGraphicsItem, QGraphicsObject, QGraphicsProxyWidget,
@@ -24,6 +25,7 @@ from flograph.core.links import link_label, source_id
 from flograph.core.node import NodeStatus
 from flograph.core.ports import FLOW_INPUT, FLOW_OUTPUT, is_flow
 from flograph.core.report import plain_number
+from flograph.core.table_format import contrast_ratio
 
 from .. import theme
 from ..proxy_cache import cache_proxy
@@ -42,6 +44,7 @@ ROW_H = 20.0
 NODE_RADIUS = 7.0         # corner radius of a node's body; 0 is square
 PAD_BOTTOM = 8.0
 LED_RADIUS = 5.0
+LOST_SHOWN = 4            # lines of what a result leaves out, in a tooltip
 
 # Compact ("square") plain nodes — Settings > Canvas > Compact nodes, on by
 # default. A node with no card kind is only ever a set of connections, so it
@@ -295,11 +298,24 @@ def renders_plain(node) -> bool:
 PREVIEW_TOGGLABLE_KINDS = {"figure", "webview", "table_viewer", "slicer", "grid"}
 
 
+#: What is shown in place of a value that isn't there.
+NO_VALUE = "No value"
+
+
+def no_value(value) -> bool:
+    """Whether it is None, or what stands for a blank among numbers or dates
+    (the largest of no rows, say)."""
+    return (value is None or type(value).__name__ in ("NaTType", "NAType")
+            or isinstance(value, Number) and value != value)
+
+
 def kpi_text(value, fmt: str) -> str:
     """A KPI value rendered for display: the node's format spec when it
     applies, otherwise sensible number formatting — six significant digits
     and never scientific notation. Shared with dashboard tiles and report
     embeds."""
+    if no_value(value):
+        return NO_VALUE
     if fmt:
         try:
             return format(value, fmt)
@@ -664,10 +680,40 @@ def _led_corner(radius: float) -> float:
     return min(2.0, radius * 0.4)
 
 
+def paint_lost_mark(painter: QPainter, cx: float, cy: float, *,
+                    hollow: bool, rim: Optional[QColor] = None,
+                    behind: Optional[QColor] = None,
+                    radius: float = LED_RADIUS) -> None:
+    """The triangle with "!" of a step that worked and left something out
+    (`NodeInstance.lost`), centred on (cx, cy) in a light's place.
+
+    The shape says it, not the colour: amber is "queued" as well, and to
+    many eyes hardly differs from the green of "done". Hollow means out of
+    date, as it does for the square, and takes the rim's colour where amber
+    lines would not show: on a title strip in the theme's accent.
+    """
+    amber = QColor(theme.status_color(NodeStatus.QUEUED))
+    line = (rim if rim and behind and contrast_ratio(
+        amber.name(), behind.name()) < 1.8 else amber)
+    top, foot, half = cy - 1.25 * radius, cy + radius, 1.3 * radius
+    painter.setPen(QPen(line if hollow else rim or amber,
+                        1.3 if hollow else 1,
+                        Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+    painter.setBrush(Qt.NoBrush if hollow else QBrush(amber))
+    painter.drawPolygon(QPolygonF([
+        QPointF(cx, top), QPointF(cx + half, foot), QPointF(cx - half, foot)]))
+    # drawn, not typed: a font's "!" is a smudge at this size
+    ink = line if hollow else theme.CANVAS_BG
+    painter.setPen(QPen(ink, 0.3 * radius, Qt.SolidLine, Qt.RoundCap))
+    painter.drawLine(QPointF(cx, cy - 0.45 * radius),
+                     QPointF(cx, cy + 0.2 * radius))
+    painter.drawPoint(QPointF(cx, cy + 0.65 * radius))
+
+
 def paint_status_led(painter: QPainter, cx: float, cy: float, *,
                      status: NodeStatus, progress: float, pulse: float,
                      stale: bool, behind: QColor,
-                     radius: float = LED_RADIUS) -> None:
+                     radius: float = LED_RADIUS, lost: bool = False) -> None:
     """The status light, centred on (cx, cy).
 
     Free-standing rather than a NodeItem method because a collapsed frame
@@ -679,6 +725,9 @@ def paint_status_led(painter: QPainter, cx: float, cy: float, *,
     out a stale-but-done node — in the wide node's header that is the header
     colour, but a square node's LED hangs below the body on bare canvas,
     where the header colour would read as a coloured pip rather than a hole.
+
+    `lost` is a step that said its result leaves something out: once done,
+    its light is a triangle (paint_lost_mark).
     """
     led_color = QColor(theme.status_color(status))
     running = status == NodeStatus.RUNNING
@@ -693,6 +742,10 @@ def paint_status_led(painter: QPainter, cx: float, cy: float, *,
     # on a coloured or inked title strip the light needs a rim that shows
     rim = (theme.NODE_BORDER if theme.NODE_TEXT == theme.NODE_TITLE_TEXT
            else theme.header_ink(behind))
+    if lost and status == NodeStatus.DONE:
+        paint_lost_mark(painter, cx, cy, hollow=stale, rim=rim,
+                        behind=behind, radius=radius)
+        return
     painter.setPen(QPen(rim, 1))
     painter.setBrush(QBrush(led_color))
     led_rect = QRectF(cx - radius, cy - radius, 2 * radius, 2 * radius)
@@ -4167,7 +4220,8 @@ class NodeItem(QGraphicsObject):
                          progress=self.node.progress,
                          pulse=self._pulse,
                          stale=self.node.dirty,
-                         behind=behind)
+                         behind=behind,
+                         lost=bool(self.node.lost))
 
     def _paint_temp_edit_dot(self, painter: QPainter,
                              cx: float, cy: float) -> None:
@@ -4617,6 +4671,11 @@ class NodeItem(QGraphicsObject):
             self.unsetCursor()
         super().hoverMoveEvent(event)
 
+    def hoverEnterEvent(self, event) -> None:
+        if self.node.status == NodeStatus.ERROR:
+            self._refresh_tooltip()     # a fix may be on offer, or no longer
+        super().hoverEnterEvent(event)
+
     def _hovering_a_chevron(self, pos: QPointF) -> bool:
         """Is the cursor over the fold or the gather-ports disclosure
         triangle — the two header/corner glyphs a click toggles. Same
@@ -4983,6 +5042,10 @@ class NodeItem(QGraphicsObject):
         self._refresh_tooltip()
         self.update()
 
+    def on_lost_changed(self) -> None:
+        self._refresh_tooltip()
+        self.update()
+
     def on_progress_changed(self) -> None:
         """The pulse and the ring are alternatives, not layers: a node that
         has started reporting a fraction has no use for an animation running
@@ -4999,7 +5062,8 @@ class NodeItem(QGraphicsObject):
         """Error status wins the tooltip slot over the frame-state and manual
         notes (a padlock or a frozen badge still speaks first, since those
         stop the node from running at all); otherwise fall back to the node's
-        own description (currently only surfaced for reroutes)."""
+        own description (currently only surfaced for reroutes). What the
+        result leaves out goes below any of them."""
         if self._proposed is not None:
             self.setToolTip(
                 ("Proposed by Flo — added, and it won't run until you keep "
@@ -5024,7 +5088,9 @@ class NodeItem(QGraphicsObject):
             # Ahead of the frame-hold / manual notes below: a node that ran
             # and errored has one thing worth saying, and "held by its frame"
             # over the top of it hides exactly why the last run stopped.
-            self.setToolTip(self.node.status_message)
+            why = getattr(self.scene(), "why_stopped", None)
+            self.setToolTip(why(self.node.id) if why
+                            else self.node.status_message)
         elif self._frame_inactive and self.node.active:
             self.setToolTip("Disabled by its frame — nothing in that frame "
                             "runs, nor anything below it. Right-click the "
@@ -5069,6 +5135,15 @@ class NodeItem(QGraphicsObject):
         if (tip and len(tip) > TOOLTIP_WRAP and "\n" not in tip
                 and not tip.startswith("<")):
             self.setToolTip(wrapped_tooltip(tip))
+        if lost := self.node.lost:
+            said = ["This result leaves something out:", *lost[:LOST_SHOWN]]
+            if len(lost) > LOST_SHOWN:
+                said.append(f"and {len(lost) - LOST_SHOWN} more, in the "
+                            "Inspector")
+            tip = self.toolTip()
+            if tip and not tip.startswith("<"):
+                tip = "".join(map(wrapped_tooltip, tip.split("\n")))
+            self.setToolTip(tip + "".join(map(wrapped_tooltip, said)))
 
     def _start_pulse(self) -> None:
         if self._pulse_anim is not None:

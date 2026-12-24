@@ -35,17 +35,19 @@ PARAMS = [
 
 
 def run(ctx, table):
+    from flograph.core.amounts import amounts
+    from flograph.core.headings import find
+
     column = str(ctx.params.get("column", "")).strip()
     if not column:
         raise ValueError(
             "no column selected — set 'Column' in the node's properties")
-    if column not in table.columns:
-        available = ", ".join(str(c) for c in table.columns)
-        raise ValueError(f"column {column!r} not in table (has: {available})")
+    column = find(table, column)
 
     out = table.copy(deep=False)
     target = ctx.params.get("new_column", "").strip() or column
-    out[target] = table[column] * float(ctx.params.get("factor", 1.0))
+    numbers = amounts(table[column], column, "sum", ctx)
+    out[target] = numbers * float(ctx.params.get("factor", 1.0))
     ctx.log(f"wrote {target!r} = {column!r} * {ctx.params['factor']}")
     return {"table": out}
 ```
@@ -364,6 +366,8 @@ For a `text` box whose content is *about* columns but is not a list of them:
   columns, e.g. `margin = revenue - cost`.
 - `"mapping"` — the box is one `column = value` entry per line; the picker is a
   set of ticks that add/remove whole lines. Blank and `#` lines pass through.
+  A name that has a `=` in it or starts with `#` is written in backticks, so
+  take those off when you read the line.
 - `True` is a synonym for `"inline"`.
 
 Either way the stored value is just the text.
@@ -537,6 +541,7 @@ the cache, the UI or Qt. There is nothing else on it.
 | `ctx.params` | `dict[str, Any]` | the node's current param values |
 | `ctx.vars` | read-only mapping | the flow's `${name}` variables, for a script that wants one directly rather than through a param |
 | `ctx.log(msg)` | `None` | write one line to the Log console |
+| `ctx.lost(msg)` | `None` | something that came in is not in the result: the node is done, with an amber triangle (see below) |
 | `ctx.check_cancelled()` | `None` | raises `NodeCancelled` if the user hit Stop |
 | `ctx.progress(fraction)` | `None` | `0.0..1.0` through this node's own work; throttled |
 | `ctx.node_id` | `str` | this instance's id |
@@ -555,6 +560,48 @@ ctx.log(f"kept {int(mask.sum())} / {len(table)} rows")
 
 Do not log per-row inside a loop. Do not log debug noise.
 
+### Columns, numbers and dates — use the helpers
+
+A user's table holds numbers as text (`"1,234.50"`), dates in either order
+(`03/04/2026`) and headings that are numbers (`2025`). Never read these with
+pandas directly. `+` and `sum()` join such numbers, `pd.to_datetime` guesses
+the order from the first cell, and `errors="coerce"` drops cells without a word.
+
+| Call | Gives | Stops with |
+|---|---|---|
+| `find(table, name)` from `core.headings` | the table's own label; use it from there on | the headings that are there, or that two are called the same |
+| `find_all(table, setting, ctx)` from `core.headings` | the labels in a `columns` setting, `[]` for a blank one; reads `region, "Net, GBP"` | the same |
+| `amounts(series, column, how, ctx)` from `core.amounts` | numbers. A real number column comes back as the same object | text that needs Convert Types, with a button that adds it |
+| `to_dates(series, column, ctx)` from `core.dates` | datetimes, on the same rows, read in the flow's date order | a date that can't be in that order, or a column of numbers |
+
+- `find` stops at a blank name too, so check a setting that may be blank first.
+- `how` is one of `sum mean median std var min max range rank sort running
+  share bins chart`. `count`, `first` and `last` take text as it is, and `min`,
+  `max`, `rank` and `sort` take words.
+- `plain=True` makes `amounts` read plain digits held as text. Words among them
+  become blank, and it says so. Use it for charts and bins.
+- `amounts` and `to_dates` call `ctx.lost` themselves for cells they left blank.
+- Raise your own errors as plain exceptions. Set `exc.plain = True` to show the
+  message without the exception's name in front.
+
+`ctx.lost(msg)` is for what only your node knows it left out:
+
+```python
+rate = table["currency"].map({"GBP": 1.0, "EUR": 0.86})
+unknown = table["currency"][rate.isna()].dropna()
+if len(unknown):
+    ctx.lost(f"{len(unknown):,} of {len(table):,} rows have a currency "
+             f"without a rate and are not in the total, such as "
+             f"'{unknown.iloc[0]}'. Add its rate to this step.")
+```
+
+Say how many of how many, which column, an example, what to do. Put cells last
+in their sentence, in quotes, after `such as`: they can then be left out of a
+line that is too long. Do not call it for rows a setting asks to leave out, or
+for cells that were blank before. Up to 20 different lines of 300 characters
+are kept from one run. For a node with Drop Output on, or fed by one, the
+saved file holds only that something was left out, not your words.
+
 ### Error conventions
 
 Raise a plain exception with a message that tells the user **what to do**. The
@@ -564,7 +611,7 @@ error marker.
 ```python
 # good
 raise ValueError("no file selected — set 'CSV file' in the node's properties")
-raise ValueError(f"column {column!r} not in table (has: {available})")
+raise ValueError("choose at least one column under 'Values'")
 
 # bad
 raise ValueError("bad input")
@@ -575,7 +622,7 @@ Rules:
 
 - Name the **param label** the user must fix, in quotes, exactly as it appears
   in the panel.
-- When a name was not found, list what *is* available.
+- When a name was not found, list what *is* available. `find` does.
 - `ValueError` for bad params/data; `RuntimeError` for a missing environment
   (an absent optional package).
 - Never use bare `assert` for validation — it can be stripped by `-O`.
@@ -813,23 +860,23 @@ PARAMS = [
 
 def run(ctx, table):
     from matplotlib.figure import Figure   # OO API only — never pyplot
+    from flograph.core.amounts import amounts
+    from flograph.core.headings import find
 
     column = str(ctx.params.get("column", "")).strip()
     if not column:
         raise ValueError(
             "no column selected — set 'Column' in the node's properties")
-    if column not in table.columns:
-        available = ", ".join(str(c) for c in table.columns)
-        raise ValueError(f"column {column!r} not in table (has: {available})")
+    column = find(table, column)
 
-    values = table[column].dropna()
+    values = amounts(table[column], column, "bins", ctx, plain=True).dropna()
     if values.empty:
         raise ValueError(f"column {column!r} has no values to plot")
 
     fig = Figure(figsize=(7, 4.5), layout="tight")
     ax = fig.add_subplot()
     ax.hist(values, bins=int(ctx.params.get("bins", 20)))
-    ax.set_xlabel(column)
+    ax.set_xlabel(str(column))
     ax.set_ylabel("count")
     if ctx.params.get("title", "").strip():
         ax.set_title(ctx.params["title"].strip())
@@ -892,7 +939,7 @@ class TestHistogram:
             run_node(registry, "flograph.viz.histogram", {}, table=table)
 
     def test_unknown_column(self, registry, table):
-        with pytest.raises(ValueError, match="not in table"):
+        with pytest.raises(ValueError, match="No column called"):
             run_node(registry, "flograph.viz.histogram",
                      {"column": "nope"}, table=table)
 ```
@@ -972,6 +1019,8 @@ Tick every line before declaring the node done.
 - [ ] Heavy imports are inside the function
 - [ ] Any loop over user data calls `ctx.check_cancelled()` and `ctx.progress()`
 - [ ] Every error is a plain exception naming the param label to fix
+- [ ] Columns come from `find`/`find_all`, numbers from `amounts`, dates from `to_dates`
+- [ ] Data that is left out is said with `ctx.lost`, and nothing the user asked to leave out is
 - [ ] One `ctx.log()` line stating what happened in the user's terms
 
 **Tests**
@@ -1024,7 +1073,9 @@ Tick every line before declaring the node done.
 | `arr[0] = 1` on a numpy input | the view is read-only and raises | `arr = arr.copy()` |
 | `_cache = {}` at module level | shared across concurrent runs | keep state in the return value |
 | `os.chdir(folder)` | process-wide; races other nodes | use absolute paths |
-| `assert column in table.columns` | strippable, and a useless message | `raise ValueError("column ... not in table (has: ...)")` |
+| `assert column in table.columns`, `if column not in table.columns` | the setting is text and the heading may be the number 2025 | `column = find(table, column)` |
+| `pd.to_numeric(col, errors="coerce")` | amounts such as `£1,234` vanish without a word | `amounts(col, name, "sum", ctx)` |
+| `pd.to_datetime(col)` on text | guesses day or month first from the first cell | `to_dates(col, name, ctx)` |
 | `raise ValueError("invalid input")` | the user cannot act on it | name the param label and what is wrong |
 | `except Exception: return {}` | hides failure; downstream gets silent garbage | let it raise |
 | a `text` param holding a single short value | renders as an oversized empty box | use `string` |

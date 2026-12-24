@@ -3,14 +3,33 @@
 Load a CSV file into a DataFrame. Compressed files (.gz, .zip, .bz2,
 .xz, .zst) are decompressed automatically.
 
-Separator accepts \\t for tab and 'auto' to sniff the delimiter.
+Separator accepts \\t for tab and 'auto' to sniff the delimiter. One of
+several characters, such as ||, is searched for as a pattern, and quotes round
+a value then stay in the value.
 Column types take one `column = dtype` per line (e.g. `id = int64`,
-`name = string`, `flag = boolean`); lines starting with # are ignored.
+`name = string`, `flag = boolean`); lines starting with # are ignored. They
+are applied while reading, so a code read as `string` keeps its leading zeros.
+
+**Encoding** left empty means UTF-8, or Unicode text (UTF-16) or Windows text
+where the file is that; the log says so. An encoding you type is used as it
+is.
+
+**Parse dates** reads the columns you name in the flow's date order, the whole
+column one way. A cell that is no date is left blank, and a date that can't be
+in that order stops the step. **Columns**, **Parse dates** and **Index
+column** find a heading by how it reads, so spaces round it don't matter. Put
+a heading that has a comma in it in quotes: `region, "Net, GBP"`.
+
+Rows that are one value longer than the headings, as when each ends with a
+comma, keep every value in its place. Only if they begin 1, 2, 3 are those
+taken as row numbers without a heading, as R and pandas can write them, and
+not as a column: they are the index. The step says so when the headings may
+stand above the wrong columns.
 """
 NODE = {
     "label": "Read CSV",
     "category": "IO",
-    "version": "1.0",
+    "version": "1.1",
     "inputs": [],
     "outputs": [("table", "dataframe")],
 }
@@ -53,80 +72,18 @@ PARAMS = [
 ]
 
 
-def _list(raw):
-    return [c.strip() for c in (raw or "").split(",") if c.strip()]
-
-
-def _mapping(text):
-    mapping = {}
-    for lineno, line in enumerate((text or "").splitlines(), 1):
-        line = line.strip()
-        if not line or line.startswith("#"):
-            continue
-        col, sep, dtype = line.partition("=")
-        col, dtype = col.strip(), dtype.strip()
-        if not sep or not col or not dtype:
-            raise ValueError(
-                f"column types line {lineno}: expected 'column = dtype', got {line!r}")
-        mapping[col] = dtype
-    return mapping
-
 
 def run(ctx):
-    import pandas as pd
+    from flograph import readers
 
     p = ctx.params
     path = p["path"]
     if not path:
         raise ValueError("no file selected — set 'CSV file' in the node's properties")
 
-    sep = (p.get("sep") or ",").replace("\\t", "\t")
-    engine = p.get("engine", "auto")
-    engine = None if engine == "auto" else engine
-    kwargs = {
-        "header": 0 if p.get("header", True) else None,
-        "skip_blank_lines": p.get("skip_blank_lines", True),
-    }
-    if sep == "auto":
-        # delimiter sniffing needs the python engine
-        kwargs["sep"] = None
-        engine = "python"
-    else:
-        kwargs["sep"] = sep
-    if engine:
-        kwargs["engine"] = engine
-    if p.get("encoding", "").strip():
-        kwargs["encoding"] = p["encoding"].strip()
-    columns = _list(p.get("columns"))
-    if columns:
-        kwargs["usecols"] = columns
-    index_col = (p.get("index_col") or "").strip()
-    if index_col:
-        kwargs["index_col"] = int(index_col) if index_col.isdigit() else index_col
-    if p.get("skiprows", 0):
-        kwargs["skiprows"] = int(p["skiprows"])
-    if p.get("nrows", 0):
-        kwargs["nrows"] = int(p["nrows"])
-    if (p.get("decimal") or ".") != ".":
-        kwargs["decimal"] = p["decimal"]
-    if p.get("thousands", ""):
-        kwargs["thousands"] = p["thousands"]
-    if (p.get("quotechar") or '"') != '"':
-        kwargs["quotechar"] = p["quotechar"]
-    if p.get("comment", "").strip():
-        kwargs["comment"] = p["comment"].strip()[0]
-    na_values = _list(p.get("na_values"))
-    if na_values:
-        kwargs["na_values"] = na_values
-    parse_dates = _list(p.get("parse_dates"))
-    if parse_dates:
-        kwargs["parse_dates"] = parse_dates
-    dtypes = _mapping(p.get("dtypes"))
-    if dtypes:
-        kwargs["dtype"] = dtypes
-    if p.get("on_bad_lines", "error") != "error":
-        kwargs["on_bad_lines"] = p["on_bad_lines"]
-
-    table = pd.read_csv(path, **kwargs)
+    table = readers.read_csv(ctx, path, **readers.csv_settings(
+        p, p.get("sep"), p.get("engine", "auto")))
+    table = readers.dates(ctx, table, p.get("parse_dates"))
+    table = readers.set_index(ctx, table, p.get("index_col"), numbered=True)
     ctx.log(f"loaded {len(table)} rows x {len(table.columns)} columns")
     return table

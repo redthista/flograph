@@ -18,6 +18,11 @@ by** empty to size by row count, which is the right answer when the rows
 narrows to the rows underneath it, at whatever level you clicked. Click the
 same one again to clear.
 
+A **Size by** held as text is read if it is plain digits; one written £1,250
+or 12% needs Convert Types in front. A row with a size but nothing in one of
+the groups, or with a size below 0, can't be a circle, and the step says how
+many there were.
+
 Bubbles are labelled where the label fits; the rest carry their name in the
 tooltip, because a circle too small for text is exactly the one you want to
 hover.
@@ -25,7 +30,7 @@ hover.
 NODE = {
     "label": "Circle Pack",
     "category": "Viz",
-    "version": "1.1",
+    "version": "1.2",
     "card": "webview",
     "interactive": True,
     "inputs": [("table", "dataframe")],
@@ -157,46 +162,84 @@ _PAGE = """
 """
 
 
+_NO_ROWS = ("<!doctype html><html><head><meta charset='utf-8'></head>"
+            "<body style='background:#0b1220;color:#94a3b8;padding:2em;"
+            "font-family:system-ui,sans-serif;text-align:center'>"
+            "No rows to draw</body></html>")
+
+
+def _texts(cells):
+    """A column as the names drawn, "" where there is none."""
+    from flograph.core.conditions import shown_text
+
+    return shown_text(cells).fillna("").str.strip()
+
+
+def _sizes(ctx, table, column):
+    """What each row counts for. With no column to go by, every row that has
+    something in it counts one."""
+    import pandas as pd
+
+    from flograph.core.amounts import amounts, is_number
+
+    if column is None:
+        return table.notna().any(axis=1).astype(float)
+    cells = amounts(table[column], column, "chart", ctx, plain=True)
+    if not is_number(cells) and cells.dtype.kind != "m":
+        raise ValueError(f"'{column}' holds dates, so it can't be drawn as a "
+                         f"size. Choose a column of numbers, or leave it "
+                         f"empty to count rows.")
+    return pd.to_numeric(cells)
+
+
 def run(ctx, table):
     import json
 
     import pandas as pd
 
-    from flograph.core.controls import selected_values
+    from flograph.core.controls import as_offered, selected_values
+    from flograph.core.headings import find, find_all, reads
     from flograph.weblibs import markup
 
     params = ctx.params
-    raw_groups = str(params.get("group_by", "") or "")
-    groups = [part.strip() for part in raw_groups.split(",") if part.strip()]
+    groups = find_all(table, params.get("group_by", ""), ctx)
     if not groups:
         raise ValueError("set 'Group by' — circle packing needs at least one "
                          "column to nest by")
-    for column in groups:
-        if column not in table.columns:
-            available = ", ".join(str(c) for c in table.columns)
-            raise ValueError(f"Group by column {column!r} is not in the table "
-                             f"(has: {available})")
+    size_by = str(params.get("size_by", "") or "")
+    size_by = find(table, size_by) if size_by.strip() else None
+    unit = "rows" if size_by is None else reads(size_by)
+    picked = selected_values(params.get("selected", ""))
+    if not len(table):
+        ctx.log("no rows to draw")
+        return {"html": _NO_ROWS, "selected": picked, "table": table}
 
-    size_by = str(params.get("size_by", "") or "").strip()
-    if size_by and size_by not in table.columns:
-        raise ValueError(f"Size by column {size_by!r} is not in the table")
-
-    frame = table.copy()
-    for column in groups:
-        frame[column] = frame[column].astype(str).str.strip()
-    if size_by:
-        frame["_value"] = pd.to_numeric(frame[size_by], errors="coerce")
-        frame = frame[frame["_value"].notna() & (frame["_value"] > 0)]
-        unit = size_by
-    else:
-        frame["_value"] = 1.0
-        unit = "rows"
-    if frame.empty:
+    # By position, so that no heading of the table can be in the way.
+    names = pd.DataFrame({f"level {at}": _texts(table[column])
+                          for at, column in enumerate(groups)})
+    sizes = _sizes(ctx, table, size_by)
+    nameless = (names == "").any(axis=1)
+    below = ~nameless & (sizes < 0).fillna(False).astype(bool)
+    usable = ~nameless & (sizes > 0).fillna(False).astype(bool)
+    if not usable.any():
         raise ValueError(
-            f"nothing to draw — no row had a positive number in {size_by!r}"
-            if size_by else "nothing to draw — the table is empty")
+            "nothing to draw — no row has something in every group"
+            if size_by is None else
+            f"nothing to draw — no row had a positive number in '{unit}'"
+            + (" and something in every group" if nameless.any() else ""))
+    if not usable.all():
+        why = [f"{int(rows.sum()):,} {words}" for rows, words in (
+            (nameless, "with nothing in one of the groups"),
+            (below, "with a size below 0"),
+            (~(usable | nameless | below), "with no size")) if rows.any()]
+        amounts_lost = below.any() or (nameless & sizes.notna()
+                                       & (sizes != 0)).any()
+        (ctx.lost if amounts_lost else ctx.log)(
+            f"{int((~usable).sum()):,} of {len(table):,} rows are not drawn: "
+            f"{', '.join(why)}")
 
-    totals = frame.groupby(groups, as_index=False)["_value"].sum()
+    totals = names[usable].assign(size=sizes[usable]).groupby(
+        list(names.columns), as_index=False)["size"].sum()
 
     # A dict tree, built level by level. Circle packing wants leaves to
     # carry the value and branches to carry only children — d3's .sum()
@@ -221,20 +264,16 @@ def run(ctx, table):
         parent["value"] = round(float(row[-1]), 4)
 
     ctx.log(f"{len(totals)} leaf circle(s) over {len(groups)} level(s), "
-            f"{totals['_value'].sum():g} {unit} total")
+            f"{totals['size'].sum():g} {unit} total")
 
-    picked = selected_values(params.get("selected", ""))
+    drawn = {name for path in index for name in path}
+    picked = [as_offered(name, drawn) for name in picked]
     mode = str(params.get("on_click", "select one") or "nothing")
     filtered = table
     if mode != "nothing" and picked:
-        wanted = set(picked)
         # A click can land on any level, so a row matches if the name shows
         # up in any of the grouping columns.
-        keep = None
-        for column in groups:
-            hit = table[column].astype(str).str.strip().isin(wanted)
-            keep = hit if keep is None else (keep | hit)
-        filtered = table[keep]
+        filtered = table[names.isin(picked).any(axis=1)]
         ctx.log(f"clicked {', '.join(picked)}: kept {len(filtered)} of "
                 f"{len(table)} rows")
 

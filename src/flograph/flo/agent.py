@@ -256,7 +256,7 @@ class Conversation:
             self._typed |= found_in(text or "")
             self.toolbox.disclosure.learn_secrets(
                 [self.connection.api_key, *self._typed])
-            return self.toolbox.disclosure.scrub(text) if text is not None else ""
+            return self.toolbox.disclosure.typed_text(text or "")
 
         result.sent_text = self._ui(open_turn)
         # the level or the dials may have moved since the last turn

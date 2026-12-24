@@ -21,7 +21,7 @@ A rule is `columns  verb  argument`:
 | `scale` | `revenue scale green` | 2- or 3-colour heatmap across the column's range |
 | `bar` | `units bar blue` | in-cell data bar; a column with negatives splits from the centre |
 | `icons` | `score icons traffic` | a 3-tier icon set (`traffic`, `arrows`, `check`), split at the column's thirds — add `reverse` to flip it |
-| `iconmap` | `sla iconmap sla: ok=✓ green, breach=✗ red` | an icon per value; the glyph is any character or emoji, and a value may be a [[#value-patterns|pattern]] |
+| `iconmap` | `sla iconmap sla: ok=✓ green, breach=✗ red` | an icon per value; the glyph is any character or emoji, and a value may be a [[Conditional Formatting#value-patterns|pattern]] |
 | `… => bg / fg / bold` | `score >= 90 => bg green, bold` | highlight the cell when the test passes |
 | `… => row <colour>` | `status = fail => row red` | highlight the whole row |
 | `icon` (in a `=>`) | `20* = 1 => icon ✓ green` | place one icon where the test passes |
@@ -38,14 +38,26 @@ A rule is `columns  verb  argument`:
 | `label` | `revenue label "Revenue (£)"` | the header text to show; the real column name is what every rule, sort and export still uses |
 | `wrap` | `wrap` | let long text run onto more lines, growing the rows — the one rule that takes no columns |
 | `sort` | `revenue sort desc` | the order the table *opens* in — on the card, in a tile and on paper |
-| `total` | `total sum` · `price total average` | a total row — see [[#totals-and-groups|Totals and groups]] |
-| `group` | `group region, product` | rows gathered under a header you can fold — see [[#totals-and-groups|Totals and groups]] |
+| `total` | `total sum` · `price total average` | a total row — see [[Conditional Formatting#totals-and-groups|Totals and groups]] |
+| `group` | `group region, product` | rows gathered under a header you can fold — see [[Conditional Formatting#totals-and-groups|Totals and groups]] |
 | `on` (in a `=>`) | `profit < 0 => fg red, on totals` | draw on the total rows instead of (or as well as) the data rows |
 
-Tests for a highlight: `> < >= <= = !=`, `between 10 20`, `contains`,
-`starts with`, `ends with`, `matches` (regex), `is empty`, `is not empty`,
-`top N`, `bottom N`.
-`=` and `!=` take a [[#value-patterns|pattern]] — `status = late* => bg red`.
+Tests for a highlight: `> < >= <= = !=` (`==` and `<>` work too),
+`between 10 and 20`, `contains`, `starts with`, `ends with`, `matches`
+(regex), `is empty`, `is not empty`, `top N`, `bottom N`.
+`=` and `!=` take a [[Conditional Formatting#value-patterns|pattern]] — `status = late* => bg red`.
+
+A test goes by what a cell means, also when it is held as text: `> 1,000`
+finds `£1,250`, `> 9:30` finds `10:15`, and `> 03/04/2026` reads the date in the
+flow's date order. Write `50%`, not `50`, for a column that shows `12%`. A
+code such as `007` is matched as you write it, and so are upper and lower
+case. See
+[[Numbers Dates and Blanks#How values are compared|how values are compared]].
+
+A rule makes one test. For two, such as more than 1 and less than 3, put both
+in a **Conditional Column** step and colour by the column it makes. When a
+rule can't test a column, as with `amount > big`, the Log of the Show Table
+says why.
 
 **Best and worst.** `top 5` and `bottom 5` pick out the five largest and
 smallest values of the whole column — or a share of it, `top 10%` — so a
@@ -96,7 +108,7 @@ useful for exempting one column from a pattern rule like `FY* width 120`.
 `align` beats the column's own habit (numbers right, text left), and the
 header moves with it — as does a mark drawn *in place of* the value, so a
 column of ticks can be lined up with the columns beside it (see
-[[#showing-the-format-instead-of-the-value|showing the format instead of
+[[Conditional Formatting#showing-the-format-instead-of-the-value|showing the format instead of
 the value]]). `label` changes only what is *printed* on the header:
 rules, sorting, Ctrl+C and exports all still use the real column name, and
 resting the cursor on the header shows it.
@@ -117,6 +129,11 @@ printed report, which has no header to click at all. Clicking a header
 still wins on the card from then on — and the third click clears the sort
 back to the table's own order rather than back to this one, because "clear"
 means no sort. The default returns the next time the flow runs.
+
+A sort by a rule or by a click puts dates, amounts, percentages and times held
+as text in the order of what they mean, and dates such as 03/04/2026 in the
+flow's date order. In a column with more than 200,000 different values, only
+plain numbers are read. The rest goes by the alphabet.
 
 **Show Table** and **Table Style** both offer it as **Sort by** with a
 **Direction**, which is the same rule written for you; where both are set,
@@ -172,7 +189,7 @@ score   scale green only                    # a plain heatmap block
 ```
 
 A mark standing in for the value is the cell's whole content, so it sits
-where the column's [[#shaping-the-table|`align`]] rule puts it:
+where the column's [[Conditional Formatting#shaping-the-table|`align`]] rule puts it:
 
 ```
 flag    iconmap only sla: breach=✗, ok=✓
@@ -371,8 +388,9 @@ does. The quick way is Show Table's **Total row** dropdown — `sum`,
 `average`, `median`, `min`, `max`, `range`, `count` (cells with a value),
 `rows` (blanks included), `distinct`, `std`, `variance`, `first`, `last` or
 `mode` — which totals every number column, with **Total row at** (bottom,
-top or both) and **Total label** beside it. The rules box says the same
-thing, and says more:
+top or both) and **Total label** beside it. In a table of more than 5,000 rows,
+the total of a column of text can be blank for a moment. The rules box says the
+same thing, and says more:
 
 ```
 total sum                     # every number column, summed
@@ -385,7 +403,16 @@ id        total none          # and one left blank
 
 The dropdown comes first and the box refines it, a later line winning for
 the columns it names — so "sum" in the dropdown and `price total average`
-in the box sums everything but price. A total in the column's own units (a
+in the box sums everything but price.
+
+Amounts held as text can't be added up. The cell stays blank and the Log names
+the column: put a **Convert Types** step in front of the Show Table. The same
+goes for a `min` or `max` that the alphabet has wrong, such as 95 over 320. The
+other totals of the column are still shown. Counting works on any text, and
+`min` and `max` of dates held as text go by the date. A true/false column has a
+total only if you name it.
+
+A total in the column's own units (a
 sum, an average, a min) takes the column's `format`; a count does not, so
 a money column's count never prints as `$12`.
 
@@ -483,7 +510,8 @@ headings folded sum                        # every heading, at once
   a **summary** worked out across each row of the columns it folds. It is
   headed by the aggregation and named after the heading, so a rule reaches
   it by that name (`Q1 scale green`), it sorts, and a **Total row** totals
-  it like any column.
+  it like any column. If one of its columns holds amounts as text, the summary
+  stays blank, because it would be too low without that column.
 * `keep <column>`: that column alone. It is one of the heading's columns
   while the heading is open, and a heading above it does not count it
   twice — `2024 sum` adds up the months, not the months and the quarter
@@ -517,12 +545,12 @@ sla       iconmap: 1=✓ green, 0=✗ red
 colour (`ok=green white`) to choose the ink yourself. `iconmap` places a
 glyph. Both take `only` to draw the format *instead of* the value —
 `status colormap only: fail=red` is a status block with no word in it. A
-value on the left of an `=` may be a [[#value-patterns|pattern]]
+value on the left of an `=` may be a [[Conditional Formatting#value-patterns|pattern]]
 (`late*=red`), so one line can stand for a family of values.
 
 **Leave the source column out** — nothing before the colon — and each
 column the rule draws in reads *its own* value. That is the only spelling
-that means anything under a [[#column-patterns|pattern]]: `20* iconmap:
+that means anything under a [[Conditional Formatting#column-patterns|pattern]]: `20* iconmap:
 1=✓ green` ticks each year column on its own numbers, where naming one
 source column would paint that column's answer into all of them. Name a
 source (`product colormap severity: high=red`) when the decision really
@@ -807,6 +835,11 @@ green` — is about each **cell**, so it tests the aggregated number. A
 `scale`, `bar` or icon set is then measured across the **whole matrix**,
 the way a heatmap of a pivot is read, rather than one column at a time.
 Rules naming the row columns (`region bold`) work as they always did.
+
+The columns are the combinations that occur in your rows. With **Columns**
+`year, quarter` and no rows for the last quarter of 2026, there is no column
+for it. Amounts held as text stop the matrix, with a button that puts Convert
+Types in front.
 
 Some things have nowhere to go in a matrix, and are left out with a note in
 the log saying so: a rule drawing in a column the pivot used up (`status

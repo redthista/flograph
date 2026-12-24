@@ -7,6 +7,7 @@ Name the **Target** — the column to predict. **Feature columns** are what it
 learns from; leave them empty to use every other number column. Text columns
 have to be turned into numbers first (One-Hot Encode or Label Encode), and
 gaps filled (Missing Values) — the node says so rather than guessing.
+Amounts held as text need Convert Types in front.
 
 **Task**: *regression* predicts a quantity (a price, a count); *classification*
 predicts a class (churned or not, a product type). *auto* reads the target:
@@ -27,7 +28,7 @@ Needs scikit-learn (Tools ▸ Manage Packages…).
 NODE = {
     "label": "Train Model",
     "category": "ML",
-    "version": "1.0",
+    "version": "1.1",
     "inputs": [("table", "dataframe")],
     "outputs": [("model", "object"), ("metrics", "dataframe"),
                 ("importances", "dataframe")],
@@ -49,22 +50,80 @@ PARAMS = [
 ]
 
 
+def _features(ctx, table, setting, target):
+    """The number columns to go by, and the table with those as plain numbers.
+    Amounts held as text stop here, with the fix."""
+    from flograph.core.amounts import is_number, look, ready, value_columns
+    from flograph.core.headings import find_all
+
+    columns = find_all(table, setting, ctx)
+    if target in columns:
+        raise ValueError(f"'{target}' is the target — it can't also be a "
+                         "feature")
+    if not columns:
+        once = table.loc[:, ~table.columns.duplicated(keep=False)]
+        found = [c for c in value_columns(once, [target], ctx, flags=True)
+                 if is_number(once[c])]
+        # An object column of numbers was never taken by itself before. One
+        # with blanks would stop a step that worked, so it is only named.
+        left = [c for c in found if once[c].dtype == object
+                and once[c].isna().any()]
+        if left:
+            ctx.log(f"Left out, as they have blanks: "
+                    f"{', '.join(map(str, left))}. Name the columns to use "
+                    f"them.")
+        columns = [c for c in found if c not in left]
+        if not columns and len(table):
+            raise ValueError("no numeric feature columns — name them in "
+                             "'Feature columns', or encode text columns first")
+    words = [str(c) for c in columns if not is_number(table[c])
+             and look(table[c]).kind in ("words", "numbers")]
+    if words:
+        raise ValueError(
+            f"feature columns {words} aren't numbers — encode them first "
+            "with One-Hot Encode or Label Encode")
+    return columns, ready(table, columns, "fit", ctx=ctx)
+
+
+def _target(ctx, y, name, task):
+    """What to predict: numbers as numbers, however they are held. Text is a
+    class for each different value, unless a quantity was asked for."""
+    from pandas.api.types import infer_dtype
+
+    from flograph.core.amounts import amounts, is_number, look
+
+    if infer_dtype(y, skipna=True) == "boolean":
+        return y.astype(bool) if y.dtype == object else y
+    kind = look(y).kind
+    if is_number(y) or task == "regression":
+        return amounts(y, name, "fit", ctx, plain=kind == "plain")
+    if task == "auto" and kind in ("plain", "marked") and y.astype(
+            str).str.contains(r"\d[.,]\d").any():
+        return amounts(y, name, "fit", ctx)         # 9.50 is no class
+    if kind in ("plain", "marked", "mixed"):
+        ctx.log(f"'{name}' is text, so every different value in it is a "
+                f"class. To predict an amount, turn it into numbers first "
+                f"with Convert Types.")
+    return y
+
+
 def run(ctx, table):
     from flograph.core import mlkit
+    from flograph.core.headings import find, heading_text
 
     p = ctx.params
-    target = str(p["target_column"]).strip()
-    if not target:
+    if not str(p["target_column"]).strip():
         raise ValueError("no target — set 'Target' to the column to predict")
-    if target not in table.columns:
-        raise ValueError(f"column {target!r} not in table")
+    target = find(table, str(p["target_column"]))
     rows = table[table[target].notna()]
     if len(rows) < 2:
-        raise ValueError(f"{target!r} has fewer than two values to learn from")
+        raise ValueError(f"'{target}' has fewer than two values to learn from")
 
-    columns = mlkit.features(rows, p["feature_columns"], target)
+    columns, rows = _features(ctx, rows, p["feature_columns"], target)
     x = mlkit.matrix(rows, columns)
-    y = rows[target]
+    # The model keeps the headings, and takes them only as text.
+    x.columns = columns = list(map(heading_text, columns))
+    y = _target(ctx, rows[target], target, p["task"])
     task = mlkit.resolve_task(p["task"], y)
     model = mlkit.build_model(task, p["algorithm"], p["seed"], p["trees"])
 

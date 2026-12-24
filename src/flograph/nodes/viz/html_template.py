@@ -49,6 +49,9 @@ arithmetic lives, so the tokens stay a simple lookup:
     title  = Q3 by region      # a literal
     money  = revenue           # another name for a column
 
+Amounts held as text are read, £1,234.50 as 1234.5. A cell that is no number
+is in no total, and the step says so.
+
 **Styling.** The page is built from a small set of class names — `sheet`,
 `grid`, `row`, `stack`, `split`, `card`, `title`, `subtitle`, `label`,
 `big`, `huge`, `muted`, `accent`, `mono`, `num`, `chip`, `track` + `bar`,
@@ -98,7 +101,7 @@ into a report, and what a colleague sees when you send them the file from
 NODE = {
     "label": "HTML Template",
     "category": "Viz",
-    "version": "1.0",
+    "version": "1.1",
     "card": "webview",
     "interactive": True,
     "inputs": [("data", "dataframe", {"optional": True}),
@@ -253,7 +256,7 @@ function pick(name) {
 """
 
 
-def _pick_columns(rows, params):
+def _pick_columns(data, rows, params):
     """Which column is the name and which is the number.
 
     Named settings win; otherwise the first text-ish column is the label and
@@ -261,17 +264,19 @@ def _pick_columns(rows, params):
     dropping the node on a table and seeing something — both are one click
     to override, and the log says what it chose.
     """
+    from types import SimpleNamespace
+
+    from flograph.core.headings import find, twins
     from flograph.core.infographic import to_number
 
     names = list(rows[0].keys()) if rows else []
-    label = str(params.get("label_column", "") or "").strip()
-    value = str(params.get("value_column", "") or "").strip()
-    if label and label not in names and names:
-        raise ValueError(f"Label column {label!r} is not in the table "
-                         f"(has: {', '.join(names)})")
-    if value and value not in names and names:
-        raise ValueError(f"Value column {value!r} is not in the table "
-                         f"(has: {', '.join(names)})")
+    table = data if hasattr(data, "columns") else SimpleNamespace(
+        columns=names)
+    label, value = (str(params.get(key, "") or "").strip()
+                    for key in ("label_column", "value_column"))
+    if names:
+        label, value = (name and str(find(table, name))
+                        for name in (label, value))
 
     def numeric(name):
         seen = [to_number(row.get(name)) for row in rows[:40]]
@@ -283,23 +288,27 @@ def _pick_columns(rows, params):
     if not label:
         label = next((n for n in names if n != value and not numeric(n)),
                      next((n for n in names if n != value), ""))
+    twins(table, [name for name in (label, value) if name])
     return label, value
 
 
 def run(ctx, data=None, style=None):
     import json
+    import re
 
     import pandas as pd
 
     from flograph.core import infographic, visual_style
+    from flograph.core.conditions import same_value
     from flograph.core.controls import selected_values
+    from flograph.core.headings import find, reads
 
     params = ctx.params
     rows = infographic.rows_from_frame(data)
     limit = int(params.get("rows", 0) or 0)
     shown = rows[:limit] if limit > 0 else rows
 
-    label_column, value_column = _pick_columns(shown, params)
+    label_column, value_column = _pick_columns(data, shown, params)
     value_format = str(params.get("value_format", "") or "")
 
     picked = selected_values(params.get("selected", ""))
@@ -340,8 +349,8 @@ def run(ctx, data=None, style=None):
     page_values = {
         "_title": str(params.get("title", "") or ""),
         "_subtitle": str(params.get("subtitle", "") or ""),
-        "_unit": value_column or "rows",
-        "_dimension": label_column or "",
+        "_unit": reads(value_column) or "rows",
+        "_dimension": reads(label_column),
         "_total": infographic.format_value(total, value_format),
         "_max": infographic.format_value(
             infographic.aggregate("max", [r.get("_raw") for r in shown]),
@@ -372,6 +381,10 @@ def run(ctx, data=None, style=None):
         row=int(params.get("row", 0) or 0),
         palette=tok["palette"],
         values=page_values)
+    compared = re.search(r"_(total|avg|max|share|pct|rank)\b", template)
+    infographic.say_left_out(
+        ctx, shown, params.get("bindings", ""),
+        [value_column] if value_column and compared else [])
 
     if mode != "nothing":
         body += (_CLICK_JS
@@ -391,11 +404,11 @@ def run(ctx, data=None, style=None):
             + f", {tok['theme']} theme")
 
     filtered = data if data is not None else pd.DataFrame()
-    # `label_column` came back as text (a row dict's keys are strings), so a
-    # frame with non-string column names would not answer to it.
-    if (picked and data is not None and len(data)
-            and label_column in data.columns):
-        keep = data[label_column].astype(str).str.strip().isin(set(picked))
+    if picked and label_column and hasattr(data, "columns") and len(data):
+        cells = data[find(data, label_column)]
+        keep = same_value(cells, picked)
+        if "" in picked:                # a block without a label
+            keep |= cells.isna()
         filtered = data[keep]
         ctx.log(f"clicked {', '.join(picked)}: kept {len(filtered)} of "
                 f"{len(data)} rows")

@@ -21,13 +21,15 @@ to the grid, so =SUM(A1:A999) sums however much of column A exists.
 """
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from typing import Optional
 
 from .functions import call_function
 from .values import (ERR_DIV0, ERR_NAME, ERR_NUM, ERR_VALUE, FormulaError,
-                     RangeValue, as_date, date_text, to_bool, to_number,
-                     to_text)
+                     RangeValue, WrongOrder, as_date, asked_date, check_order,
+                     comparable, date_text, needed_date, read_number, to_bool,
+                     to_number, to_text)
 
 
 class FormulaSyntaxError(ValueError):
@@ -148,10 +150,9 @@ def tokenize(src: str) -> list[Token]:
                     while j < n and src[j].isdigit():
                         j += 1
             text = src[i:j]
-            try:
-                number = float(text)
-            except ValueError:
-                raise FormulaSyntaxError(f"bad number {text!r}") from None
+            number = read_number(text)
+            if number is None:
+                raise FormulaSyntaxError(f"bad number {text!r}")
             tokens.append(Token("num", text, value=number))
             i = j
             continue
@@ -461,12 +462,16 @@ def _compare(op: str, a, b):
         x, y = a, b
     elif isinstance(a, str) and isinstance(b, str):
         da, db = as_date(a), as_date(b)
+        if da is None or db is None:        # 12-05-26 is a date beside one
+            da, db = da or db and asked_date(a), db or da and asked_date(b)
         if da is not None and db is not None:
             x, y = da, db                   # 7/10/2026 = 2026-10-07
         else:
             x, y = a.casefold(), b.casefold()   # Excel compares text case-blind
+            if x != y:
+                check_order((a,), b)
     else:
-        na, nb = to_number(a), to_number(b)
+        na, nb = comparable(a), comparable(b)
         if isinstance(na, FormulaError) or isinstance(nb, FormulaError):
             if op == "=":
                 return False
@@ -493,7 +498,7 @@ def _date_arithmetic(op: str, left, right):
     number of days is a date, and a date minus a date is the days between.
     None when neither side is a date (the sum is ordinary arithmetic)."""
     from datetime import timedelta
-    dl, dr = as_date(left), as_date(right)
+    dl, dr = needed_date(left), needed_date(right)
     if dl is None and dr is None:
         return None
     if dl is not None and dr is not None:
@@ -504,16 +509,24 @@ def _date_arithmetic(op: str, left, right):
         days = to_number(right)
         if isinstance(days, FormulaError):
             return days
-        moment = dl + timedelta(days=days if op == "+" else -days)
-        return date_text(moment, keep_time=bool(days % 1) or bool(
-            dl.hour or dl.minute or dl.second))
-    if op == "-":
+        if op == "-":
+            days = -days
+    elif op == "-":
         return FormulaError(ERR_VALUE, "a number minus a date")
-    days = to_number(left)
-    if isinstance(days, FormulaError):
-        return days
-    moment = dr + timedelta(days=days)
-    return date_text(moment, keep_time=bool(days % 1))
+    else:
+        days = to_number(left)
+        if isinstance(days, FormulaError):
+            return days
+    try:
+        moment = (dl or dr) + timedelta(days=days)
+    except (OverflowError, ValueError):
+        return FormulaError(ERR_NUM, "outside the calendar")
+    return date_text(moment, keep_time=bool(days % 1) or dl is not None
+                     and bool(dl.hour or dl.minute or dl.second))
+
+
+_MINDS_ERRORS = {"IFERROR", "IFNA", "ISERROR", "ISNA", "ISBLANK", "ISNUMBER",
+                 "ISTEXT", "ISLOGICAL", "IFS", "SWITCH", "CHOOSE"}
 
 
 def evaluate(node, get_cell, bounds: tuple[int, int]):
@@ -619,8 +632,15 @@ def evaluate(node, get_cell, bounds: tuple[int, int]):
                                        width))
             else:
                 args.append(evaluate(arg, get_cell, bounds))
+        for arg, value in zip(node.args, args):
+            # =COUNTIF([Pric],1) counts nothing, and that is no answer. An
+            # error in a cell of a range is for the function to deal with.
+            if isinstance(arg, ErrLit) and node.name not in _MINDS_ERRORS:
+                return value
         try:
             return call_function(node.name, args)
+        except WrongOrder:
+            raise
         except Exception as exc:   # a function bug must not kill the app
             return FormulaError(ERR_VALUE, str(exc))
     return FormulaError(ERR_VALUE, f"cannot evaluate {type(node).__name__}")
@@ -729,16 +749,56 @@ def bind_column_refs(node, row: int, columns: list[str], n_rows: int):
     return rebuild(node)
 
 
+def _well_formed(src: str, cells=None) -> Optional[list[Token]]:
+    """The tokens of a formula that is to be rewritten, or None where it
+    doesn't parse. A word in it may be a defined name, and stands for a
+    value. One in `cells`, which has its column, may end a range: it comes
+    as a reference with the name as its value."""
+    try:
+        tokens = tokenize(src[1:])
+        if cells:
+            tokens = [Token("ref", token.text, token.text,
+                            col=cells[token.text.casefold()])
+                      if token.kind == "ident"
+                      and token.text.casefold() in cells else token
+                      for token in tokens]
+        _Parser([Token("num", "0", 0.0) if token.kind == "ident"
+                 and not (after and after.kind == "lp") else token
+                 for token, after in zip(tokens, [*tokens[1:], None])]).parse()
+    except FormulaSyntaxError:
+        return None
+    return tokens
+
+
+def columns_read(src: str, columns: dict, names: dict, cells: dict) -> set:
+    """The places of the columns that a formula reads: by letter, by name
+    (`columns`: {name in small letters: place}), and through the defined
+    `names` ({name in small letters: target}), of which `cells` has those of
+    a single cell (names.columns_of)."""
+    out: set = set()
+    tokens = _well_formed(src, cells) or []
+    for i, token in enumerate(tokens):
+        word = token.text.casefold()
+        if token.kind == "colref":
+            out |= {columns.get(token.value.casefold())} - {None}
+        elif token.kind == "ident" or token.value and token.kind == "ref":
+            if word in names:
+                out |= columns_read("=" + names[word], {}, {}, {})
+        if token.kind == "ref":
+            end = tokens[i + 2] if [t.kind for t in tokens[i + 1:i + 3]] \
+                == ["colon", "ref"] else token
+            out.update(range(min(token.col, end.col),
+                             max(token.col, end.col) + 1))
+    return out
+
+
 def rename_column_in_formulas(src: str, old: str, new: str) -> str:
     """Rewrite [old]/[@old] references when a column is renamed, so
     formulas follow the column. Non-formulas and unparseable formulas come
     back unchanged."""
     if not (isinstance(src, str) and src.startswith("=") and src != "="):
         return src
-    try:
-        tokens = tokenize(src[1:])
-        _Parser(list(tokens)).parse()
-    except FormulaSyntaxError:
+    if (tokens := _well_formed(src)) is None:
         return src
     out, changed = [], False
     for token in tokens:
@@ -762,10 +822,7 @@ def translate(src: str, drow: int, dcol: int) -> str:
         return src
     if drow == 0 and dcol == 0:
         return src
-    try:
-        tokens = tokenize(src[1:])
-        _Parser(list(tokens)).parse()   # only rewrite well-formed formulas
-    except FormulaSyntaxError:
+    if (tokens := _well_formed(src)) is None:
         return src
     out = []
     for token in tokens:
@@ -781,7 +838,112 @@ def translate(src: str, drow: int, dcol: int) -> str:
     return "=" + "".join(out)
 
 
+def follow_row(src: str, old: int, new: int) -> str:
+    """A formula whose row went from `old` to `new` as rows changed places (a
+    sort, a move): what it reads of its own row goes along, so that the row
+    keeps its total. A "$" pin stays, and so does a reference to another row
+    or to several (the SUM of =C2/SUM(C1:C9)): shifted along as in a copy, it
+    would add up other rows, or run off the sheet."""
+    if old == new or str(old + 1) not in src:
+        return src
+    if (tokens := _well_formed(src)) is None:
+        return src
+    out = [token.text for token in tokens]
+    for i, token in enumerate(tokens):
+        if token.kind != "ref" or token.row != old or token.row_abs:
+            continue
+        ends = [tokens[at + step] for at, step in ((i - 1, -1), (i + 1, 1))
+                if 0 <= at < len(tokens) and tokens[at].kind == "colon"]
+        if all(end.row == old or end.row_abs for end in ends):
+            out[i] = ref_text(new, token.col, False, token.col_abs)
+    return "=" + "".join(out)
+
+
+def _by_position(texts: list) -> bool:
+    """Is this column one formula filled down that reads the rows around its
+    own: a running balance, the change since the row above, a moving average?
+    It may start with blanks, and with another formula (=B1 over =C1+B2)."""
+    end = len(texts)
+    while end and not texts[end - 1].strip():
+        end -= 1
+    at = next((i for i in range(end) if texts[i].strip()), end) + 1
+    if end - at < 2 or texts[at - 1][:1] != "=" or (
+            follow_row(texts[at], at, at + 1) == translate(texts[at], 1, 0)):
+        return False
+    return all(texts[i].upper() == translate(texts[i - 1], 1, 0).upper()
+               for i in range(at + 1, end))
+
+
+def follow_rows(texts: list, came: list) -> list:
+    """A column's cells after the rows changed places, `came` having the old
+    row of each new one. What reads the rows around it goes by where it
+    stands, so it stays there; any other cell goes with its row, and a
+    formula with what it reads of that row (follow_row)."""
+    if _by_position(texts):
+        return texts
+    out = []
+    # Most are one formula filled down. Where each mention of the row's number
+    # in it was such a reference, it is just written over in the next ones.
+    just_that: dict = {}
+    for new, old in enumerate(came):
+        src = texts[old]
+        if new != old and src[:1] == "=":
+            shape = src.replace(str(old + 1), "\0")
+            over = shape.replace("\0", str(new + 1))
+            if not just_that.get(shape):
+                moved = follow_row(src, old, new)
+                just_that[shape] = moved == over
+                over = moved
+            src = over
+        out.append(src)
+    return out
+
+
 # ------------------------------------------------- structural ref shifting
+
+def _rewritten(src: str, by_row: bool, place, cells=None) -> str:
+    """`src` with the rows, or columns, in its references as `place(lo, hi)`
+    has them now, the same one twice for a single cell; None is #REF!.
+    Column-name references ([Price], [@Price]) need nothing: they name the
+    column, not its position. Nor do the names of `cells`, which move by
+    themselves; `place` is told where one ends a range. Non-formulas and
+    unparseable formulas come back unchanged."""
+    if not isinstance(src, str) or not src.startswith("=") or src == "=":
+        return src
+    if (tokens := _well_formed(src, cells)) is None:
+        return src
+
+    def position(token: Token) -> int:
+        return token.row if by_row else token.col
+
+    def moved(token: Token, index: int) -> str:
+        if token.value:
+            return token.text
+        row, col = (index, token.col) if by_row else (token.row, index)
+        return ref_text(row, col, token.row_abs, token.col_abs)
+
+    out: list[str] = []
+    changed = False
+    i = 0
+    while i < len(tokens):
+        token = tokens[i]
+        if token.kind != "ref":
+            out.append(token.text)
+            i += 1
+            continue
+        ends = [token]
+        if i + 2 < len(tokens) and tokens[i + 1].kind == "colon" \
+                and tokens[i + 2].kind == "ref":
+            ends = sorted((token, tokens[i + 2]), key=position)
+        was = position(ends[0]), position(ends[-1])
+        names = [position(end) for end in ends if end.value]
+        now = place(*was, *names)
+        changed = changed or now != was and len(names) < len(ends)
+        out.append("#REF!" if now is None else ":".join(
+            moved(end, index) for end, index in zip(ends, now)))
+        i += 2 * len(ends) - 1
+    return "=" + "".join(out) if changed else src
+
 
 def shift_for_structure(src: str, axis: str, at: int, count: int) -> str:
     """Rewrite A1 references after rows or columns were inserted or
@@ -793,78 +955,80 @@ def shift_for_structure(src: str, axis: str, at: int, count: int) -> str:
     sheet changing shape under it. A negative ``count`` deleted
     ``-count`` starting at ``at``: references past the gap move back, a
     lone reference into the gap becomes #REF!, and a range loses the
-    deleted part of itself (#REF! only when all of it went).
-
-    Column-name references ([Price], [@Price]) need nothing: they name the
-    column, not its position. Non-formulas and unparseable formulas come
-    back unchanged."""
-    if (count == 0 or not isinstance(src, str) or not src.startswith("=")
-            or src == "="):
-        return src
-    try:
-        tokens = tokenize(src[1:])
-        _Parser(list(tokens)).parse()
-    except FormulaSyntaxError:
-        return src
-    by_row = axis == "row"
+    deleted part of itself (#REF! only when all of it went)."""
     gone_end = at - count   # first index past a deletion
 
-    def position(token: Token) -> int:
-        return token.row if by_row else token.col
-
-    def moved(token: Token, index: int) -> str:
-        row, col = (index, token.col) if by_row else (token.row, index)
-        return ref_text(row, col, token.row_abs, token.col_abs)
-
-    def single(token: Token) -> Optional[int]:
-        index = position(token)
+    def place(lo: int, hi: int) -> Optional[tuple[int, int]]:
         if count > 0:
-            return index + count if index >= at else index
-        if index < at:
-            return index
-        if index >= gone_end:
-            return index + count
-        return None   # the cell it named was deleted
+            return (lo + count if lo >= at else lo,
+                    hi + count if hi >= at else hi)
+        lo = lo if lo < at else lo + count if lo >= gone_end else at
+        hi = hi if hi < at else hi + count if hi >= gone_end else at - 1
+        return (lo, hi) if lo <= hi else None
 
-    out: list[str] = []
-    changed = False
-    i = 0
-    while i < len(tokens):
-        token = tokens[i]
-        is_range = (token.kind == "ref" and i + 2 < len(tokens)
-                    and tokens[i + 1].kind == "colon"
-                    and tokens[i + 2].kind == "ref")
-        if is_range:
-            first, last = token, tokens[i + 2]
-            lo, hi = sorted((position(first), position(last)))
-            if count > 0:
-                new_lo = lo + count if lo >= at else lo
-                new_hi = hi + count if hi >= at else hi
-            else:
-                new_lo = lo if lo < at else (
-                    lo + count if lo >= gone_end else at)
-                new_hi = hi if hi < at else (
-                    hi + count if hi >= gone_end else at - 1)
-            if new_hi < new_lo:
-                out.append("#REF!")
-            else:
-                start_tok, end_tok = ((first, last)
-                                      if position(first) <= position(last)
-                                      else (last, first))
-                out.append(moved(start_tok, new_lo) + ":"
-                           + moved(end_tok, new_hi))
-            changed = changed or (new_lo, new_hi) != (lo, hi)
-            i += 3
-            continue
-        if token.kind == "ref":
-            index = single(token)
-            if index is None:
-                out.append("#REF!")
-                changed = True
-            else:
-                out.append(moved(token, index))
-                changed = changed or index != position(token)
-        else:
-            out.append(token.text)
-        i += 1
-    return "=" + "".join(out) if changed else src
+    return _rewritten(src, axis == "row", place) if count else src
+
+
+#: What goes by the place of a cell in its range, where a SUM doesn't.
+_BY_PLACE = re.compile(
+    r"\b(?:[VX]LOOKUP|INDEX|MATCH|SUMPRODUCT|CONCAT|TEXTJOIN|COUNTIFS"
+    r"|(?:SUM|AVERAGE)IFS?|M(?:AX|IN)IFS)\s*\(", re.IGNORECASE)
+
+
+def follow_layout(src: str, now: dict) -> str:
+    """A formula after the sheet's columns were laid out anew, `now` having
+    the new place of each and None for one that is gone: it goes on reading
+    the columns it read, and a range takes in new ones between its own.
+    #REF! where one of them is gone, where those of a range don't stand side
+    by side any more, and where a lookup would count to another column."""
+    by_place = "(" not in src or _BY_PLACE.search(src) is not None
+    taken = set(now.values())
+
+    def place(lo: int, hi: int, *_names) -> Optional[tuple[int, int]]:
+        places = [now[col] for col in range(lo, hi + 1) if col in now]
+        if not places:
+            return lo, hi               # outside the table as it is
+        if None in places:
+            return None
+        inside = range(min(places), max(places) + 1)
+        others = [at for at in inside if at not in places]
+        if by_place and places != list(inside) or others and (
+                places != sorted(places) or not taken.isdisjoint(others)):
+            return None
+        return inside[0], inside[-1] + hi - lo + 1 - len(places)
+
+    return _rewritten(src, False, place)
+
+
+def follow_columns(src: str, now: dict, dragged, cells=None
+                   ) -> tuple[str, bool]:
+    """A formula after columns changed places, `now` having the new place of
+    each: it goes on reading the columns it read, "$" pins included. A range
+    does so where they still stand side by side. Where they don't, it keeps
+    those that weren't `dragged`, and takes in what was dropped among them.
+    Also whether that, or another order in a range where it counts, gives
+    the formula something else to read. A name's range may be read by any
+    formula, so there it always counts. `cells` has the columns of the names
+    that stand for one cell (names.columns_of), which may end a range."""
+    other = False
+    by_place = "(" not in src or _BY_PLACE.search(src) is not None
+
+    def place(lo: int, hi: int, *names) -> tuple[int, int]:
+        nonlocal other
+        places = [now.get(col, col) for col in range(lo, hi + 1)]
+        if max(places) - min(places) > hi - lo:
+            other = True
+            places = [now.get(col, col) for col in range(lo, hi + 1)
+                      if col not in dragged] or places
+        elif by_place and places != sorted(places):
+            other = True
+        ends = min(places), max(places)
+        for name in names:      # it is where its cell went: at which end?
+            at = now.get(name, name)
+            if at not in ends:
+                other = True
+            elif at != ends[name == hi]:
+                ends = ends[::-1]
+        return ends
+
+    return _rewritten(src, False, place, cells), other

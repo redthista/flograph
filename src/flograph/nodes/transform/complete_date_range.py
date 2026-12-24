@@ -9,12 +9,17 @@ group on its own (one series per product, say); the group values are copied
 onto the added rows. *Span* decides the ends: each group's own first and last
 date, the whole table's, or an explicit *From* / *To*. Within a group each date
 may appear once — aggregate first if it doesn't. Dates are floored to the step
-(a week starts on Monday), and rows with no date are kept at the end.
+(a week starts on Monday), and rows with no date are kept at the end. Real rows
+outside *From* and *To* are left out, and the log says how many.
+
+Only the added rows are filled: a cell that was blank stays blank. Text is
+read as dates in the flow's date order, or day first when that is ticked;
+2026-04-03 is never in doubt.
 """
 NODE = {
     "label": "Complete Date Range",
     "category": "Transform",
-    "version": "1.0",
+    "version": "1.1",
     "inputs": [("table", "dataframe")],
     "outputs": [("table", "dataframe")],
 }
@@ -36,107 +41,152 @@ PARAMS = [
      "visible_when": {"span": ["explicit"]}},
     {"name": "fill", "type": "choice", "label": "Fill added rows with",
      "options": ["empty", "zero", "forward fill"], "default": "empty"},
-    {"name": "dayfirst", "type": "bool", "label": "Day first (03/04 = 3 April)",
-     "default": False},
+    {"name": "dayfirst", "type": "bool", "label":
+     "Day first, whatever the flow's order", "default": False},
 ]
 
 _FREQ = {"day": "D", "week": "W-SUN", "month": "M", "quarter": "Q", "year": "Y"}
 
 
-def run(ctx, table):
-    import warnings
+
+def _dates(ctx, table, col, own):
+    import pandas as pd
+
+    from flograph.core.dates import to_dates
+
+    dates = pd.to_datetime(to_dates(table[col], col, ctx, own))
+    if len(dates) and dates.isna().all():
+        raise ValueError(f"column {str(col)!r} has no values that parse as "
+                         "dates")
+    return dates if dates.dt.tz is None else dates.dt.tz_localize(None)
+
+
+def _typed(label, text, own):
+    """A date typed into a setting; a month, a quarter or a year is its first
+    day."""
+    import re
 
     import pandas as pd
+
+    from flograph.core import dates
+
+    if text in ("today", "now"):
+        return pd.Timestamp.now()
+    found = dates.span(text, own)
+    if found:
+        return found[0].tz_localize(None)
+    if re.fullmatch(r"\d{4}-?[Qq][1-4]", text):
+        return pd.Period(text).start_time
+    asked = own or dates.order()
+    turned = dates.one(text, "month" if asked == "day" else "day")
+    if turned is None:
+        raise ValueError(f"{label!r} {text!r} is not a date")
+    raise ValueError(f"{label!r} {text!r} can't be {asked} first, the order "
+                     f"it is read in. Write it as {turned:%Y-%m-%d}")
+
+
+def _zeros(ctx, column, cells, added):
+    """`cells` with 0 in the added rows, if it is a column of numbers."""
+    from pandas.api.types import infer_dtype, is_bool_dtype
+
+    from flograph.core.amounts import is_number, look
+
+    if is_number(cells) and not is_bool_dtype(cells.dtype) \
+            and infer_dtype(cells, skipna=True) != "boolean":
+        # In a column of Decimals a Decimal 0, to go on adding up exactly.
+        one = cells.dropna().iloc[:1]
+        cells = cells.copy()
+        cells[added] = type(one.iloc[0])(0) if cells.dtype == object else 0
+    elif look(cells).kind in ("plain", "marked", "mixed"):
+        ctx.lost(f"The added rows are blank in '{column}', and not 0: it "
+                 "holds its numbers as text. Put a Convert Types step in "
+                 "front of this one.")
+    return cells
+
+
+def run(ctx, table):
+    import numpy as np
+    import pandas as pd
+
+    from flograph.core.headings import find, find_all
+    from flograph.core.pairing import whole_safe
 
     p = ctx.params
     col = p["date_column"].strip()
     if not col:
         raise ValueError("no column selected — set 'Date column'")
-    if col not in table.columns:
-        raise ValueError(f"column {col!r} not in table")
-    groups = [c.strip() for c in p["group_by"].split(",") if c.strip()]
-    bad = [g for g in groups if g not in table.columns]
-    if bad:
-        raise ValueError(f"group columns not in table: {bad}")
+    col = find(table, col)
+    groups = find_all(table, p["group_by"], ctx)
     if col in groups:
         raise ValueError("the date column cannot also be a group column")
 
-    dayfirst = bool(p.get("dayfirst", False))
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", UserWarning)
-        dates = pd.to_datetime(table[col], errors="coerce", dayfirst=dayfirst)
-    if dates.isna().all():
-        raise ValueError(f"column {col!r} has no values that parse as dates")
-    if dates.dt.tz is not None:
-        dates = dates.dt.tz_localize(None)
+    own = "day" if p.get("dayfirst") else ""
+    period = _FREQ[p["step"]]
 
-    freq = _FREQ[p["step"]]
-    period = "W-SUN" if freq == "W-SUN" else freq
-    # Floor to the step: a period's start is its canonical date.
-    floored = dates.dt.to_period(period).dt.start_time
-    work = table.copy()
-    work[col] = floored
-    undated = work[floored.isna()]
-    work = work[floored.notna()]
+    def steps(dates):
+        """Which day, week or month each date is in, counted from 1970."""
+        return pd.Series(dates).dt.to_period(period).array.asi8
 
-    key = groups + [col]
-    if work.duplicated(subset=key).any():
-        raise ValueError(
-            f"{col!r} has repeated dates within a group — aggregate to one "
-            "row per date first (Group By)")
-
-    def span_of(frame):
-        return (frame[col].min(), frame[col].max())
-
-    if p["span"] == "explicit":
-        lo = pd.to_datetime(p["start"].strip() or None, dayfirst=dayfirst)
-        hi = pd.to_datetime(p["end"].strip() or None, dayfirst=dayfirst)
-        if pd.isna(lo) or pd.isna(hi):
-            raise ValueError("'explicit' span needs both 'From' and 'To'")
-        lo = pd.Period(lo, period).start_time
-        hi = pd.Period(hi, period).start_time
-        fixed = (lo, hi)
-    elif p["span"] == "whole table":
-        fixed = span_of(work)
-    else:
-        fixed = None
-
-    def full(lo, hi):
-        return pd.period_range(lo, hi, freq=period).start_time
-
-    pieces = []
+    dates = _dates(ctx, table, col, own)
+    dated = np.flatnonzero(dates.notna())
+    undated = np.flatnonzero(dates.isna())
+    when = steps(dates.iloc[dated])
     if groups:
-        for gvals, sub in work.groupby(groups, dropna=False, sort=True):
-            ctx.check_cancelled()
-            lo, hi = fixed or span_of(sub)
-            gvals = gvals if isinstance(gvals, tuple) else (gvals,)
-            idx = full(lo, hi)
-            sub = sub.set_index(col).reindex(idx)
-            sub.index.name = col
-            for g, v in zip(groups, gvals):
-                sub[g] = v
-            pieces.append(sub.reset_index())
+        group = table[groups].iloc[dated].reset_index(drop=True).groupby(
+            groups, dropna=False, observed=True).ngroup().to_numpy()
     else:
-        lo, hi = fixed or span_of(work)
-        sub = work.set_index(col).reindex(full(lo, hi))
-        sub.index.name = col
-        pieces.append(sub.reset_index())
-    out = pd.concat(pieces, ignore_index=True) if pieces else work.iloc[:0]
-    out = out[list(table.columns)]
+        group = np.zeros(len(dated), dtype="int64")
+    if pd.DataFrame({"group": group, "when": when}).duplicated().any():
+        raise ValueError(
+            f"{str(col)!r} has repeated dates within a group — aggregate to "
+            "one row per date first (Group By)")
 
-    added = ~out.set_index(key).index.isin(work.set_index(key).index)
-    others = [c for c in out.columns if c not in key]
-    if p["fill"] == "zero":
-        for c in others:
-            if pd.api.types.is_numeric_dtype(out[c]):
-                out.loc[added, c] = 0
-    elif p["fill"] == "forward fill":
-        # Within each group, carry the last real row down into the gaps.
-        if groups:
-            out[others] = out.groupby(groups, dropna=False)[others].ffill()
-        else:
-            out[others] = out[others].ffill()
-    if len(undated):
-        out = pd.concat([out, undated], ignore_index=True)
+    # The first and last step of each group.
+    ends = pd.Series(when).groupby(group)
+    first, last = np.array(ends.min()), np.array(ends.max())
+    if p["span"] == "explicit":
+        lo, hi = p["start"].strip(), p["end"].strip()
+        if not lo or not hi:
+            raise ValueError("'explicit' span needs both 'From' and 'To'")
+        first[:], last[:] = steps([_typed("From", lo, own),
+                                   _typed("To", hi, own)])
+    elif p["span"] == "whole table" and len(when):
+        first[:], last[:] = when.min(), when.max()
+
+    # One place for every step of every group, and the row that goes there.
+    ctx.check_cancelled()
+    size = np.maximum(last - first + 1, 0)
+    start = np.cumsum(size) - size
+    of = np.repeat(np.arange(len(size)), size)
+    inside = (when >= first[group]) & (when <= last[group])
+    rows = np.full(size.sum(), -1, dtype="int64")
+    rows[(start[group] + when - first[group])[inside]] = dated[inside]
+    stamps = pd.PeriodIndex.from_ordinals(
+        first[of] + np.arange(len(of)) - start[of], freq=period).start_time
+
+    # Then the rows without a date.
+    _, one_of = np.unique(group, return_index=True)
+    member = np.concatenate([dated[one_of][of], undated])
+    rows = np.concatenate([rows, undated])
+    of = np.concatenate([of, np.full(len(undated), -1)])
+    added = rows == -1
+    if added.any():
+        table = whole_safe(table, skip=groups)
+    source = table.reset_index(drop=True)
+    out = source.reindex(rows).reset_index(drop=True)
+    for at, name in enumerate(table.columns):
+        if name == col:
+            out.isetitem(at, pd.Series(stamps).reindex(range(len(rows))))
+        elif name in groups:
+            out.isetitem(at, source.iloc[:, at].take(member).array)
+        elif p["fill"] == "zero" and added.any():
+            out.isetitem(at, _zeros(ctx, name, out.iloc[:, at], added))
+        elif p["fill"] == "forward fill" and added.any():
+            # Only the added rows: a blank that was there stays one.
+            cells = out.iloc[:, at]
+            out.isetitem(at, cells.where(~added, cells.groupby(of).ffill()))
     ctx.log(f"{int(added.sum())} row(s) added; {len(out)} total")
+    if not inside.all():
+        ctx.log(f"{int((~inside).sum()):,} of {len(dates):,} rows have a date "
+                "outside 'From' and 'To' and were left out")
     return out

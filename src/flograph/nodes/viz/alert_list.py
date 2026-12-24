@@ -19,7 +19,7 @@ the lines, with "and N more" under them.
 NODE = {
     "label": "Alert List",
     "category": "Viz",
-    "version": "1.1",
+    "version": "1.2",
     "card": "webview",
     "inputs": [("table", "dataframe",
                 {"suggest": ["flograph.transform.filter_rows"]}),
@@ -92,6 +92,7 @@ def _line(template, row, columns):
 
 def run(ctx, table, style=None):
     from flograph.core import status_cards as sc
+    from flograph.core.infographic import rows_from_frame
     from flograph.core.svgplot import escape
 
     p = ctx.params
@@ -101,11 +102,9 @@ def run(ctx, table, style=None):
     count = len(table)
     limit = int(p["max_rows"])
     columns = [str(c) for c in table.columns]
-    shown = table.head(limit).rename(columns=str).astype(object)
-    # NaN, NA and NaT all write as nothing, never as "nan" or "<NA>"
-    records = shown.where(shown.notna(), None).to_dict("records")
+    # a blank writes as nothing, however the table holds it
     items = [f"<li>{escape(_line(p['message'], row, columns))}</li>"
-             for row in records]
+             for row in rows_from_frame(table.head(limit))]
 
     title = escape(p["title"])
     head = (f"<div class='tray-title'>{title}"

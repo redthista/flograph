@@ -67,7 +67,7 @@ changes), so a reader can set five fields and run once.
 NODE = {
     "label": "Input Panel",
     "category": "Input",
-    "version": "1.1",
+    "version": "1.2",
     "card": "control",
     "control": "panel",
     "inputs": [("data", "dataframe", {"optional": True})],
@@ -103,15 +103,23 @@ PARAMS = [
 
 
 def run(ctx, data=None):
-    from flograph.core.input_panel import (blank_required, parse_fields,
-                                           parse_values, run_panel)
+    from flograph.core.headings import find
+    from flograph.core.input_panel import (blank_required, filter_of,
+                                           parse_fields, parse_values,
+                                           run_panel)
 
     fields, problems = parse_fields(ctx.params.get("fields"))
     if problems:
         raise ValueError("; ".join(problems))
     stored = parse_values(ctx.params.get("value"))
-    filtered, values, filters, _contexts = run_panel(
-        fields, stored, data, ctx.params.get("cascade", "each other"))
+    try:
+        filtered, values, filters, contexts = run_panel(
+            fields, stored, data, ctx.params.get("cascade", "each other"),
+            ctx=ctx)
+    except ValueError as exc:
+        if getattr(exc, "fix", None):
+            exc.fix["port"] = "data"
+        raise
     missing = blank_required(fields, values)
     if missing:
         raise ValueError(f"not configured: {', '.join(missing)} "
@@ -119,5 +127,16 @@ def run(ctx, data=None):
     for flt in filters:
         ctx.log(f"{flt['column']} {flt['op']} {flt['value']!r}")
     if data is not None:
+        used = {flt["field"] for flt in filters}
+        for field in fields if len(data) else ():
+            name = field["name"]
+            if name not in used and filter_of(field, values[name],
+                                              contexts[name][1],
+                                              stored.get(name)):
+                try:
+                    find(data, field["column"])
+                except ValueError as why:
+                    ctx.lost(f"The filter {field['label']!r} is not used, so "
+                             f"every row passes it. {why}")
         ctx.log(f"{len(filtered):,} of {len(data):,} rows pass")
     return {"filtered": filtered, "values": values, "filters": filters}

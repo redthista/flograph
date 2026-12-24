@@ -482,13 +482,14 @@ class TestReadExcelFolder:
                        {"path": str(nested_excel_dir), "recursive": True,
                         "include_dirs": "zzz*"})
 
-    def test_polars_refuses_what_it_cannot_do(self, registry, excel_dir):
-        pytest.importorskip("polars")
-        pytest.importorskip("fastexcel")
-        with pytest.raises(ValueError, match="Decimal mark"):
-            run_folder(registry, EXCEL_FOLDER,
-                       {"path": str(excel_dir), "engine": "polars",
-                        "decimal": ","})
+    def test_a_saved_polars_setting_is_read_by_what_auto_takes(
+            self, registry, excel_dir):
+        settings = {"path": str(excel_dir), "decimal": ","}
+        auto, _ = run_folder(registry, EXCEL_FOLDER, settings)
+        out, log = run_folder(registry, EXCEL_FOLDER,
+                              {**settings, "engine": "polars"})
+        assert "not polars" in log
+        pd.testing.assert_frame_equal(out, auto)
 
 
 class TestReadParquetFolder:

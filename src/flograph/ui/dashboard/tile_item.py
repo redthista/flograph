@@ -34,6 +34,7 @@ from ..canvas.node_item import (
 from ..canvas.popup_lift import stacked_z
 from ..canvas.stacking import FULLSCREEN_TILE_Z, z_for
 from ..slicer_list import SlicerPanel
+from ..stopped import WHERE, stopped_step
 from flograph.ui import theme as _theme  # noqa: E402
 
 # card kinds that can be placed on a dashboard page
@@ -48,12 +49,16 @@ def is_tile_able(node) -> bool:
     return card_kind(node) in TILE_ABLE_KINDS
 
 
-def _stale_colour(updating: bool) -> QColor:
+def _stale_badge(updating: bool, stopped: bool) -> tuple[str, QColor]:
     """UPDATING in the theme's "running" blue, STALE in its "inputs moved"
-    amber -- read at paint time, so a theme switch reaches them and a light
+    amber, and STOPPED in its "failed" red where another run ends the same
+    way -- read at paint time, so a theme switch reaches them and a light
     theme gets an amber dark enough to read on a white tile."""
-    return (theme.color("status", "running") if updating
-            else theme.color("canvas", "PIN_STALE"))
+    if updating:
+        return "UPDATING", theme.color("status", "running")
+    if stopped:
+        return "STOPPED", theme.color("status", "error")
+    return "STALE", theme.color("canvas", "PIN_STALE")
 
 class MaximizedReport(QTextBrowser):
     """A report tile blown up to fill the page.
@@ -267,6 +272,8 @@ class TileItem(QGraphicsObject):
         self._look_cache = None
         self._host_bg = theme.dark_hex('NODE_BODY')
         self._hovered = False
+        #: the label that says why there is no content, while there is none
+        self._waits = None
         self._built = False   # itemChange can arrive before __init__ is done
 
         self._build_host()
@@ -1025,6 +1032,23 @@ class TileItem(QGraphicsObject):
                 self._graph, node.id, "selected", new_value))
         scene.slicer_changed.emit(node.id)
 
+    def _nothing_yet(self, label: Optional[QLabel] = None) -> None:
+        """Say in the content's place why there is none: `label` is the
+        content's own, where it has one."""
+        self._waits = label or self._placeholder
+        self.refresh_reason()
+        self._waits.show()
+
+    def refresh_reason(self) -> None:
+        """Ask for a run, or name the step that stopped. That may be one
+        above this one, of which no other word gets here."""
+        if self._waits:
+            step = stopped_step(self._graph, self._node())
+            self._waits.setText(
+                RUN_PROMPT if step is None else
+                f"“{step.label}” stopped, so there is nothing to show here. "
+                f"{WHERE}")
+
     @perf.timed('tile')
     def refresh_content(self) -> None:
         """Pull the node's cached output into the content widget — called on
@@ -1037,6 +1061,7 @@ class TileItem(QGraphicsObject):
         # whether the tile has a title bar, and takes a format, at all
         self._look_cache = None
         self._layout_proxy()
+        self._waits = None
         kind = self._kind()
         node = self._node()
         if kind == "missing":
@@ -1089,8 +1114,7 @@ class TileItem(QGraphicsObject):
                 self._proxy.hide()
             else:
                 self._proxy.show()
-                self._placeholder.setText(RUN_PROMPT)
-                self._placeholder.show()
+                self._nothing_yet()
             self.update()
             return
 
@@ -1124,8 +1148,7 @@ class TileItem(QGraphicsObject):
             if value is None:
                 self._figure_view.clear()
                 widget.hide()
-                self._placeholder.setText(RUN_PROMPT)
-                self._placeholder.show()
+                self._nothing_yet()
             else:
                 self._placeholder.hide()
                 self.refresh_render_ratio()
@@ -1139,6 +1162,8 @@ class TileItem(QGraphicsObject):
             from flograph.core.chart_grid import grid_settings
             self._plotly_widget.set_grid(*grid_settings(node.params))
             self._plotly_widget.set_figure(value)
+            if value is None:
+                self._nothing_yet(self._plotly_widget.placeholder)
         elif kind == "slicer":
             from flograph.engine.introspect import slicer_options
             options = slicer_options(self._graph, self._engine.cache,
@@ -1146,8 +1171,7 @@ class TileItem(QGraphicsObject):
             self._slicer_panel.set_options(options, node.params)
             if options is None:
                 widget.hide()
-                self._placeholder.setText(RUN_PROMPT)
-                self._placeholder.show()
+                self._nothing_yet()
             else:
                 self._placeholder.hide()
                 widget.show()
@@ -1190,8 +1214,7 @@ class TileItem(QGraphicsObject):
             if value is None or pd is None or not isinstance(value, pd.DataFrame):
                 self._table_view.setModel(None)
                 widget.hide()
-                self._placeholder.setText(RUN_PROMPT)
-                self._placeholder.show()
+                self._nothing_yet()
             else:
                 from ..inspector.pandas_model import keeps_table, styled_model
                 from flograph.core.table_format import index_shown
@@ -1226,8 +1249,7 @@ class TileItem(QGraphicsObject):
                 self._generic_child = None
             if entry is None:
                 widget.hide()
-                self._placeholder.setText(RUN_PROMPT)
-                self._placeholder.show()
+                self._nothing_yet()
             else:
                 from ..inspector.view_for import view_for
                 child = view_for(value)
@@ -1492,6 +1514,10 @@ class TileItem(QGraphicsObject):
         widget = self._content_widget()
         return widget is not None and not widget.isHidden()
 
+    def _has_stopped(self) -> bool:
+        node = self._node()
+        return node is not None and node.status == NodeStatus.ERROR
+
     def _is_updating(self) -> bool:
         """Is the stale thing on screen already being replaced?
 
@@ -1636,8 +1662,9 @@ class TileItem(QGraphicsObject):
         w, _ = self._size
         stale = self._is_stale()
         updating = stale and self._is_updating()
-        # "UPDATING" is the longer word and needs the wider reservation
-        stale_w = (62.0 if updating else 44.0) if stale else 0.0
+        word, colour = _stale_badge(updating, self._has_stopped())
+        # the longer words need the wider reservation
+        stale_w = (44.0 if word == "STALE" else 62.0) if stale else 0.0
         glyph_w = FS_BTN + 8.0 if self.can_fullscreen() else 0.0
         painter.setPen(QPen(QColor(look.title_color)))
         font = painter.font()
@@ -1661,25 +1688,23 @@ class TileItem(QGraphicsObject):
             # amber for "you changed something and nothing is coming", the
             # calmer blue for "it is being recomputed" — one is a prompt to
             # act, the other a reason not to
-            painter.setPen(QPen(_stale_colour(updating)))
+            painter.setPen(QPen(colour))
             small = painter.font()
             small.setBold(True)
             small.setPointSizeF(7.5)
             painter.setFont(small)
             painter.drawText(
                 QRectF(0, 0, w - 10 - glyph_w, title_h),
-                Qt.AlignVCenter | Qt.AlignRight,
-                "UPDATING" if updating else "STALE")
+                Qt.AlignVCenter | Qt.AlignRight, word)
         if self.can_fullscreen():
             self._paint_fullscreen_glyph(painter)
 
     def paint_stale_pill(self, painter: QPainter) -> None:
-        """STALE / UPDATING for a tile with no title bar to say it in: a
-        small pill in the top corner, over the content."""
+        """STALE / UPDATING / STOPPED for a tile with no title bar to say it
+        in: a small pill in the top corner, over the content."""
         if not self._is_stale():
             return
-        updating = self._is_updating()
-        word = "UPDATING" if updating else "STALE"
+        word, colour = _stale_badge(self._is_updating(), self._has_stopped())
         glyph_w = FS_BTN + 8.0 if self.can_fullscreen() else 0.0
         painter.save()
         font = painter.font()
@@ -1693,7 +1718,7 @@ class TileItem(QGraphicsObject):
         painter.setPen(Qt.NoPen)
         painter.setBrush(ground)
         painter.drawRoundedRect(rect, 7.0, 7.0)
-        painter.setPen(QPen(_stale_colour(updating)))
+        painter.setPen(QPen(colour))
         painter.drawText(rect, Qt.AlignCenter, word)
         painter.restore()
 

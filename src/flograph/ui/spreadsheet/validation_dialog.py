@@ -21,7 +21,7 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog,
                                QRadioButton, QVBoxLayout)
 
 from flograph.core.sheet import validation as rules
-from flograph.core.sheet.schema import validate_cell
+from flograph.core.sheet.schema import day_cell, validate_cell
 
 from .menus import real_window
 from flograph.ui import theme as _theme  # noqa: E402
@@ -246,7 +246,7 @@ class ValidationDialog(QDialog):
                 text = row[col]
                 if validate_cell(text, spec.type, spec.choices, spec.strict):
                     continue    # already red for its type; counted there
-                if rules.check(text, rule, has_data):
+                if rules.check(day_cell(text, spec.type), rule, has_data):
                     count += 1
         return count
 

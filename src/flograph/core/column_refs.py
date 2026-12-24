@@ -34,9 +34,11 @@ def as_typed(name) -> str:
     """`name` as a column picker should type it into node text: bare when
     the node can read it bare — an identifier, or a name with spaces that
     `quote_bare_columns` will put the backticks round — and in backticks
-    only when it can't, like `price($)`."""
+    only when it can't, like `price($)`, `a = b`, or `# units`, which would
+    make the line a note."""
     text = str(name)
-    if re.search(r"\s", text) and text.strip() == text:
+    if re.search(r"\s", text) and text.strip() == text and text[0] != "#" \
+            and "=" not in text:
         return text
     return backticked(text)
 

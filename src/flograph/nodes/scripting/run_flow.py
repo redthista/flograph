@@ -10,6 +10,12 @@ this step keeps the value it has and the child is not started. Otherwise the
 child hands back the result saved in its own project file if that is still
 current, and runs its whole flow if it is not.
 
+If a step in the child left something out, such as a date it couldn't read,
+this step says so as well.
+
+Dates like 03/04/2026 are read in the child's own date order. A child saved
+before flows had one goes by the order of this flow.
+
 **Always run child** runs the whole child flow on every Run. Tick it for a
 child that depends on something no file can show has changed: a database, a
 web address, or a Watch Folder.
@@ -17,7 +23,7 @@ web address, or a Watch Folder.
 NODE = {
     "label": "Run Flow",
     "category": "Scripting",
-    "version": "1.2",
+    "version": "1.3",
     "exclusive": True,
     "inputs": [],
     "outputs": [("value", "any")],
@@ -48,6 +54,7 @@ def run(ctx):
 
     import psutil
 
+    from flograph.core import dates
     from flograph.sources import note_reads
 
     project_text = str(ctx.params.get("project", "")).strip()
@@ -85,6 +92,7 @@ def run(ctx):
             sys.executable, "-m", "flograph", "run", str(project),
             "--capture-output", output_name,
             "--capture-file", str(output_file),
+            "--date-order", dates.order(),
             *overrides,
         ]
         if ctx.params.get("always_run"):
@@ -155,4 +163,11 @@ def run(ctx):
                 note_reads(json.load(stream))
         except (OSError, ValueError):
             pass
+        try:
+            with open(f"{output_file}.lost", encoding="utf-8") as stream:
+                lost = json.load(stream)
+        except (OSError, ValueError):
+            lost = []
+        for line in lost:
+            ctx.lost(f"In {project.name}, {line}")
     return {"value": value}

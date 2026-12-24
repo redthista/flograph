@@ -91,6 +91,18 @@ class _DialogHost(SheetHost):
     def undo_stack(self):
         return self._dialog.undo_stack
 
+    def input_columns(self):
+        return self._inner.input_columns()
+
+    def input_rows(self):
+        return self._inner.input_rows()
+
+    def drops_output(self) -> bool:
+        return self._inner.drops_output()
+
+    def note_input(self) -> None:
+        self._inner.note_input()
+
     def helper_state(self) -> tuple:
         return self._inner.helper_state()
 

@@ -32,7 +32,7 @@ isn't a number still goes as text.
 NODE = {
     "label": "Choice",
     "category": "Input",
-    "version": "1.1",
+    "version": "1.2",
     "card": "control",
     "control": "choice",
     "inputs": [("options", "any", {"optional": True})],
@@ -64,14 +64,16 @@ PARAMS = [
 
 
 def run(ctx, options=None):
-    from flograph.core.controls import (cast_choice, choice_value,
+    from flograph.core.controls import (as_offered, cast_choice, choice_value,
                                         lines_to_values, values_from_source)
 
     # the wire wins over the typed list, exactly as the dropdown decides it
     available = values_from_source(options, ctx.params.get("column", "")) \
         if options is not None else lines_to_values(ctx.params.get("items"))
     all_option = bool(ctx.params.get("all_option", False))
-    value = choice_value(ctx.params.get("value"), available, all_option)
+    # and as it shows a pick: 2026 for one that was saved as 2026.0
+    value = as_offered(choice_value(ctx.params.get("value"), available,
+                                    all_option), available)
     if available and value and value not in available:
         ctx.log(f"choice {value!r} is not among the current options "
                 f"({len(available)} available) — passing it through anyway")

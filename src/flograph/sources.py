@@ -17,12 +17,16 @@ with the disk when Run is pressed. A read is one of
     {"kind": "glob",   "path": <pattern>, "sig": [count, digest]}
     {"kind": "newest", "path": <pattern>, "sig": [size, mtime_ns, path]}
     {"kind": "clock",  "path": "day" or "minute", "sig": [which one]}
+    {"kind": "order",  "path": "dates", "sig": ["day" or "month"]}
 
 `found` is a folder as `folders.discover` searched it: only the files that
 search picks are part of it, so a report written into the same folder is not
 taken for new data. `newest` is the most recent file a pattern matches, for a
 step that takes that one and leaves the rest. `clock` is not a file: the
-step went by today's date, or by the time (`core.clock`).
+step went by today's date, or by the time (`core.clock`). `order` is neither:
+the step read dates like 03/04/2026 the way round the flow has them
+(`core.dates`). It is held against `Graph.date_order` (`other_order`), and as
+far as the disk goes it never changes.
 
 A signature of `[]` says the step looked and there was nothing there. A copy
 of flograph from before that existed reads it as a file that has gone, which
@@ -48,11 +52,11 @@ import time
 from typing import Any, Callable, Collection, Iterable, Mapping, Optional
 
 from . import dated
-from .core import clock
+from .core import clock, dates
 
 FILE, FOLDER, FOUND, WIRED = "file", "folder", "found", "wired"
 GLOB, NEWEST = "glob", "newest"
-CLOCK = "clock"
+CLOCK, ORDER = "clock", "order"
 
 SAME, CHANGED, MISSING = "same", "changed", "missing"
 #: Only from `from_before`: it can't be told, and running it again is safe.
@@ -310,8 +314,9 @@ def _names(read: Mapping[str, Any], code: str, words: list[str]) -> bool:
 
 
 def reading_for(node, params: Mapping[str, Any], inputs: Mapping[str, Any],
-                above: "Iterable[tuple[str, dict]]" = ()) -> "Reading":
-    """The `Reading` for one run of a step.
+                above: "Iterable[tuple[str, dict]]" = (),
+                order: str = "") -> "Reading":
+    """The `Reading` for one run of a step. `order` is the flow's date order.
 
     `above` is `[(node_id, read), ...]` for everything the steps above this
     one read. Of those it keeps the ones this step is known to write over, or
@@ -342,7 +347,7 @@ def reading_for(node, params: Mapping[str, Any], inputs: Mapping[str, Any],
     return Reading(reads, writer=anything,
                    trusted=not _own_code(node), written=written,
                    searches="folders.discover(" in node.source, above=kept,
-                   by_date=may_go_by_date(node),
+                   by_date=may_go_by_date(node), order=order,
                    goes_by=functools.partial(dated.parts, node.type_id,
                                              params, inputs))
 
@@ -474,6 +479,8 @@ def state(read: Mapping[str, Any], memo: "Optional[dict]" = None) -> str:
     `memo` lets one check of a whole flow look at each file once, however
     many steps read it.
     """
+    if read["kind"] == ORDER:
+        return SAME
     key = repr(sorted((k, v) for k, v in read.items() if k != "sig"))
     if memo is not None and key in memo:
         now = memo[key]
@@ -519,13 +526,49 @@ def only_the_date(record: Mapping[str, Any],
                    for read in record.get("reads", ()))
 
 
+def outside(record: Optional[Mapping[str, Any]]) -> list[dict]:
+    """Of a record, what can have changed without the flow having: the
+    files, and the clock."""
+    return [read for read in (record or {}).get("reads", ())
+            if read["kind"] != ORDER]
+
+
+def files(record: Optional[Mapping[str, Any]]) -> list[dict]:
+    """Of a record, the reads whose path is one."""
+    return [read for read in outside(record) if read["kind"] != CLOCK]
+
+
+def other_order(record: Optional[Mapping[str, Any]], order: str) -> bool:
+    """Whether what this is the record of read its dates another way round
+    than `order`, which is a flow's ("" for one that doesn't say)."""
+    return any(read["kind"] == ORDER and read["sig"] != [order or dates.DAY]
+               for read in (record or {}).get("reads", ()))
+
+
+def order_of(record: Optional[Mapping[str, Any]]) -> str:
+    """The order a record says its step went by, "" for none."""
+    return next((str(each) for read in (record or {}).get("reads", ())
+                 if read["kind"] == ORDER for each in read["sig"]), "")
+
+
+def with_order(record: Optional[Mapping[str, Any]], order: str,
+               when: float) -> Optional[dict]:
+    """A record that says its step went by this order, or by none (""),
+    whatever it said of that before."""
+    if record is None and not order:
+        return None
+    went_by = [{"kind": ORDER, "path": "dates", "sig": [order]}]
+    return {"when": when, **(record or {}),
+            "reads": outside(record) + went_by * bool(order)}
+
+
 def is_record(value: Any) -> bool:
     """Whether something read out of a project file can be used as a record."""
     if not isinstance(value, dict) or not isinstance(value.get("reads"), list):
         return False
     return all(isinstance(r, dict) and isinstance(r.get("path"), str)
                and isinstance(r.get("sig"), list)
-               and (r.get("kind") in (FILE, FOLDER, GLOB, CLOCK)
+               and (r.get("kind") in (FILE, FOLDER, GLOB, CLOCK, ORDER)
                     or (r.get("kind") == NEWEST and len(r["sig"]) in (0, 3))
                     or (r.get("kind") == FOUND
                         and isinstance(r.get("args"), dict)))
@@ -603,7 +646,8 @@ class Reading:
     known to write. `trusted` is one of flograph's own, whose folders are
     folders it reads. `above` is what the steps *before* this one read and
     this one is about to write over, as `[(node_id, read), ...]`. See
-    `written_over`. `reading_for` works all of it out from a node.
+    `written_over`. `reading_for` works all of it out from a node. `order` is
+    the way round the step is to read dates.
     """
 
     def __init__(self, reads: list[dict], *, writer: bool = False,
@@ -611,7 +655,8 @@ class Reading:
                  written: Iterable[str] = (),
                  above: "Iterable[tuple[str, dict]]" = (),
                  by_date: bool = False,
-                 goes_by: "Callable[[], Collection[str]]" = tuple) -> None:
+                 goes_by: "Callable[[], Collection[str]]" = tuple,
+                 order: str = "") -> None:
         self._planned = reads
         self._writer = writer
         self._trusted = trusted
@@ -621,6 +666,9 @@ class Reading:
         self._by_date = by_date
         self._goes_by = goes_by
         self._clock: set[str] = set()
+        self.order = order or dates.DAY
+        #: the order again, once the step has read a date that hangs on it
+        self.went_by: set[str] = set()
         self._reads: list[dict] = []
         self._noted: list[dict] = []
         self._when = time.time()
@@ -644,6 +692,7 @@ class Reading:
             clock.DAY, clock.MINUTE, clock.WEEK, clock.MONTH, clock.YEAR)}
         self._clock.update(self._goes_by())
         clock.listen(self._clock)
+        dates.listen(self.order, self.went_by)
         self._reads = self._sign_planned()
         # Only what still matches: a file somebody else has changed since it
         # was read must go on looking changed after this step has written it.
@@ -655,6 +704,7 @@ class Reading:
     def __exit__(self, *exc) -> None:
         _here.reading = None
         clock.listen(None)
+        dates.listen(None, None)
         self.looked = True      # before look_again is read: see the engine
         if self.look_again:
             # Midnight counts. A minute doesn't, or a step that takes longer
@@ -751,7 +801,9 @@ class Reading:
         nothing to do with files."""
         reads = self._reads + self._noted + [
             {"kind": CLOCK, "path": what, "sig": self._ticks[what]}
-            for what in sorted(self._clock)]
+            for what in sorted(self._clock)] + [
+            {"kind": ORDER, "path": "dates", "sig": [order]}
+            for order in sorted(self.went_by)]
         if not reads and not self._planned and not self._by_date:
             return None
         return {"when": self._when, "reads": reads}
@@ -799,11 +851,15 @@ def look(paths: "str | Iterable[str]", *, newest: bool = False) -> dict:
 def note_reads(record: Any) -> None:
     """Add reads that the step's settings can't say: `look` makes a record of
     them, and Run Flow's child process hands back one of what the child flow
-    read, so a file behind a child flow counts too. Anything that is not a
-    usable record is ignored."""
+    read, so a file behind a child flow counts too. If there is an order in it
+    the child has none of its own, and read its dates in the order of this
+    flow. Anything that is not a usable record is ignored."""
     reading = getattr(_here, "reading", None)
     if reading is not None and is_record(record):
-        reading._noted.extend(record["reads"])
+        noted = outside(record)
+        reading._noted.extend(noted)
+        if len(noted) < len(record["reads"]):
+            reading.went_by.add(reading.order)
 
 
 # ------------------------------------------- once everything below has run

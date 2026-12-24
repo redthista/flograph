@@ -26,9 +26,10 @@ only offers the picked Region's cities. Turn `cascade` off and every field
 looks at the whole table.
 
 **A field that hasn't been set filters nothing.** A choice starts on
-"(All)", a multi with nothing ticked, a slider on its column's lowest
-value, a Between on the whole range, a date on the earliest day — so a new
-panel passes every row, and each field narrows only once it is used.
+"(All)", a multi with nothing ticked, a Between on the whole range, a
+slider, a number and a date on the end of the column that keeps the most
+rows (`_first`) — so a new panel passes every row, and each field narrows
+only once it is used. Moved, or given a `default=`, it is used.
 
 The filters a panel applied are also emitted as data (`filters_from`), so
 an Apply Filters node can apply the same picks to a second table. A Slicer
@@ -190,21 +191,21 @@ def _number(text: Any, fallback: Optional[float]) -> Optional[float]:
 
 
 def _column(data, column: str):
-    if data is None or not column or not hasattr(data, "columns"):
+    from .headings import find, reads
+
+    if data is None or not column or not hasattr(data, "columns") \
+            or reads(column) not in map(reads, data.columns):
         return None
-    return data[column] if column in data.columns else None
-
-
-def _is_dateish(series) -> bool:
-    kind = getattr(getattr(series, "dtype", None), "kind", "")
-    return kind == "M"
+    return data[find(data, column)]
 
 
 def context(field: dict, data) -> dict:
     """What a field's widget needs from the rows it sees: the `options` a
     choice or multi offers, the `minimum`/`maximum` a slider or date spans.
     Empty when the field has no column, or the column isn't there."""
-    from .controls import as_iso_date, reduce_bound, values_from_source
+    from .conditions import shown_text
+    from .controls import as_iso_date, reduce_bound
+    from .dates import to_dates
 
     shape = field["shape"]
     series = _column(data, field["column"])
@@ -215,14 +216,15 @@ def context(field: dict, data) -> dict:
                                 str(field["opts"]["options"]).split("|") if o]
         return found
     if shape in ("choice", "multi", "list"):
-        found["options"] = values_from_source(series) or []
+        listed = shown_text(series).dropna()
+        found["options"] = sorted(listed.unique())
         if shape == "list":
             # rows behind each value, beside it in the slicer — of the rows
             # this field sees, so a cross-filtered count is the honest one
-            counts = series.dropna().astype(str).value_counts()
-            found["counts"] = {str(k): int(v) for k, v in counts.items()}
+            found["counts"] = {k: int(v) for k, v
+                               in listed.value_counts().items()}
     elif shape in ("slider", "number", "range"):
-        numeric = _as_numeric(series)
+        numeric = _as_numeric(series, field["column"])
         low = reduce_bound(numeric, high=False)
         high = reduce_bound(numeric, high=True)
         if low is not None:
@@ -230,7 +232,7 @@ def context(field: dict, data) -> dict:
         if high is not None:
             found["maximum"] = float(high)
     elif shape in ("date", "date_range"):
-        dates = _as_dates(series)
+        dates = to_dates(series, field["column"])
         low = as_iso_date(reduce_bound(dates, high=False))
         high = as_iso_date(reduce_bound(dates, high=True))
         if low:
@@ -240,16 +242,16 @@ def context(field: dict, data) -> dict:
     return found
 
 
-def _as_numeric(series):
+def _as_numeric(series, column):
     import pandas as pd
+
+    from .amounts import NotNumbers, amounts
+    try:
+        series = amounts(series, column, "max", plain=True)
+    except NotNumbers as why:       # words only, such as the n/a of one region
+        if why.look.kind != "words":
+            raise
     return pd.to_numeric(series, errors="coerce")
-
-
-def _as_dates(series):
-    import pandas as pd
-    if _is_dateish(series):
-        return series
-    return pd.to_datetime(series, errors="coerce")
 
 
 def widget_params(field: dict, stored: Any, ctx: dict) -> dict:
@@ -305,16 +307,31 @@ def widget_params(field: dict, stored: Any, ctx: dict) -> dict:
     if shape == "toggle":
         params.setdefault("text", "")
         params["style"] = opts.get("style", "switch")
-    if shape == "date" and field["column"] and stored in (None, ""):
-        # an untouched date on a column sits at the end that filters nothing
-        params["value"] = params["minimum"] if field["op"] in (">=", ">") \
-            else params["maximum"]
+    if shape in ("slider", "number", "date") and _untouched(field, stored):
+        params["value"] = _first(field, params)
     if shape == "date_range" and field["column"] and stored in (None, ""):
         params["value"] = "whole range"
     if stored in (None, "") and "default" in opts \
             and shape not in ("date", "date_range"):
         params["value"] = _typed_default(shape, opts["default"])
     return params
+
+
+def _untouched(field: dict, stored: Any) -> bool:
+    """Whether nobody has set a field on a column yet: neither its widget
+    nor a `default=` (which a date doesn't have)."""
+    return bool(field["column"]) and stored in (None, "") and (
+        "default" not in field["opts"]
+        or field["shape"] in ("date", "date_range"))
+
+
+def _first(field: dict, params: dict) -> Any:
+    """Where an untouched slider, number or date sits: the end of its
+    column that keeps the most rows."""
+    if field["op"] in ("<=", "<") or (
+            field["shape"] == "date" and field["op"] not in (">=", ">")):
+        return params["maximum"]
+    return params["minimum"]
 
 
 def _typed_default(shape: str, text: str) -> Any:
@@ -374,12 +391,16 @@ def emitted(field: dict, params: dict) -> Any:
 
 # ------------------------------------------------------------- filtering
 
-def filter_of(field: dict, value: Any, params: dict) -> Optional[dict]:
+def filter_of(field: dict, value: Any, params: dict,
+              stored: Any = "set") -> Optional[dict]:
     """The filter a field puts on its column, or None when it filters
-    nothing (no column, or not set yet — see the module docstring)."""
+    nothing (no column, or not set yet — see the module docstring).
+    `stored` is what its widget saved, None or "" while nobody used it."""
     column, shape, op = field["column"], field["shape"], field["op"]
     if not column:
         return None
+    if shape in ("slider", "number", "date") and _untouched(field, stored):
+        return None     # `>` and `=` have no end that keeps every row
     kind = "number"
     if shape in ("date", "date_range"):
         kind = "date"
@@ -417,12 +438,18 @@ def filter_columns(flt: dict) -> list[str]:
     return list(flt.get("columns") or [flt["column"]])
 
 
+#: what a true/false column held as text says for true
+_YES = ("true", "yes", "1", "on", "y", "x")
+
+
 def apply_filter(df, flt: dict, column: Optional[str] = None,
-                 columns: Optional[list] = None):
+                 columns: Optional[list] = None, ctx: Any = None):
     """Rows of `df` that pass one filter. `column` overrides the filter's
     own — `columns`, all of a Slicer filter's levels — which is how Apply
-    Filters maps a filter onto another table."""
-    import pandas as pd
+    Filters maps a filter onto another table. `ctx` is told of cells that
+    can't be read as the number or date the filter is about."""
+    from .conditions import mask as passes, same_value, shown_text
+    from .headings import find
 
     if flt.get("kind") == "path":
         from flograph.core.slicer import paths_mask
@@ -430,55 +457,31 @@ def apply_filter(df, flt: dict, column: Optional[str] = None,
         return df[paths_mask(df, columns or filter_columns(flt),
                              flt["value"])]
     column = column or flt["column"]
-    series = df[column]
+    series = df[find(df, column)]
     op, value, kind = flt["op"], flt["value"], flt.get("kind", "number")
-    if kind == "date":
-        series = _as_dates(series)
-        if op == "between":
-            start, end = pd.Timestamp(value[0]), pd.Timestamp(value[1])
-            # the end day is included whole, for a column with times in it
-            mask = (series >= start) & (series < end + pd.Timedelta(days=1))
-        else:
-            mask = _compare(series, op, pd.Timestamp(value), whole_day=True)
-    elif kind == "number":
-        series = _as_numeric(series)
-        if op == "between":
-            mask = series.between(value[0], value[1])
-        else:
-            mask = _compare(series, op, value)
+    if kind in ("date", "number"):
+        # a day here is all of that day, for a column with times in it
+        tests = zip((">=", "<="), value) if op == "between" \
+            else [({"==": "="}.get(op, op), value)]
+        mask = True
+        for op, end in tests:
+            mask &= passes(series, op, end, column=column, ctx=ctx)
     elif kind == "bool":
-        mask = series.fillna(False).astype(bool)
+        if series.dtype.kind in "biuf":
+            mask = series.fillna(False).astype(bool)
+        else:
+            mask = shown_text(series).str.strip().str.lower().isin(_YES)
+    elif op in ("in", "=="):
+        mask = same_value(series, value if op == "in" else [value])
     else:
-        text = series.astype(str)
-        if op == "in":
-            mask = text.isin([str(v) for v in value])
-        elif op == "contains":
+        text = shown_text(series)
+        if op == "contains":
             mask = text.str.contains(str(value), case=False, regex=False,
                                      na=False)
-        elif op == "startswith":
+        else:
             mask = text.str.lower().str.startswith(str(value).lower(),
                                                    na=False)
-        else:
-            mask = text == str(value)
-        mask = mask & series.notna()
-    return df[mask.fillna(False)]
-
-
-def _compare(series, op: str, value, whole_day: bool = False):
-    import pandas as pd
-
-    if whole_day and op in ("<=", ">", "=="):
-        # a date compares as a whole day: "on or before the 5th" includes
-        # 5th 17:00, which a bare timestamp comparison would drop
-        nxt = value + pd.Timedelta(days=1)
-        if op == "<=":
-            return series < nxt
-        if op == ">":
-            return series >= nxt
-        return (series >= value) & (series < nxt)
-    return {">=": series >= value, "<=": series <= value,
-            ">": series > value, "<": series < value,
-            "==": series == value}.get(op, series == value)
+    return df[mask.fillna(False).astype(bool)]
 
 
 #: How a panel's fields affect one another (the "Cascade" setting).
@@ -502,7 +505,7 @@ def cascade_mode(raw: Any) -> str:
 
 
 def run_panel(fields: list[dict], stored: dict, data,
-              cascade: Any = EACH_OTHER) -> tuple:
+              cascade: Any = EACH_OTHER, ctx: Any = None) -> tuple:
     """Work the panel out: `(filtered, values, filters, contexts)` — the
     rows left, each field's value, the filters applied (for Apply
     Filters), and each field's (context, widget params), which is what its
@@ -515,24 +518,28 @@ def run_panel(fields: list[dict], stored: dict, data,
     someone set, and the card would then show a number the flow isn't
     using. **top to bottom** — each field sees only the rows the fields
     above it left, ranges included. **off** — every field sees the table.
+
+    `ctx` is told of cells a filter couldn't read, as in `apply_filter`.
     """
     mode = cascade_mode(cascade)
     rows = data
     values: dict = {}
     filters: dict = {}          # field name -> filter, in field order
     contexts: dict = {}
+    stored = {f["name"]: _as_listed(f, stored.get(f["name"]), data)
+              for f in fields}
     for field in fields:
         seen = rows if mode == TOP_DOWN else data
-        ctx = context(field, seen)
-        params = widget_params(field, stored.get(field["name"]), ctx)
-        contexts[field["name"]] = (ctx, params)
+        found = context(field, seen)
+        params = widget_params(field, stored[field["name"]], found)
+        contexts[field["name"]] = (found, params)
         value = emitted(field, params)
         values[field["name"]] = value
-        flt = filter_of(field, value, params)
+        flt = filter_of(field, value, params, stored[field["name"]])
         if flt is not None and rows is not None \
                 and _column(rows, field["column"]) is not None:
             filters[field["name"]] = flt
-            rows = apply_filter(rows, flt)
+            rows = apply_filter(rows, flt, ctx=ctx)
     if mode == EACH_OTHER and data is not None and len(filters) > 0:
         for field in fields:
             if field["shape"] not in _LISTS or not field["column"]:
@@ -542,10 +549,27 @@ def run_panel(fields: list[dict], stored: dict, data,
             for name, flt in filters.items():
                 if name != field["name"]:
                     seen = apply_filter(seen, flt)
-            ctx = context(field, seen)
-            params = widget_params(field, stored.get(field["name"]), ctx)
-            contexts[field["name"]] = (ctx, params)
+            found = context(field, seen)
+            params = widget_params(field, stored[field["name"]], found)
+            contexts[field["name"]] = (found, params)
     return rows, values, list(filters.values()), contexts
+
+
+def _as_listed(field: dict, stored: Any, data) -> Any:
+    """What a list saved as picked, the way it lists it now: a 2026.0 from
+    when the column had a blank in it is its 2026."""
+    import json
+
+    from .conditions import listing
+    from .controls import selected_values
+
+    cells = _column(data, field["column"])
+    if field["shape"] not in _LISTS or cells is None or not stored:
+        return stored
+    say = listing(cells)
+    if field["shape"] == "choice":
+        return say(str(stored))
+    return json.dumps([say(v) for v in selected_values(stored)])
 
 
 def blank_required(fields: list[dict], values: dict) -> list[str]:

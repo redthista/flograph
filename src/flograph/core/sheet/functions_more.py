@@ -20,15 +20,19 @@ from __future__ import annotations
 
 import calendar
 import math
+import operator
 import re
 import statistics
 from datetime import date, datetime, timedelta
+from functools import lru_cache
 
 from .. import clock
+from ..conditions import typed_number
 from .functions import _flat, _number_arg, _numbers, _text_arg
 from .values import (ERR_DIV0, ERR_NUM, ERR_VALUE, FormulaError, RangeValue,
-                     as_date, date_text, format_number, to_bool, to_number,
-                     to_text)
+                     WrongOrder, as_date, asked_date, check_order, comparable,
+                     date_text, format_number, needed_date, other_way,
+                     read_number, to_bool, to_number, to_text)
 
 ERR_NA = "#N/A"
 
@@ -60,20 +64,21 @@ def _is_number(value) -> bool:
 # --------------------------------------------------------------- matching
 
 def _same(a, b) -> bool:
-    """Equality the way a lookup means it: numbers by value, text without
-    regard to case, dates as dates."""
+    """Whether `a` is the `b` it is held against in SWITCH: numbers by value,
+    text without regard to case, dates as dates."""
     if isinstance(a, FormulaError) or isinstance(b, FormulaError):
         return False
     if _is_number(a) and _is_number(b):
-        return float(a) == float(b)
+        return a == b
     if isinstance(a, bool) or isinstance(b, bool):
         return a is b or (isinstance(a, bool) and isinstance(b, bool)
                           and a == b)
     if isinstance(a, str) and isinstance(b, str):
         if a.casefold() == b.casefold():
             return True
-        da, db = as_date(a), as_date(b)
-        return da is not None and da == db
+        check_order((a,), b)
+        da = as_date(a)
+        return da is not None and da == asked_date(b)
     if a is None or b is None:
         return (a in (None, "")) and (b in (None, ""))
     return False
@@ -97,7 +102,7 @@ def _order_key(value):
     """(kind, key) for ordering mixed values: numbers, then text, then
     bools — Excel's order for MATCH and the approximate lookups."""
     if _is_number(value):
-        return (0, float(value))
+        return (0, value)
     if isinstance(value, str):
         moment = as_date(value)
         if moment is not None:
@@ -108,9 +113,40 @@ def _order_key(value):
     return (3, 0)
 
 
-def _criterion(crit):
-    """A COUNTIF-style criterion as a predicate: 5, "North", ">5", "<>x",
-    "=", "<>", "N*", ">=2026-01-01"."""
+def _asked(crit) -> tuple:
+    """A criterion as (operator or "", the text after it)."""
+    text = str(crit)
+    for op in ("<=", ">=", "<>", "<", ">", "="):
+        if text.startswith(op):
+            return op, text[len(op):]
+    return "", text
+
+
+_ORDERS = {"<": operator.lt, "<=": operator.le, ">": operator.gt,
+           ">=": operator.ge}
+
+
+def _day_among(asked, cells, memo=None, part=None):
+    """The date `asked` is when it is looked for among `cells` (`part` of the
+    range `memo` belongs to). 12-05-26 is one where they have dates, unless
+    that very text is one of them: then it is a code, as they are."""
+    day = as_date(asked)
+    if day is not None or (day := asked_date(asked)) is None:
+        return day
+    seen = memo.get(("texts", part)) if memo is not None else None
+    if seen is None:
+        texts = {cell for cell in cells if isinstance(cell, str)}
+        seen = ({text.casefold() for text in texts},
+                any(as_date(text) is not None for text in texts))
+        if memo is not None:
+            memo[("texts", part)] = seen
+    texts, dated = seen
+    return day if dated and asked.casefold() not in texts else None
+
+
+def _criterion(crit, rng):
+    """A COUNTIF-style criterion on the cells of `rng` as a predicate: 5,
+    "North", ">5", "<>x", "=", "<>", "N*", ">=2026-01-01"."""
     if isinstance(crit, FormulaError):
         return None
     if crit is None:
@@ -118,25 +154,21 @@ def _criterion(crit):
     if isinstance(crit, bool):
         return lambda v: isinstance(v, bool) and v == crit
     if _is_number(crit):
-        target = float(crit)
-        return lambda v: (_is_number(v) and float(v) == target) or (
-            isinstance(v, str) and _maybe_number(v) == target)
-    text = str(crit)
-    op = ""
-    for candidate in ("<=", ">=", "<>", "<", ">", "="):
-        if text.startswith(candidate):
-            op, text = candidate, text[len(candidate):]
-            break
+        return lambda v: (_is_number(v) and v == crit) or (
+            isinstance(v, str) and _maybe_number(v) == crit)
+    op, text = _asked(crit)
     number = _maybe_number(text)
-    moment = as_date(text)
-    if op in ("<", "<=", ">", ">="):
-        def compare(x, y):
-            return {"<": x < y, "<=": x <= y, ">": x > y, ">=": x >= y}[op]
+    moment = _day_among(text, rng, getattr(rng, "memo", None))
+    if op in _ORDERS:
+        compare = _ORDERS[op]
         if number is not None:
-            return lambda v: _is_number(v) and compare(float(v), number)
+            if read_number(text) is None:       # 1,234: so may the cells be
+                return lambda v: (at := _number_key(v)) is not None \
+                    and compare(at, number)
+            return lambda v: _is_number(v) and compare(v, number)
         if moment is not None:
-            return lambda v: (as_date(v) is not None
-                              and compare(as_date(v), moment))
+            return lambda v: (at := as_date(v)) is not None \
+                and compare(at, moment)
         low = text.casefold()
         return lambda v: isinstance(v, str) and compare(v.casefold(), low)
     if text == "":
@@ -146,7 +178,7 @@ def _criterion(crit):
 
     def equals(v) -> bool:
         if number is not None and _is_number(v):
-            return float(v) == number
+            return v == number
         if moment is not None and isinstance(v, str):
             other = as_date(v)
             if other is not None:
@@ -155,7 +187,7 @@ def _criterion(crit):
             return text.upper() == ("TRUE" if v else "FALSE")
         if v is None:
             return False
-        shown = format_number(float(v)) if _is_number(v) else str(v)
+        shown = to_text(v)
         if "*" in text or "?" in text:
             return bool(_wildcard(text).match(shown))
         return shown.casefold() == text.casefold()
@@ -165,12 +197,14 @@ def _criterion(crit):
     return equals
 
 
-def _maybe_number(text):
-    try:
-        number = float(str(text).strip())
-    except (TypeError, ValueError):
-        return None
-    return number if math.isfinite(number) else None
+@lru_cache(50_000)          # a range asks for the same few over and over
+def _maybe_number(text: str):
+    """A text as a number, or None: as a cell of the sheet is one, and else
+    as a typed value is one everywhere, so 1,000 and £1,000 are 1000."""
+    number = read_number(text)
+    if number is None and not text[:1].isalpha():   # most texts are words
+        number = typed_number(text)
+    return number if number is not None and math.isfinite(number) else None
 
 
 # ------------------------------------------------- indexes of a shared range
@@ -180,71 +214,83 @@ def _maybe_number(text):
 # SUMIF([Region], [@Region], [Total]) then asks the same range the same few
 # questions thousands of times; the answers are kept there. Each fast path
 # gives exactly what the plain scan would: the index keys are built from
-# the same rules the predicate (or _same) applies.
+# the same rules the predicate applies.
 
 def _plain_text_key(value):
     """How a plain-text criterion's `equals` sees a cell: its shown text,
     case-blind; None for a cell no plain text can match."""
-    if isinstance(value, bool) or value is None:
-        return None
-    shown = format_number(float(value)) if _is_number(value) else str(value)
-    return shown.casefold()
+    return None if value is None else to_text(value).casefold()
 
 
 def _number_key(value):
     """How a numeric criterion sees a cell: its number, numeric text too."""
     if _is_number(value):
-        return float(value)
+        return value
     if isinstance(value, str):
         return _maybe_number(value)
     return None
 
 
-def _criterion_index(rng, crit):
-    """The positions in a shared range that match a criterion through an
-    index, or None when the criterion needs the plain scan (an operator, a
-    wildcard, a date or number written as text, TRUE/FALSE)."""
-    memo = getattr(rng, "memo", None)
-    if memo is None:
-        return None
-    if _is_number(crit):
-        target, kind, key_of = float(crit), "num", _number_key
-    elif isinstance(crit, str):
-        text = crit
-        if (not text or text[0] in "<>=" or "*" in text or "?" in text
-                or _maybe_number(text) is not None
-                or as_date(text) is not None
-                or text.upper() in ("TRUE", "FALSE")):
-            return None
-        target, kind, key_of = text.casefold(), "text", _plain_text_key
-    else:
-        return None
-    index = memo.get(kind)
+def _positions(rng, key_of) -> dict:
+    """{key: where a shared range has it}, as `key_of` sees its cells."""
+    index = rng.memo.get(key_of)
     if index is None:
         index = {}
         for i, cell in enumerate(rng):
-            key = key_of(cell)
-            if key is not None:
-                index.setdefault(key, []).append(i)
-        memo[kind] = index
-    return index.get(target, [])
+            if (seen := key_of(cell)) is not None:
+                index.setdefault(seen, []).append(i)
+        rng.memo[key_of] = index
+    return index
+
+
+def _criterion_index(rng, crit):
+    """The positions in a shared range that match a criterion through an
+    index, or None when the criterion needs the plain scan (a wildcard, a
+    blank, more or less than anything but a date)."""
+    if getattr(rng, "memo", None) is None:
+        return None
+    if _is_number(crit):
+        return _positions(rng, _number_key).get(crit, [])
+    if not isinstance(crit, str):
+        return None
+    op, text = _asked(crit)
+    number, moment = _maybe_number(text), _day_among(text, rng, rng.memo)
+    if op in _ORDERS:
+        if number is not None or moment is None:
+            return None
+        return sorted(i for at, cells in _positions(rng, as_date).items()
+                      if _ORDERS[op](at, moment) for i in cells)
+    if not text or "*" in text or "?" in text:
+        return None
+    found = _positions(rng, _plain_text_key).get(text.casefold(), [])
+    if number is not None or moment is not None:
+        more = (_positions(rng, _number_key).get(number, [])
+                if moment is None
+                else _positions(rng, as_date).get(moment, []))
+        equal = _criterion("=" + text, rng)
+        found = [i for i in sorted({*found, *more}) if equal(rng[i])]
+    if op == "<>":
+        left_out = set(found)
+        return [i for i in range(len(rng)) if i not in left_out]
+    return found
 
 
 def _hits(rng, crit, test) -> list[int]:
     """Positions of `rng` whose cell passes `test` (built from `crit`), in
     order — from an index or a remembered answer when the range is shared
     by the whole sheet, else by looking at every cell."""
-    found = _criterion_index(rng, crit)
-    if found is not None:
-        return found
     memo = getattr(rng, "memo", None)
+    if isinstance(crit, str):
+        check_order(rng, _asked(crit)[1], memo)
     key = ("crit", type(crit).__name__, crit)
     if memo is not None:
         try:
             return memo[key]
         except (KeyError, TypeError):
             pass
-    found = [i for i, cell in enumerate(rng) if test(cell)]
+    found = _criterion_index(rng, crit)
+    if found is None:
+        found = [i for i, cell in enumerate(rng) if test(cell)]
     if memo is not None:
         try:
             memo[key] = found
@@ -278,15 +324,15 @@ def _crit_key(crit):
 
 
 def _same_key(value):
-    """A key equal for exactly the values _same calls equal (blank and
-    empty text together, numbers by value, text case-blind, dates as
-    dates); None for a value that is never anything's match."""
+    """A key equal for the values a lookup calls the same (blank and empty
+    text together, numbers by value, text case-blind, dates as dates); None
+    for a value that is never anything's match."""
     if value is None or value == "":
         return ("blank",)
     if isinstance(value, bool):
         return ("bool", value)
     if _is_number(value):
-        return ("num", float(value))
+        return ("num", value)
     if isinstance(value, str):
         moment = as_date(value)
         if moment is not None:
@@ -306,7 +352,7 @@ def _pairs(args, start: int):
     for i in range(0, len(rest), 2):
         rng = rest[i] if isinstance(rest[i], list) else [rest[i]]
         crit = _scalar(rest[i + 1])
-        test = _criterion(crit)
+        test = _criterion(crit, rng)
         if test is None:
             return rest[i + 1]
         pairs.append((rng, test, crit))
@@ -333,7 +379,7 @@ def _matching(pairs, length: int) -> list[int]:
 def _fn_sumif(args):
     rng = args[0] if isinstance(args[0], list) else [args[0]]
     crit = _scalar(args[1])
-    test = _criterion(crit)
+    test = _criterion(crit, rng)
     if test is None:
         return args[1]
     source = args[2] if len(args) > 2 else rng
@@ -356,8 +402,9 @@ def _sumif(rng, crit, test, values):
 
 
 def _conditional(args, combine, first_values: bool, name=None):
-    """SUMIFS / AVERAGEIFS / MAXIFS / MINIFS (values first, then pairs) and
-    COUNTIFS (pairs only)."""
+    """SUMIFS / AVERAGEIFS / MAXIFS / MINIFS (values first, then pairs), which
+    `combine` the numbers among the cells and those cells, and COUNTIFS (pairs
+    only), which combines the rows."""
     if name is not None:
         start = 1 if first_values else 0
         ranges = ([args[0]] if first_values else []) + list(args[start::2])
@@ -376,24 +423,21 @@ def _conditional(args, combine, first_values: bool, name=None):
     hits = _matching(pairs, length)
     if values is None:
         return combine(hits)
-    picked = []
-    for i in hits:
-        value = values[i]
+    cells = [values[i] for i in hits]
+    for value in cells:
         if isinstance(value, FormulaError):
             return value
-        if _is_number(value):
-            picked.append(float(value))
-    return combine(picked)
+    return combine([v for v in cells if _is_number(v)], cells)
 
 
 def _fn_sumifs(args):
-    return _conditional(args, lambda xs: float(sum(xs)), True, "sumifs")
+    return _conditional(args, lambda xs, _: float(sum(xs)), True, "sumifs")
 
 
 def _fn_countif(args):
     rng = args[0] if isinstance(args[0], list) else [args[0]]
     crit = _scalar(args[1])
-    test = _criterion(crit)
+    test = _criterion(crit, rng)
     if test is None:
         return args[1]
     return float(len(_hits(rng, crit, test)))
@@ -404,7 +448,7 @@ def _fn_countifs(args):
                         "countifs")
 
 
-def _average(xs):
+def _average(xs, _cells=()):
     return sum(xs) / len(xs) if xs else FormulaError(
         ERR_DIV0, "no values match")
 
@@ -412,7 +456,7 @@ def _average(xs):
 def _fn_averageif(args):
     rng = args[0] if isinstance(args[0], list) else [args[0]]
     crit = _scalar(args[1])
-    test = _criterion(crit)
+    test = _criterion(crit, rng)
     if test is None:
         return args[1]
     source = args[2] if len(args) > 2 else rng
@@ -433,14 +477,39 @@ def _fn_averageifs(args):
     return _conditional(args, _average, True, "averageifs")
 
 
+def _furthest(pick, numbers: list, cells):
+    """The largest or smallest (`pick`) of the numbers; where there are none,
+    of the dates. Other text is passed over, and 0 is what is left of nothing,
+    as in Excel."""
+    if numbers:
+        return pick(numbers)
+    moments = []
+    for value in dict.fromkeys(v for v in cells if isinstance(v, str)):
+        if other_way(value):
+            raise WrongOrder(value)
+        moments.append(as_date(value))
+    moments = [at for at in moments if at is not None]
+    return date_text(pick(moments), keep_time=True) if moments else 0.0
+
+
 def _fn_maxifs(args):
-    return _conditional(args, lambda xs: max(xs) if xs else 0.0, True,
+    return _conditional(args, lambda *found: _furthest(max, *found), True,
                         "maxifs")
 
 
 def _fn_minifs(args):
-    return _conditional(args, lambda xs: min(xs) if xs else 0.0, True,
+    return _conditional(args, lambda *found: _furthest(min, *found), True,
                         "minifs")
+
+
+def _extreme(pick):
+    def run(args):
+        def compute():
+            return _furthest(pick, _numbers(args), _flat(args))
+        if len(args) == 1 and isinstance(args[0], list):
+            return _remembered(args, pick.__name__, compute)
+        return compute()
+    return run
 
 
 def _fn_countblank(args):
@@ -455,16 +524,30 @@ def _table(value) -> RangeValue:
     return RangeValue(_as_list(value), 1)
 
 
-def _approximate(keys: list, target, descending: bool = False):
+def _order_keys(keys: list, memo, part) -> list:
+    """The `_order_key` of each cell the approximate lookups go through, None
+    for one they pass over: worked out once for a shared range."""
+    name = ("order keys", part)
+    if memo is not None and name in memo:
+        return memo[name]
+    found = [None if key in (None, "") or isinstance(key, FormulaError)
+             else _order_key(key) for key in keys]
+    if memo is not None:
+        memo[name] = found
+    return found
+
+
+def _approximate(keys: list, target, descending: bool = False,
+                 shared=None, part=None):
     """The position Excel's approximate match lands on: the last key not
     greater than the target in a sorted list (or not less, descending)."""
-    want = _order_key(target)
+    memo = getattr(shared, "memo", None)
+    check_order(keys, target, memo, part)
+    day = _day_among(target, keys, memo, part)
+    want = _order_key(target) if day is None else (0.5, day)
     found = None
-    for i, key in enumerate(keys):
-        if key in (None, "") or isinstance(key, FormulaError):
-            continue
-        have = _order_key(key)
-        if have[0] != want[0]:
+    for i, have in enumerate(_order_keys(keys, memo, part)):
+        if have is None or have[0] != want[0]:
             continue
         if (have <= want) if not descending else (have >= want):
             found = i
@@ -483,11 +566,14 @@ def _find(keys: list, target, mode: int = 0, reverse: bool = False,
     match then looks the target up in an index of them instead of
     scanning."""
     order = range(len(keys) - 1, -1, -1) if reverse else range(len(keys))
+    memo = getattr(shared, "memo", None)
+    check_order(keys, target, memo, part)
+    day = _day_among(target, keys, memo, part)
     if mode in (0, 2):
         pattern = (_wildcard(target) if isinstance(target, str)
                    and any(ch in target for ch in "*?") else None)
-        memo = getattr(shared, "memo", None)
-        want = _same_key(target) if pattern is None else None
+        want = (None if pattern is not None else
+                _same_key(target) if day is None else ("date", day))
         if memo is not None and want is not None:
             name = ("find", part, reverse)
             index = memo.get(name)
@@ -504,17 +590,15 @@ def _find(keys: list, target, mode: int = 0, reverse: bool = False,
             if pattern is not None:
                 if isinstance(key, str) and pattern.match(key):
                     return i
-            elif _same(key, target):
+            elif want is not None and _same_key(key) == want:
                 return i
         return None
-    want = _order_key(target)
+    want = _order_key(target) if day is None else (0.5, day)
+    haves = _order_keys(keys, memo, part)
     best, best_key = None, None
     for i in order:
-        key = keys[i]
-        if key in (None, "") or isinstance(key, FormulaError):
-            continue
-        have = _order_key(key)
-        if have[0] != want[0]:
+        have = haves[i]
+        if have is None or have[0] != want[0]:
             continue
         if have == want:
             return i
@@ -540,7 +624,8 @@ def _fn_vlookup(args):
     if isinstance(approximate, FormulaError):
         return approximate
     keys = table.column(0)
-    row = (_approximate(keys, target) if approximate
+    row = (_approximate(keys, target, shared=table, part="col0")
+           if approximate
            else _find(keys, target, 0, shared=table, part="col0"))
     if row is None:
         return _na(f"{to_text(target)} is not in the first column")
@@ -562,7 +647,8 @@ def _fn_hlookup(args):
     if isinstance(approximate, FormulaError):
         return approximate
     keys = table.row(0)
-    col = (_approximate(keys, target) if approximate
+    col = (_approximate(keys, target, shared=table, part="row0")
+           if approximate
            else _find(keys, target, 0, shared=table, part="row0"))
     if col is None:
         return _na(f"{to_text(target)} is not in the first row")
@@ -604,10 +690,9 @@ def _fn_match(args):
         return kind
     kind = int(kind)
     if kind == 0:
-        index = _find(keys, target, 0, shared=args[1] if isinstance(
-            args[1], list) else None, part="all")
+        index = _find(keys, target, 0, shared=args[1], part="all")
     else:
-        index = _approximate(keys, target, descending=kind < 0)
+        index = _approximate(keys, target, kind < 0, args[1], "all")
     if index is None:
         return _na(f"{to_text(target)} was not found")
     return float(index + 1)
@@ -813,7 +898,7 @@ def _kth(largest: bool):
 
 
 def _fn_rank(args):
-    x = _number_arg(args, 0)
+    x = comparable(_scalar(args[0]))
     if isinstance(x, FormulaError):
         return x
     values = _numbers([args[1]])
@@ -966,7 +1051,7 @@ def _fn_textjoin(args):
 def _fn_value(args):
     text = _scalar(args[0])
     if _is_number(text):
-        return float(text)
+        return text
     if isinstance(text, FormulaError):
         return text
     raw = to_text(text).strip()
@@ -974,10 +1059,8 @@ def _fn_value(args):
     if negative:
         raw = raw[1:-1]
     percent = raw.endswith("%")
-    raw = re.sub(r"[,\s£$€¥%]", "", raw)
-    try:
-        number = float(raw)
-    except ValueError:
+    number = read_number(re.sub(r"[,\s£$€¥%]", "", raw))
+    if number is None:
         return FormulaError(ERR_VALUE, f"{text!r} is not a number")
     number = -number if negative else number
     return number / 100 if percent else number
@@ -1022,9 +1105,10 @@ def _fn_text(args):
         return value
     if isinstance(code, FormulaError):
         return code
-    moment = as_date(value) if isinstance(value, str) else None
-    if moment is not None and any(ch in code.lower() for ch in "ydm"):
-        return _text_date(moment, code)
+    if any(ch in code.lower() for ch in "ydm"):
+        moment = needed_date(value)
+        if moment is not None:
+            return _text_date(moment, code)
     number = to_number(value)
     if isinstance(number, FormulaError):
         return to_text(value)
@@ -1051,7 +1135,7 @@ def _date_arg(args, index):
     value = _scalar(_arg(args, index))
     if isinstance(value, FormulaError):
         return value
-    moment = as_date(value)
+    moment = needed_date(value)
     if moment is None:
         return FormulaError(ERR_VALUE, f"{to_text(value)!r} is not a date")
     return moment
@@ -1189,8 +1273,8 @@ def _fn_networkdays(args):
     for v in (start, end):
         if isinstance(v, FormulaError):
             return v
-    holidays = {as_date(v).date() for v in _as_list(_arg(args, 2, []))
-                if as_date(v) is not None}
+    free = _as_list(_arg(args, 2, []))
+    holidays = {at.date() for at in map(needed_date, free) if at is not None}
     s, e = start.date(), end.date()
     sign = 1
     if e < s:
@@ -1210,6 +1294,7 @@ FUNCTIONS = {
     "COUNTIF": (_fn_countif, 2, 2), "COUNTIFS": (_fn_countifs, 2, None),
     "AVERAGEIF": (_fn_averageif, 2, 3),
     "AVERAGEIFS": (_fn_averageifs, 3, None),
+    "MAX": (_extreme(max), 1, None), "MIN": (_extreme(min), 1, None),
     "MAXIFS": (_fn_maxifs, 3, None), "MINIFS": (_fn_minifs, 3, None),
     "COUNTBLANK": (_fn_countblank, 1, None),
     "VLOOKUP": (_fn_vlookup, 3, 4), "HLOOKUP": (_fn_hlookup, 3, 4),
@@ -1307,10 +1392,11 @@ HELP = (
      "The mean of the cells whose rows meet every criterion.",
      '=AVERAGEIFS([Price], [Product], "Widget*")', "Conditional"),
     ("MAXIFS", "MAXIFS(max_range, range1, criterion1, …)",
-     "The largest value whose row meets every criterion.",
+     "The largest value whose row meets every criterion, or the latest date.",
      '=MAXIFS([Total], [Region], "South")', "Conditional"),
     ("MINIFS", "MINIFS(min_range, range1, criterion1, …)",
-     "The smallest value whose row meets every criterion.",
+     "The smallest value whose row meets every criterion, or the earliest "
+     "date.",
      '=MINIFS([Total], [Region], "South")', "Conditional"),
     ("COUNTBLANK", "COUNTBLANK(range)", "How many cells are empty.",
      "=COUNTBLANK(A1:A20)", "Conditional"),

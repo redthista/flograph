@@ -16,7 +16,10 @@ No dependencies are installed automatically.
 
 For CSV/text/JSON, specify **Encoding** explicitly: UTF-8, UTF-8 with BOM
 (utf-8-sig), Latin-1 (latin-1), Windows-1252 (cp1252), UTF-16, and standard
-Python encodings are accepted. No encoding guessing is performed. Rules may
+Python encodings are accepted. The setting starts as utf-8, and a file in
+another encoding then stops the reader. For CSV and JSON, clear it to have the
+encoding worked out: UTF-8, UTF-16 or Windows text. The Log says which, unless it
+was UTF-8. With **Read as** set to *text*, an empty Encoding means UTF-8. Rules may
 override encoding, separator, format and Excel sheet per lookup, allowing mixed
 files in one run. Blank rule settings inherit the node settings. Decoding and
 engine errors appear in rules-mode diagnostics.
@@ -113,11 +116,15 @@ Connect your data to **table** and the Managed Folder to **folder**. Set:
 - **Left columns (data)**: join keys from your data, such as `product, region`.
 - **Right columns (lookup)**: matching keys in the files, such as `sku, area`.
 
-Multiple names are separated by commas and paired in the same order. Every
+Multiple names are separated by commas and paired in the same order. Put a name
+that has a comma in it in quotes: `region, "Net, GBP"`. Every
 row uses the file named in that row. The result keeps input order and all
-input rows; unmatched keys have blank lookup columns. Duplicate right-side join keys are omitted; existing main columns are retained. Each file is read once per run. Lookup keys
+input rows; unmatched keys have blank lookup columns. A blank key matches
+nothing, not even a blank line in the lookup. Duplicate right-side join keys are omitted; existing main columns are retained. Each file is read once per run. Lookup keys
 must be unique within each file, preventing accidental row multiplication.
 Missing files, missing columns and blank filenames stop with an explanation.
+All lookup files need the same kind of key. If one has numbers and another has
+text, the step stops and names both files. Correct the one that is wrong.
 
 The bottom branch in **42 Managed Folder** demonstrates filenames stored in
 `lookup_file` and a two-column match. Its output prices are **10, 25, 12**.
@@ -140,6 +147,9 @@ The node applies every rule matching a source file, in rules-table order.
 | sheet | Optional Excel sheet name or zero-based index; blank = node setting / first sheet |
 | format | Optional auto, csv, excel, json or parquet override |
 
+If a file's key is another kind than your column, with numbers in one and text
+in the other, that rule adds nothing. The amber triangle names the file.
+
 Right-side join keys are omitted. Original main columns are retained; duplicate
 lookup columns are skipped. Different source groups can populate the same new
 column. If two rules target the same row and column, the first matched rule wins
@@ -150,7 +160,9 @@ source file absent from the main data, missing lookup files/columns, invalid or
 duplicate keys, unmatched main keys, unused lookup keys, empty lookup values,
 and retained existing columns/conflicts. Main rows are identified by zero-based
 position (safe even with duplicate index labels); rules use one-based row numbers.
-File/rule failures are reported without dropping main rows. A malformed rules
+File/rule failures are reported without dropping main rows. If the keys are
+numbers on one side and text on the other, nothing comes from that file, and the
+step says so with an amber triangle as well. A malformed rules
 schema or missing source filename column stops the node with an explanation.
 Unused lookup keys are reported per rule/source, rather than globally across sources.
 

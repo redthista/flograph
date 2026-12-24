@@ -10,13 +10,16 @@ or error rate (at or past Red at is red); *lower is worse* for cash runway,
 uptime or stock cover (at or below Red at is red). Set both to the same
 number for just green and red.
 
+Plain digits held as text are read. An amount with marks in it, £1,234.50 or
+12%, stops the step: put a **Convert Types** in front to make it a number.
+
 **status** is the colour as a word — `green`, `amber`, `red` — for an
 Expression or a Notify to branch on.
 """
 NODE = {
     "label": "Status Light",
     "category": "Viz",
-    "version": "1.1",
+    "version": "1.2",
     "card": "webview",
     "inputs": [("value", "any"),
                ("style", "object",

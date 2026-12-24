@@ -8,12 +8,13 @@ downstream wants it the other way round.
 By default the new columns are named positionally (`Column1`, `Column2`, …)
 and the old column names are kept as a first column. Set *Use column as
 headers* to promote one existing column's values to the new header row
-instead, and *Keep headers as a column* to preserve the old names.
+instead, and *Keep headers as a column* to preserve the old names. A blank in
+that column gets a positional name, as `Column2` for the second row.
 """
 NODE = {
     "label": "Transpose",
     "category": "Transform",
-    "version": "1.0",
+    "version": "1.1",
     "inputs": [("table", "dataframe")],
     "outputs": [("table", "dataframe")],
 }
@@ -30,31 +31,58 @@ PARAMS = [
 ]
 
 
+def _headings(cells, prefix):
+    """A column's cells as headings. A blank gets the name that Headers gives
+    it: by its place, and with a number where a cell has that name."""
+    from flograph.core.amounts import whole_text
+
+    out = [text if text.strip() else "" for text in whole_text(cells).fillna("")]
+    given = set(out)
+    for i, text in enumerate(out):
+        n = 0
+        while not text or (n and text in given):
+            text = f"{prefix}{i + 1}" + (f"_{n}" if n else "")
+            n += 1
+        out[i] = text
+    return out
+
+
 def run(ctx, table):
+    from flograph.core.headings import find
+    from flograph.core.losses import mark, showing
+    from flograph.core.pairing import whole_safe
+
     p = ctx.params
     df = table
-    header_col = p["header_column"].strip()
 
-    if header_col:
-        if header_col not in df.columns:
-            raise ValueError(f"column {header_col!r} not in table")
-        new_cols = df[header_col].astype("string").tolist()
+    if p["header_column"].strip():
+        header_col = find(df, p["header_column"])
+        new_cols = _headings(df[header_col], p["name_prefix"])
         df = df.drop(columns=[header_col])
+        seen = set()
+        twice = next((c for c in new_cols if c in seen or seen.add(c)), None)
+        if twice is not None:
+            raise showing(
+                f"the values in {header_col!r} are not unique: "
+                f"{mark(repr(twice))} is there more than once, and every new "
+                f"column needs a heading of its own")
     else:
         new_cols = [f"{p['name_prefix']}{i + 1}" for i in range(len(df))]
 
-    if len(set(new_cols)) != len(new_cols):
-        raise ValueError(
-            f"header values in {header_col!r} are not unique — "
-            "transpose needs distinct column names")
-
     old_names = df.columns.tolist()
     result = df.T
+    if "f" in {dtype.kind for dtype in result.dtypes} \
+            and whole_safe(df) is not df:
+        # among decimals, a whole number of 17 digits loses its last ones
+        result = df.astype(object).T
     result.columns = new_cols
     result = result.reset_index(drop=True)
 
     if p["keep_headers"]:
         label = p["headers_name"].strip() or "name"
+        if label in new_cols:
+            raise ValueError(f"there is already the heading {label!r} — type "
+                             f"another 'Name for that column'")
         result.insert(0, label, old_names)
 
     ctx.log(f"transposed to {result.shape[0]} rows × {result.shape[1]} columns")

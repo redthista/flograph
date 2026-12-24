@@ -9,7 +9,9 @@ each. Per seed, in Excel's order:
 * **numbers**: two or more continue their step (1, 3 → 5, 7); a lone
   number is copied, unless `series` is asked for (Excel's Ctrl+drag), when
   it counts on by 1;
-* **dates** go on a day at a time from a lone date, or by the seed's step;
+* **dates** go on a day at a time from a lone date, or by the seed's step
+  (one that can't be in the flow's date order repeats: 01/15/2027 is no
+  text ending in a number);
 * **text ending in a number** counts on ("Item 1" → "Item 2"), keeping the
   digits' padding ("Q01" → "Q02");
 * **day and month names** continue round the week or year, in the seed's
@@ -29,6 +31,7 @@ from typing import Optional
 
 from .formula import translate
 from .schema import is_formula, normalize_date
+from .values import other_way, read_number
 
 _DAYS = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday",
          "sunday")
@@ -38,14 +41,8 @@ _TRAILING_NUMBER = re.compile(r"^(.*?)(\d+)$")
 
 
 def _number(text: str) -> Optional[float]:
-    text = text.strip()
-    if not text:
-        return None
-    try:
-        value = float(text)
-    except ValueError:
-        return None
-    return value if math.isfinite(value) else None
+    value = read_number(text)
+    return value if value is not None and math.isfinite(value) else None
 
 
 def _format_number(value: float, as_int: bool, decimals: int) -> str:
@@ -134,11 +131,13 @@ def fill_values(seed: list[str], count: int, *, along: str = "row",
         if n == 1 and not series:
             return [seed[0]] * count
         step = _steps(numbers) if n > 1 else 1.0
-        as_int = (all(float(v).is_integer() for v in numbers)
-                  and float(step).is_integer())
+        as_int = all(v % 1 == 0 for v in numbers + [step])
+        last = numbers[-1]
+        if as_int:              # every digit of a long number
+            last, step = int(last), int(step)
         decimals = max(_decimals(s) for s in seed)
-        return [_format_number(numbers[-1] + step * (k + 1), as_int,
-                               decimals) for k in range(count)]
+        return [_format_number(last + step * (k + 1), as_int, decimals)
+                for k in range(count)]
 
     dates = [_as_date(s) for s in seed]
     if all(d is not None for d in dates):
@@ -146,6 +145,9 @@ def fill_values(seed: list[str], count: int, *, along: str = "row",
         days = int(round(days)) or 1
         return [(dates[-1] + timedelta(days=days * (k + 1))).isoformat()
                 for k in range(count)]
+
+    if any(other_way(s) for s in seed):
+        return [seed[k % n] for k in range(count)]
 
     named = [_named(s) for s in seed]
     if all(v is not None for v in named) and len({v[0] for v in named}) == 1:

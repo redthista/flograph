@@ -270,7 +270,8 @@ class FillHandle(QObject):
         if target is None:
             QToolTip.hideText()
             return
-        text = self._preview(target)
+        with self._view.sheet_model().in_order():
+            text = self._preview(target)
         if text is not None:
             from ..data_table import show_tooltip
             show_tooltip(self._view.mapToGlobal(pos + QPoint(14, 10)),
@@ -285,7 +286,7 @@ class FillHandle(QObject):
         series = bool(QApplication.keyboardModifiers() & Qt.ControlModifier)
         if t1 > r1 or t0 < r0:
             down = t1 > r1
-            seed = [model.cell_source(r, c0) for r in range(r0, r1 + 1)]
+            seed = [model.fill_source(r, c0) for r in range(r0, r1 + 1)]
             count = (t1 - r1) if down else (r0 - t0)
             if not down:
                 seed.reverse()
@@ -293,7 +294,7 @@ class FillHandle(QObject):
                                  backwards=not down, series=series)
         else:
             right = tc1 > c1
-            seed = [model.cell_source(r0, c) for c in range(c0, c1 + 1)]
+            seed = [model.fill_source(r0, c) for c in range(c0, c1 + 1)]
             count = (tc1 - c1) if right else (c0 - tc0)
             if not right:
                 seed.reverse()
@@ -506,11 +507,13 @@ class HeaderMove(QObject):
         if picked == list(range(picked[0], picked[0] + len(picked))) and \
                 to == picked[0]:
             return                 # dropped where they already are
-        model = view.sheet_model()
-        moved = list(range(to, to + len(picked)))
         if self._kind == "row":
-            model.move_rows(picked, to)
-            view.select_rows(moved)
+            if not view.own_rows(min(picked[0], to)):
+                return
+            view.sheet_model().move_rows(picked, to)
+            view.select_rows(list(range(to, to + len(picked))))
         else:
-            model.move_columns(picked, to)
+            moved, note = view.moved_columns(picked, to)
             view.select_columns(moved)
+            if note:
+                view.say(note)

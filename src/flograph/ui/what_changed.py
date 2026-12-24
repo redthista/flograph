@@ -38,6 +38,7 @@ from flograph.core.corrections import number, since
 from flograph.core.serialization import FLOGRAPH_VERSION
 from flograph.core.svgplot import shorten
 from flograph.core.usage import all_uses
+from flograph.engine.cache_persistence import can_be_compared
 from flograph.engine.check import SAVED_OVER, TOO_LATE, Finding, Report
 from flograph.engine.check_steps import OWN_CODE
 from flograph.processes import end_process_tree
@@ -148,8 +149,8 @@ class WhatChanged(QObject):
         #: the last list with changes in it, when that was, and whether own
         #: code was run for it
         self._earlier: Optional[tuple[Report, str, bool]] = None
-        #: ids that came out the same, and wait for a run to be over
-        self._same: list[str] = []
+        #: what came out the same (Report.same), and waits for a run to be over
+        self._same: dict[str, Finding] = {}
         #: what there is to tell in the notice, which waits until somebody is
         #: at the window
         self._news: Optional[Report] = None
@@ -178,7 +179,7 @@ class WhatChanged(QObject):
         results are back."""
         cache = self._window.engine.cache
         return bool(
-            cache.before
+            any(map(can_be_compared, cache.before.values()))
             and self._window.settings.value(SETTING, True, type=bool)
             and not any(number(cache.get(n).made.get("flograph"))
                         > number(FLOGRAPH_VERSION) for n in cache.before)
@@ -241,7 +242,7 @@ class WhatChanged(QObject):
             self._notice.close()        # it is about the other flow
         self._end_child(wait)
         self.report = self._earlier = self._news = self._notice = None
-        self.said, self.over, self._same = "", False, []
+        self.said, self.over, self._same = "", False, {}
         self._opened = "", 0, []
         self.changed.emit()
 
@@ -324,7 +325,7 @@ class WhatChanged(QObject):
                             report.findings[n].state == "same"):
                         del report.findings[n]
         report = self._conclude(stopped, complete)
-        self._same = report.same_ids()
+        self._same = report.same()
         self.adopt()
         saved_over = (self.quick and report.current or not complete
                       and self._file[1] != _written_at(self._file[0]))
@@ -354,7 +355,7 @@ class WhatChanged(QObject):
         if (self._same and not self._window.engine.active
                 and self._window._cache_save_signals is None):
             self._window.adopt_checked(self._same)
-            self._same = []
+            self._same = {}
 
     def _tell(self, report: Report) -> None:
         """Say how it ended, to somebody who does not have the list open."""
@@ -719,6 +720,7 @@ class WhatChangedDialog(QDialog):
             self._fill_updated(report)
             self._fill_changes(report)
             self._fill_stops(report)
+            self._fill_lost(report)
             self._fill_unchecked(report)
             waits: dict[str, int] = {}
             for f in report.moved():
@@ -804,6 +806,16 @@ class WhatChangedDialog(QDialog):
                 self._line(section, f"{self._where(f)}"
                            f"{': ' * bool(told)}{told}", f.id)
 
+    def _fill_lost(self, report: Report) -> None:
+        """What the steps that were run say they leave out (`ctx.lost`),
+        whether the figure changed by it or not."""
+        said = [(f, line) for f in report.findings.values() for line in f.lost]
+        if said:
+            section = self._head(f"Left out by a step ({len(said)})",
+                                 len(said) <= FEW)
+            for f, line in said:
+                self._line(section, f"{self._where(f)}: {line}", f.id)
+
     def _fill_unchecked(self, report: Report) -> None:
         unchecked = report.unchecked()
         if not unchecked:
@@ -875,6 +887,8 @@ class WhatChangedDialog(QDialog):
         if starts := [n for n in f.because if n != f.id]:
             said.append(f"The change begins at "
                         f"{_names(map(self._label, starts))}.")
+        if f.lost:
+            said.append(f"The step says: {' '.join(f.lost)}")
         if pages:
             said.append(f"Shown on {_names(pages)}.")
         if f.waits_for:

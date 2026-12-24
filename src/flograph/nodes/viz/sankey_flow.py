@@ -34,11 +34,16 @@ will go.
 
 **Click a band or a stage** to filter: the name goes to **selected** and
 **table** narrows to the rows touching it.
+
+A **Value** held as text is read if it is plain digits; one written £1,250
+or 12% needs Convert Types in front. A row with an amount but no From or no
+To, or with an amount below 0, can't be a band, and the step says how many
+there were.
 """
 NODE = {
     "label": "Sankey Flow",
     "category": "Viz",
-    "version": "1.2",
+    "version": "1.3",
     "card": "webview",
     "interactive": True,
     "inputs": [("table", "dataframe")],
@@ -215,42 +220,66 @@ _PAGE = """
 """
 
 
+_NO_ROWS = ("<!doctype html><html><head><meta charset='utf-8'></head>"
+            "<body style='background:#0b1220;color:#94a3b8;padding:2em;"
+            "font-family:system-ui,sans-serif;text-align:center'>"
+            "No rows to draw</body></html>")
+
+
+def _texts(cells):
+    """A column as the names drawn, "" where there is none."""
+    from flograph.core.conditions import shown_text
+
+    return shown_text(cells).fillna("").str.strip()
+
+
+def _sizes(ctx, table, column):
+    """What each row counts for. With no column to go by, every row that has
+    something in it counts one."""
+    import pandas as pd
+
+    from flograph.core.amounts import amounts, is_number
+
+    if column is None:
+        return table.notna().any(axis=1).astype(float)
+    cells = amounts(table[column], column, "chart", ctx, plain=True)
+    if not is_number(cells) and cells.dtype.kind != "m":
+        raise ValueError(f"'{column}' holds dates, so it can't be drawn as a "
+                         f"size. Choose a column of numbers, or leave it "
+                         f"empty to count rows.")
+    return pd.to_numeric(cells)
+
+
 def run(ctx, table):
     import json
 
     import pandas as pd
 
-    from flograph.core.controls import selected_values
+    from flograph.core.controls import as_offered, selected_values
+    from flograph.core.headings import find
     from flograph.weblibs import markup
 
     params = ctx.params
-    source = str(params.get("source", "") or "").strip()
-    target = str(params.get("target", "") or "").strip()
-    if not source or not target:
+    source, target, value_column = (
+        find(table, name) if name.strip() else None
+        for name in (str(params.get(setting, "") or "")
+                     for setting in ("source", "target", "value")))
+    if source is None or target is None:
         raise ValueError("set 'From' and 'To' — a Sankey needs one row per "
                          "flow between two stages")
-    for name, column in (("From", source), ("To", target)):
-        if column not in table.columns:
-            available = ", ".join(str(c) for c in table.columns)
-            raise ValueError(f"{name} column {column!r} is not in the table "
-                             f"(has: {available})")
+    picked = selected_values(params.get("selected", ""))
+    if not len(table):
+        ctx.log("no rows to draw")
+        return {"html": _NO_ROWS, "selected": picked, "table": table}
 
-    value_column = str(params.get("value", "") or "").strip()
-    if value_column and value_column not in table.columns:
-        raise ValueError(f"Value column {value_column!r} is not in the table")
-
-    frame = pd.DataFrame({
-        "source": table[source].astype(str).str.strip(),
-        "target": table[target].astype(str).str.strip(),
-    })
-    if value_column:
-        frame["value"] = pd.to_numeric(table[value_column], errors="coerce")
-    else:
-        frame["value"] = 1.0
-
-    usable = ((frame["source"] != "") & (frame["target"] != "")
-              & (frame["source"] != frame["target"])
-              & frame["value"].notna() & (frame["value"] > 0))
+    frame = whole = pd.DataFrame({
+        "source": _texts(table[source]), "target": _texts(table[target]),
+        "value": _sizes(ctx, table, value_column)})
+    value = frame["value"]
+    endless = (frame["source"] == "") | (frame["target"] == "")
+    loop = ~endless & (frame["source"] == frame["target"])
+    below = ~endless & ~loop & (value < 0).fillna(False).astype(bool)
+    usable = ~endless & ~loop & (value > 0).fillna(False).astype(bool)
     dropped = int((~usable).sum())
     frame = frame[usable]
     if frame.empty:
@@ -258,7 +287,17 @@ def run(ctx, table):
             "no flows to draw — every row was blank, self-referring, or had "
             "no positive value")
     if dropped:
-        ctx.log(f"{dropped} row(s) skipped (blank, a loop, or no value)")
+        why = [f"{int(rows.sum()):,} {words}" for rows, words in (
+            (endless, "with no From or no To"),
+            (loop, "with From and To alike"),
+            (below, "with a value below 0"),
+            (~(usable | endless | loop | below), "with no value"))
+            if rows.any()]
+        amounts_lost = below.any() or (endless & value.notna()
+                                       & (value != 0)).any()
+        (ctx.lost if amounts_lost else ctx.log)(
+            f"{dropped:,} of {len(whole):,} rows skipped, not drawn: "
+            f"{', '.join(why)}")
 
     totals = frame.groupby(["source", "target"], as_index=False)["value"].sum()
     names = list(dict.fromkeys(
@@ -272,14 +311,12 @@ def run(ctx, table):
     ctx.log(f"{len(nodes)} stages, {len(links)} flows, "
             f"{totals['value'].sum():g} total")
 
-    picked = selected_values(params.get("selected", ""))
+    picked = [as_offered(name, names) for name in picked]
     mode = str(params.get("on_click", "select one") or "nothing")
     filtered = table
     if mode != "nothing" and picked:
-        wanted = set(picked)
-        keep = (table[source].astype(str).str.strip().isin(wanted)
-                | table[target].astype(str).str.strip().isin(wanted))
-        filtered = table[keep]
+        filtered = table[whole["source"].isin(picked)
+                         | whole["target"].isin(picked)]
         ctx.log(f"clicked {', '.join(picked)}: kept {len(filtered)} of "
                 f"{len(table)} rows")
 

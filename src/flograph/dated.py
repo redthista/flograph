@@ -2,9 +2,9 @@
 
 A step of somebody's own says so itself, as it runs (`core.clock`). Ours could
 as well, but the text of a node's script is part of what its saved result is
-matched by. One line added to Filter Rows would make everything below every
-Filter Rows run again, in every project, the first time it is opened after an
-update, and some of that costs money. So it is worked out here, from what the
+matched by. One line added to a step would make everything below every one of
+them run again, in every project, the first time it is opened after an update,
+and some of that costs money. So it is worked out here, from what the
 step is set to and what was wired into it.
 
 `parts` is asked as a step runs. `parts_before` is asked about a result saved
@@ -14,14 +14,14 @@ from __future__ import annotations
 
 import json
 import re
-from typing import Any, Callable, Collection, Iterable, Mapping, Optional
+from typing import Any, Callable, Collection, Mapping, Optional
 
 from .core.clock import DAY, MINUTE, MONTH, WEEK, YEAR
 
 _NONE: "frozenset[str]" = frozenset()
 _DAILY = frozenset({DAY})
 
-#: What Filter Rows reads as a date that moves (`_date_span` in its script).
+#: What a condition reads as a date that moves (`core.conditions`).
 _FROM_TODAY = re.compile(r"(?:today|yesterday|tomorrow)(?: ?[+-] ?\d+ ?[a-z]*)?"
                          r"|(?:last|next) \d+ [a-z]+")
 _FROM_NOW = re.compile(r"now(?: ?[+-] ?\d+ ?[a-z]*)?")
@@ -61,45 +61,6 @@ def _date_typed(cells) -> bool:
     return is_datetime64_any_dtype(cells)
 
 
-def _reads_as_dates(cells) -> bool:
-    """Whether there is a date in a column of text. Not one of the two words:
-    a cell that says "now" is no date to compare anything with."""
-    import warnings
-
-    import pandas as pd
-    from pandas.api.types import is_numeric_dtype
-
-    if is_numeric_dtype(cells):         # and true or false
-        return False
-    cells = cells.dropna()
-    cells = cells[~cells.isin(_TYPED)]
-    # the first few settle it nearly always, and reading them all as dates
-    # takes as long as the filter does
-    for part in (cells.iloc[:200], cells.iloc[200:]):
-        if len(part):
-            with warnings.catch_warnings():
-                warnings.simplefilter("ignore")
-                found = pd.to_datetime(part, errors="coerce", dayfirst=True,
-                                       format="mixed", utc=True)
-            if found.notna().any():
-                return True
-    return False
-
-
-def _compared(table, column: str, match: str, values: Iterable[str]) -> set:
-    """What one comparison of Filter Rows goes by."""
-    found = {part for value in values if (part := value_part(value))}
-    if not found or column not in getattr(table, "columns", ()):
-        return set()
-    listed = match in ("is one of", "is not one of")
-    if match not in ("equals", "does not equal", "between", "=", "!=") \
-            and match[:1] not in "<>" and not listed:
-        return set()                    # it looks for the words themselves
-    cells = table[column]
-    return found if _date_typed(cells) or (
-        not listed and _reads_as_dates(cells)) else set()
-
-
 def _in_code(table, text: str) -> set:
     """What a pandas expression goes by. A quoted word is only a date to it
     beside a column of dates; beside any other it is a word."""
@@ -110,44 +71,6 @@ def _in_code(table, text: str) -> set:
             if list(table.columns).count(name) == 1):
         return set()
     return {MINUTE if "now" in words else DAY}
-
-
-def _wired_values(value: Any, column: str) -> list:
-    """The texts in what was wired to a Value port, as Filter Rows takes it."""
-    if isinstance(value, str):
-        return [value]
-    if hasattr(value, "columns"):
-        value = value[column] if column in value.columns else value.iloc[:, 0]
-    if hasattr(value, "tolist"):
-        value = value.tolist()
-    return [v for v in value if isinstance(v, str)] \
-        if isinstance(value, (list, tuple, set, frozenset)) else []
-
-
-def _filter_rows(p: Mapping[str, Any], inputs: Mapping[str, Any]) -> set:
-    from .core.conditions import parse_condition
-
-    table = inputs.get("table")
-    column = str(p.get("column") or "").strip()
-    match = str(p.get("match") or "")
-    found: set = set()
-    texts = []
-    for name in ("value", "value_to"):
-        wired = inputs.get(name)
-        texts += (_wired_values(wired, column) if wired is not None
-                  else [str(p.get(name) or "")])
-    if match in ("is one of", "is not one of"):
-        texts = [item for text in texts
-                 for item in text.split("\n" if "\n" in text else ",")]
-    found |= _compared(table, column, match, texts)
-    for line in str(p.get("conditions") or "").splitlines():
-        line = line.strip()
-        if line and not line.startswith("#"):
-            for group in parse_condition("", line,
-                                         getattr(table, "columns", ())):
-                for name, op, value, _quoted in group:
-                    found |= _compared(table, name, op, [value or ""])
-    return found | _in_code(table, str(p.get("query") or ""))
 
 
 def _date_arithmetic(p: Mapping[str, Any], _inputs=None) -> Collection[str]:
@@ -198,7 +121,9 @@ _AS_IT_RUNS: "dict[str, Callable[..., Collection[str]]]" = {
     "flograph.transform.date_part": _date_part,
     "flograph.transform.expression": lambda p, inputs: _in_code(
         inputs.get("table"), str(p.get("expressions") or "")),
-    "flograph.transform.filter_rows": _filter_rows,
+    # What its conditions go by they say themselves (`core.conditions`).
+    "flograph.transform.filter_rows": lambda p, inputs: _in_code(
+        inputs.get("table"), str(p.get("query") or "")),
     "flograph.viz.gantt":
         lambda p, _inputs: _DAILY if p.get("show_today") else _NONE,
 }

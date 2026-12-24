@@ -21,16 +21,17 @@ import time
 from collections import deque
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from typing import Callable, Iterable, NamedTuple, Optional
+from typing import Any, Callable, Iterable, Mapping, NamedTuple, Optional
 
 from PySide6.QtCore import QObject, QThreadPool, QTimer, Signal
 
-from flograph.core import perf
+from flograph.core import dates, perf
 from flograph.core.bypass import bypass_outputs, passthrough
 from flograph.core.control_apply import required_problem
 from flograph.core.graph import Graph
 from flograph.core.drop_output import readers, settled_on_open
 from flograph.core.links import from_problem
+from flograph.core.losses import Lost
 from flograph.core.node import NodeInstance, NodeStatus
 from flograph.core.reportlinks import is_reader, report_problem, saves_anyway
 from flograph.core.varlinks import VariableError, uses_env, var_problem
@@ -38,7 +39,7 @@ from flograph import sources
 
 from . import pressure, varsubst
 from .cache import OutputCache
-from .cache_persistence import _made_here, _unmarked
+from .cache_persistence import _made_here, _unmarked, can_be_compared
 from .cache_worker import CacheWarmRunnable, CacheWarmSignals
 from .check_steps import hands_on
 from .context import CancellationToken
@@ -132,10 +133,13 @@ class _InFlight:
     changes: int = 0
     # What the run is reading from disk, filled in on the worker thread.
     reading: "Optional[sources.Reading]" = None
-    # A Table's: how many of its columns come in by its wire. Kept with the
-    # result, for a grid that must show it again with nothing above it to ask
+    # What the step says its result leaves out. The same: only ours to read
+    # once it has finished.
+    lost: Lost = field(default_factory=Lost)
+    # A Table's: the columns that come in by its wire. Kept with the result,
+    # for a grid that must show it again with nothing above it to ask
     # (introspect.linked_table_source).
-    wired_columns: int = 0
+    wired_columns: list = field(default_factory=list)
 
 
 @dataclass
@@ -261,7 +265,7 @@ class _FileCheck:
         """
         asks: dict = {}
         for _node_id, _node, record, _ran, _wired in self._ask:
-            for read in (record or {}).get("reads", ()):
+            for read in sources.outside(record):
                 asks.setdefault(repr(sorted(
                     (k, v) for k, v in read.items() if k != "sig")), read)
         if len(asks) < 2:
@@ -1048,6 +1052,11 @@ class ExecutionEngine(QObject):
         self._request_timer.setInterval(REACTIVE_DELAY_MS)
         self._request_timer.timeout.connect(self._fire_request)
 
+        #: What was up to date until the flow's date order changed, with its
+        #: NodeInstance.changes as that marked it: any more, and something
+        #: else has reached it since. See _as_before_the_change.
+        self._for_order: dict[str, int] = {}
+
         graph.events.dirty_changed.connect(self._on_dirty_changed)
         graph.events.dirtied_again.connect(self._on_dirtied_again)
         graph.events.frozen_changed.connect(self._on_frozen_changed)
@@ -1055,6 +1064,7 @@ class ExecutionEngine(QObject):
         graph.events.node_removed.connect(self._on_node_removed)
         graph.events.disconnected.connect(self._on_disconnected)
         graph.events.frame_changed.connect(self._on_frame_changed)
+        graph.events.date_order_changed.connect(self._on_date_order_changed)
         self.cache.could_not_load.connect(self._could_not_load.emit)
         self._could_not_load.connect(self._on_could_not_load)
         self._files_looked_at.connect(self._on_files_looked_at)
@@ -1171,7 +1181,7 @@ class ExecutionEngine(QObject):
                     or (node.frozen and self.cache.has(nid))):
                 continue
             record = self.cache.reads.get(nid)
-            if record is not None and not record["reads"]:
+            if record is not None and not sources.outside(record):
                 continue
             wired = [port.name for port in node.spec.inputs
                      if record is None and self.graph.input_connection(
@@ -1213,14 +1223,16 @@ class ExecutionEngine(QObject):
                 self.graph.mark_behind(nid)
         self._put_behind([nid for nid in node_ids if nid not in pinned], flags)
 
-    def adopt(self, node_ids: Iterable[str]) -> list[str]:
+    def adopt(self, node_ids: "Iterable[str] | Mapping[str, Any]"
+              ) -> list[str]:
         """These results from before an update (`OutputCache.before`) were
         worked out again and came out the same: count them as current, and
         return the ones that are now.
 
         Only one whose whole way up is up to date, and still as the file had
         it: what was compared was the file. Anything above that has run since
-        may have read newer data, so the step below it runs again as well. So
+        may have read newer data, so the step below it runs again as well,
+        also where the flow has been saved and opened again in between. So
         does what is below one that has been frozen on an old figure since:
         the check gave it the new one. And one that lacks an output its step
         has by now: whoever is wired to that would wait for it for good.
@@ -1228,6 +1240,11 @@ class ExecutionEngine(QObject):
         and, as on opening, the word of all that read it (settled_on_open).
         They can't speak for what an updated step writes, only for what it
         hands on: that one runs again.
+
+        Given as `check.Report.same()`, {id: its finding}, what the steps
+        said of these results in the check goes beside them as if they had
+        run here: what they leave out, and the order they read dates in. One
+        worked out in another order than this flow has by now is not current.
 
         From here on this flograph and this edition of the step stand for the
         result, as if they had given it. "was" keeps the fingerprint it had,
@@ -1237,7 +1254,15 @@ class ExecutionEngine(QObject):
         if self.active:
             return []
         graph, cache, nodes = self.graph, self.cache, self.graph.nodes
+        ran: dict[str, dict] = {}
+        if isinstance(node_ids, Mapping):
+            for finding in node_ids.values():
+                ran.update(finding.ran)
+        other = {nid for nid, said in ran.items() if said["order"] not in
+                 ("", graph.date_order or dates.DAY)}
         same = {nid for nid in node_ids if nid in cache.before
+                and can_be_compared(cache.before[nid])
+                and nid not in other
                 and {port.name for port in nodes[nid].spec.outputs}.issubset(
                     cache.get(nid).ports())}
         as_saved = {nid for nid, node in nodes.items()
@@ -1255,6 +1280,7 @@ class ExecutionEngine(QObject):
                 good.add(nid)
             elif (node.drop_output and nid in cache.unkept
                     and nid not in cache.behind and not uses_env(node)
+                    and nid not in other
                     and not (hands_on(node) and cache.unkept[nid].get("step")
                              != node.spec.version)):
                 good.add(nid)
@@ -1265,6 +1291,7 @@ class ExecutionEngine(QObject):
                 [entry.made.get("flograph", ""),
                  _unmarked(cache.before.pop(nid))]]}
             graph.mark_clean(nid)
+        current = set(adopted)
         for nid in settled_on_open(graph, as_saved.union(adopted),
                                    cache.behind | cache.before.keys()):
             if (nid in good and nid not in as_saved
@@ -1273,6 +1300,13 @@ class ExecutionEngine(QObject):
                 graph.mark_clean(nid)
                 graph.set_status(nid, NodeStatus.DONE)
                 graph.set_released(nid, True)
+                current.add(nid)
+        for nid in current & ran.keys():
+            graph.set_lost(nid, ran[nid]["lost"])
+            record = sources.with_order(cache.reads.get(nid),
+                                        ran[nid]["order"], time.time())
+            if record is not None:
+                cache.reads[nid] = record
         return adopted
 
     def _begin(self, request: tuple, check: SourceCheck) -> None:
@@ -1285,6 +1319,7 @@ class ExecutionEngine(QObject):
             if node_id in nodes:
                 self.cache.reads.setdefault(node_id, record)
         flags = self.run_flags()
+        self._read_dates_as_the_flow_does(flags)
         # Not what has been frozen, switched off or set to wait meanwhile:
         # it goes on serving what it has.
         still = self._left_alone(targets, asked, flags) if check.changed else ()
@@ -1551,7 +1586,7 @@ class ExecutionEngine(QObject):
                     moving.add(nid)
             elif (nid in planned and not reactive
                     and not _same_every_time(node)
-                    and not self.cache.reads.get(nid, {}).get("reads")):
+                    and not sources.outside(self.cache.reads.get(nid))):
                 # Not one whose files were just looked at. And not yet, if
                 # what it comes back for could not run last time.
                 if self._comes_to_nothing(nid, planned):
@@ -1619,8 +1654,7 @@ class ExecutionEngine(QObject):
                     and (nid in blocked or nid in held)):
                 why.up_to_date = False
             record = self.cache.reads.get(nid)
-            if record is not None and any(
-                    read["kind"] != sources.CLOCK for read in record["reads"]):
+            if sources.files(record):
                 read_at.append(record["when"])
             elif (node.spec.category in ("IO", "Connect")
                     and not sources.reads_nothing(node.spec)
@@ -2137,6 +2171,79 @@ class ExecutionEngine(QObject):
         self.graph.set_status(
             node_id, NodeStatus.IDLE if self.cache.get(node_id) is None
             else NodeStatus.DONE)
+        if (self.cache.get(node_id) is None
+                and not self.graph.nodes[node_id].released):
+            self.graph.set_lost(node_id, ())
+
+    def _on_date_order_changed(self, _order: str) -> None:
+        flags = self.run_flags()
+        reached = self._read_dates_as_the_flow_does(flags)
+        if not self._active:
+            return
+        # What this run has made of them goes on being read in it, and all of
+        # that is done again when it is over: as for a slider. With whatever
+        # lies above it, up to the step that read the dates, which may have
+        # finished in an earlier run. What this run has no part in is only
+        # marked, and waits for the next.
+        mine = self._pending | self._running.keys()
+        self._stale.update(set(reached) - mine)
+        mine |= self._started
+        above = set().union(*(self.graph.upstream(nid) for nid in reached
+                              if nid in mine))
+        again = [nid for nid in reached if nid in mine or nid in above]
+        self._go_again(again, set(again))
+
+    def _read_dates_as_the_flow_does(self, flags: RunFlags) -> list[str]:
+        """Mark what read its dates the other way round out of date, with
+        what is made from it. Returns all of these but for what goes on
+        serving what it has, as in `refresh`: a frozen one, or one that waits
+        to be asked, which says so itself.
+
+        One that has no result to show for it can be out of date already while
+        what was made from it is not: with Drop Output on, after opening, when
+        one of its readers has nothing in the file to vouch for it."""
+        nodes, order = self.graph.nodes, self.graph.date_order
+        self._as_before_the_change(flags)
+        other = [nid for nid, record in self.cache.reads.items()
+                 if nid in nodes and not nodes[nid].bypassed
+                 and not (nodes[nid].dirty and self.cache.has(nid))
+                 and sources.other_order(record, order)]
+        gone = {nid for nid in other if nodes[nid].dirty}
+        if gone and all(nodes[nid].dirty for nid in self._reached(gone, flags)):
+            other = [nid for nid in other if nid not in gone]   # all is marked
+        if not other:
+            return []
+        asked = self._run_aimed if self._active else ()
+        serve = {nid for nid in other if self.cache.has(nid) and (
+            nodes[nid].frozen or flags.manual(nid) and nid not in asked)}
+        with self._refreshing():
+            for nid in serve:
+                self.graph.mark_behind(nid)
+        read = [nid for nid in other if nid not in serve]
+        fresh = self._put_behind(read, flags)
+        for nid in {*serve, *fresh}:
+            self._for_order[nid] = nodes[nid].changes
+        return self._reached(read, flags)
+
+    def _as_before_the_change(self, flags: RunFlags) -> None:
+        """A flow whose date order was changed, and is back at what it was:
+        what only that had put out of date is current again. Not while a run
+        is under way, which has been told that they are not."""
+        if not self._for_order or self._active:
+            return
+        nodes, order = self.graph.nodes, self.graph.date_order
+        for nid in self.graph.topo_order():
+            node = nodes[nid]
+            if (nid in self._for_order and node.dirty
+                    and node.changes == self._for_order[nid]
+                    and self.cache.has(nid)
+                    and not sources.other_order(self.cache.reads.get(nid),
+                                                order)
+                    and not any(nodes[p].dirty and not nodes[p].frozen
+                                and not flags.manual(p)
+                                for p in self.graph.predecessors(nid))):
+                del self._for_order[nid]
+                self.graph.mark_clean(nid)
 
     def _on_frame_changed(self, _frame) -> None:
         self._flags_moved = True
@@ -2145,6 +2252,7 @@ class ExecutionEngine(QObject):
         """Deleted, which can happen while it waits its turn in a run. Left in
         the plan it would be waited for until the app was closed."""
         self.cache.forget(node_id)
+        self._for_order.pop(node_id, None)
         self._unconfirmed.pop(node_id, None)
         self._requested.pop(node_id, None)
         self._requested_aimed.discard(node_id)
@@ -2510,6 +2618,7 @@ class ExecutionEngine(QObject):
         # nothing of its own can have moved in no time at all, but what it is
         # handing on may be out of date already
         self._keep(node_id, None, outputs, 0.0, alias_of, alias_port)
+        self._keep_reads(node_id, None)
         self.graph.set_status(node_id, NodeStatus.DONE, "bypassed")
         self.node_succeeded.emit(node_id)
         self._hold(node_id)
@@ -2538,8 +2647,8 @@ class ExecutionEngine(QObject):
                     src_node, src_port, _input_token(guarded, value))
 
         if node.type_id == "flograph.io.table":
-            inflight.wired_columns = len(getattr(
-                inputs.get("table"), "columns", ()))
+            inflight.wired_columns = [str(name) for name in getattr(
+                inputs.get("table"), "columns", ())]
         inflight.reading = self._reading_for(node, params, inputs)
         signals = WorkerSignals()  # created on the GUI thread, before pool.start
         signals.finished.connect(self._on_node_finished)
@@ -2565,6 +2674,7 @@ class ExecutionEngine(QObject):
             token=self._token,
             signals=signals,
             reading=inflight.reading,
+            lost=inflight.lost,
         ))
         return None
 
@@ -2572,10 +2682,10 @@ class ExecutionEngine(QObject):
                      inputs: dict) -> "sources.Reading":
         """What will keep account of the files this run reads."""
         above = [(nid, read) for nid in self.graph.upstream(node.id)
-                 for read in self.cache.reads.get(nid, {}).get("reads", ())
-                 if read["kind"] != sources.CLOCK
+                 for read in sources.files(self.cache.reads.get(nid))
                  ] if sources.may_write(node, params) else ()
-        return sources.reading_for(node, params, inputs, above)
+        return sources.reading_for(node, params, inputs, above,
+                                   self.graph.date_order)
 
     # ------------------------------------------- worker results (GUI thread)
 
@@ -2716,6 +2826,12 @@ class ExecutionEngine(QObject):
                            alias_of=alias_of, alias_port=alias_port,
                            stale=not answered or not from_stale <= self._older)
         self.graph.set_released(node_id, False)
+        # a bypassed node has nothing of its own to say
+        self.graph.set_lost(node_id,
+                            inflight.lost.lines() if inflight else ())
+        if self._for_order:     # what is made of this is not as it was
+            for nid in (node_id, *self.graph.downstream(node_id)):
+                self._for_order.pop(nid, None)
         # it may have run twice in this run, and the first time on something
         # that then moved
         self._stale.discard(node_id)
@@ -2731,9 +2847,13 @@ class ExecutionEngine(QObject):
 
     def _read_again(self, node_id: str,
                     inflight: "Optional[_InFlight]") -> None:
-        """Have a node read its file once more, if somebody pressed Run
-        while it was reading and it has been replaced (_look_again)."""
+        """Have a node run once more, if somebody pressed Run while it was
+        reading its file and that has been replaced (_look_again), or the
+        flow's dates are to be read the other way round by now."""
         reading = inflight.reading if inflight is not None else None
+        if reading is not None and sources.other_order(
+                reading.record(), self.graph.date_order):
+            reading.moved_on = True
         if reading is not None and reading.moved_on:
             self._go_again([node_id], {node_id} | self._pending
                            | self._started | self._running.keys())
@@ -2816,7 +2936,8 @@ class ExecutionEngine(QObject):
                 inflight, "cancelled" if error.cancelled else "failed", None)
             if node_id in self.graph.nodes:
                 self._read_again(node_id, inflight)     # it may work now
-                self.graph.set_status(node_id, NodeStatus.ERROR, error.message)
+                self.graph.set_status(node_id, NodeStatus.ERROR, error.message,
+                                      error)
                 # Everything below it leaves the plan, so there is nothing
                 # left for _release_successors to release.
                 self._prune_downstream(node_id)
@@ -3093,6 +3214,7 @@ class ExecutionEngine(QObject):
             if self._keep_results:
                 return      # until its replacement arrives: see _refreshing
             self.cache.evict(node_id)
+            self.graph.set_lost(node_id, ())
 
     def _on_frozen_changed(self, node_id: str, frozen: bool) -> None:
         """A freeze keeps the figure on show and has runs work from it. One

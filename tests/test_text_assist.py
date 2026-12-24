@@ -104,6 +104,13 @@ class TestQualityGate:
 
 
 class TestRename:
+    def test_a_heading_with_a_sign_of_its_own(self):
+        import pandas as pd
+
+        sample = pd.DataFrame({"a=b": [1]})
+        assert lint_rename("`a=b` = x", sample) == []
+        assert marks(lint_rename("`a=b`", sample)) == [(1, "error")]
+
     def test_marks(self):
         found = lint_rename("qty = quantity\nnope = x\nregion = quantity\n"
                             "just words", SAMPLE)

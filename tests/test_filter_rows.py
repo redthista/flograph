@@ -76,7 +76,7 @@ class TestTextMatch:
         assert len(text(registry, fruit, "contains", "")["filtered"]) == 6
 
     def test_unknown_column_says_so(self, registry, fruit):
-        with pytest.raises(ValueError, match="No column named 'nope'"):
+        with pytest.raises(ValueError, match="No column called 'nope'"):
             run_node(registry, TYPE, {"column": "nope",
                                       "value": "x"}, table=fruit)
 

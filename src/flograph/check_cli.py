@@ -12,8 +12,9 @@ After an update, a step that was corrected gives other figures than the ones
 saved with your flows. This works those steps out again from the results saved
 in the file, and what comes after them, and says which results change, from
 what to what, and where the change begins. Nothing is written: not your flow,
-and not the files it writes. A step that writes, sends, asks a service or
-reads a file does not run, and what that leaves unknown is listed as not
+and not the files it writes. A step that writes, sends or asks a service does
+not run. One that reads a file runs only if the file still has the size and
+time that were saved with the flow. What that leaves unknown is listed as not
 checked.
 
 Exit code 0 if no figure changes, 1 if one does or a step now stops with an
@@ -396,6 +397,9 @@ def as_text(report, named: bool = False) -> str:
     section("What now stops with an error", (
         f"{f.label}{f.reason.removeprefix('now stops with an error')}"
         f"{_waits(f, label)}" for f in report.stops()))
+    section("Left out by a step", (
+        f"{f.label}: {line}"
+        for f in report.findings.values() for line in f.lost))
     section("Not checked", _unchecked(report))
 
     section("Also", also(report, label))

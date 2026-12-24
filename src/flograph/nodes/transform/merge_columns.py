@@ -8,12 +8,13 @@ key for a join.
 List the columns in the order you want them joined. Missing values become
 empty by default (so `Ada` + `` + `Lovelace` with a space separator is
 `Ada  Lovelace` → set *Skip blanks* to close the gap). The source columns are
-removed unless *Keep source columns* is set.
+removed unless *Keep source columns* is set. A whole number is written as
+one: 1001, also where a blank further down makes the column show 1001.0.
 """
 NODE = {
     "label": "Merge Columns",
     "category": "Transform",
-    "version": "1.0",
+    "version": "1.1",
     "inputs": [("table", "dataframe")],
     "outputs": [("table", "dataframe")],
 }
@@ -32,20 +33,20 @@ PARAMS = [
 
 
 def run(ctx, table):
+    from flograph.core import headings
+    from flograph.core.amounts import whole_text
+
     p = ctx.params
-    names = [c.strip() for c in p["columns"].split(",") if c.strip()]
+    names = headings.find_all(table, p["columns"], ctx)
     if len(names) < 2:
         raise ValueError("list at least two columns to merge")
-    missing = [c for c in names if c not in table.columns]
-    if missing:
-        raise ValueError(f"columns not in table: {missing}")
 
     out_name = p["output_column"].strip()
     if not out_name:
         raise ValueError("'New column' is empty")
 
     sep = p["separator"]
-    cols = [table[c].astype("string").fillna("") for c in names]
+    cols = [whole_text(table[c]).fillna("") for c in names]
 
     if p["skip_blanks"]:
         merged = [sep.join(v for v in parts if v != "")

@@ -74,7 +74,8 @@ in: open one, click a node to see the data on it, press **F5** to re-run.
 5. **Run.** **F5** runs everything; **F6** runs just the selection;
    right-click a node for *Run to this node*. Status lights read at a glance:
    grey idle, yellow queued, pulsing blue running, green done, hollow green
-   done but out of date, red error.
+   done but out of date, red error. An amber triangle is done as well, but the
+   step left something out: rest on it to read what.
 6. **Save.** **Ctrl+S** writes a `.flograph` bundle containing the workflow
    and its saved results, so reopening can restore them without a re-run.
    If you choose **Save** before opening another project, creating a new
@@ -84,6 +85,10 @@ in: open one, click a node to see the data on it, press **F5** to re-run.
 
 ## If something goes wrong
 
+- **A step stops with "is text, not numbers"**, or says that a date can't be
+  day first. Select it and click the button in the **Inspector**, such as
+  **Put Convert Types in front**, then press **Run**. See
+  [[Numbers Dates and Blanks|Numbers, Dates and Blanks]].
 - **flograph closed before you saved.** A copy of unsaved changes is kept
   within a few seconds of each edit. Next time flograph starts it lists what
   was left: **Restore** opens it as unsaved work, **Delete** throws it away,
@@ -105,5 +110,7 @@ in: open one, click a node to see the data on it, press **F5** to re-run.
 - [[The Canvas]] for how to move around and edit the graph.
 - [[Nodes and the Library]] to see what is available and how to change a
   node's code.
+- [[Numbers Dates and Blanks|Numbers, Dates and Blanks]] before you rely on a
+  total, if your files come from another system.
 - [[Dashboards and Reports]] once the flow works and you want to hand it to
   someone.

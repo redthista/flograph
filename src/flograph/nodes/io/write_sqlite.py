@@ -10,7 +10,7 @@ one `column = SQLTYPE` per line (e.g. `id = INTEGER`, `name = TEXT`,
 NODE = {
     "label": "Write SQLite",
     "category": "IO",
-    "version": "1.0",
+    "version": "1.1",
     "inputs": [("table", "dataframe")],
     "outputs": [("table", "dataframe")],
 }
@@ -48,6 +48,8 @@ def _mapping(text):
 def run(ctx, table):
     import sqlite3
 
+    from flograph.core.turns import alone_with
+
     p = ctx.params
     path = p["path"]
     if not path:
@@ -68,7 +70,7 @@ def run(ctx, table):
     if p.get("chunksize", 0):
         kwargs["chunksize"] = int(p["chunksize"])
 
-    with sqlite3.connect(path) as conn:
+    with alone_with(path, ctx), sqlite3.connect(path) as conn:
         table.to_sql(name, conn, **kwargs)
     ctx.log(f"wrote {len(table)} rows to {path}:{name}")
     return table

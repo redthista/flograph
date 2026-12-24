@@ -71,7 +71,7 @@ class TestRun:
             "<b>revenue</b>", "<b>region</b>"]
 
     def test_a_column_that_is_not_there(self, registry, table):
-        with pytest.raises(ValueError, match="columns not in table"):
+        with pytest.raises(ValueError, match="No column called 'nope'"):
             run_node(registry, {"columns": "nope"}, table=table)
 
     def test_max_rows_trims_and_says_so(self, registry):
@@ -183,6 +183,6 @@ class TestClickToFilter:
         assert fill[0][2] != fill[0][0] and fill[0][0] == fill[0][1]
 
     def test_a_click_column_that_is_not_there(self, registry, table):
-        with pytest.raises(ValueError, match="Click column"):
+        with pytest.raises(ValueError, match="No column called 'nope'"):
             run_node(registry, {"on_click": "select one",
                                 "click_column": "nope"}, table=table)

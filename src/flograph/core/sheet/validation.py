@@ -32,8 +32,12 @@ Qt-free: the grid, the dialog and the tests all ask this module.
 from __future__ import annotations
 
 import datetime as _dt
+import math
 import re
 from typing import Optional
+
+from ..dates import other_way
+from .values import read_number, wrong_order
 
 KINDS = (
     ("any", "Any value"),
@@ -110,16 +114,14 @@ def _date(text: str, today: Optional[_dt.date] = None) -> Optional[_dt.date]:
 
 
 def _number(text: str) -> Optional[float]:
-    try:
-        value = float(text)
-    except (TypeError, ValueError):
-        return None
-    return value if value == value and abs(value) != float("inf") else None
+    value = read_number(text)
+    return value if value is not None and math.isfinite(value) else None
 
 
 def _bound(kind: str, text: str, today=None):
     if kind == "date":
-        return _date(text, today)
+        from .schema import day_cell
+        return _date(day_cell(text, "date"), today)
     if kind == "length":
         value = _number(text)
         return int(value) if value is not None and value >= 0 else None
@@ -190,7 +192,9 @@ def check(text, rule: Optional[dict], row_has_data: bool = True,
     elif kind == "date":
         value = _date(text, today)
         if value is None:
-            return rule.get("error") or f"{text!r} is not a date."
+            return rule.get("error") or (
+                f"{wrong_order(text)}." if other_way(text)
+                else f"{text!r} is not a date.")
     else:
         value = _number(text)
         if value is None:

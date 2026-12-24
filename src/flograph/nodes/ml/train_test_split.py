@@ -19,7 +19,7 @@ Both halves keep the input's columns and row order.
 NODE = {
     "label": "Train/Test Split",
     "category": "ML",
-    "version": "1.0",
+    "version": "1.1",
     "inputs": [("table", "dataframe")],
     "outputs": [("train", "dataframe"), ("test", "dataframe")],
 }
@@ -43,19 +43,20 @@ def _held_back(n, share):
 def run(ctx, table):
     import numpy as np
 
+    from flograph.core.headings import find
+
     p = ctx.params
     share = float(p["test_size"])
     if not 0 < share < 1:
         raise ValueError("'Test share' must be between 0 and 1")
-    if len(table) < 2:
+    if len(table) == 1:
         raise ValueError("need at least two rows to split")
     rng = np.random.default_rng(int(p["seed"]))
     shuffle = bool(p["shuffle"])
-    column = str(p.get("stratify", "")).strip()
+    by = str(p.get("stratify", "")).strip()
 
-    if column:
-        if column not in table.columns:
-            raise ValueError(f"column {column!r} not in table")
+    if by:
+        column = find(table, str(p["stratify"]))
         if not shuffle:
             raise ValueError("'Stratify by' needs 'Shuffle' on — holding "
                              "back the last rows can't keep the mix")
@@ -75,6 +76,6 @@ def run(ctx, table):
     mask[list(test_at)] = True
     train, test = table[~mask], table[mask]
     ctx.log(f"{len(train)} train / {len(test)} test rows"
-            + (f", stratified by {column}" if column else "")
+            + (f", stratified by {column}" if by else "")
             + ("" if shuffle else " (last rows held back)"))
     return {"train": train, "test": test}

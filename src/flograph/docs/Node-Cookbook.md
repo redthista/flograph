@@ -49,30 +49,34 @@ PARAMS = [
 
 
 def run(ctx, table):
+    from flograph.core.amounts import amounts
+    from flograph.core.headings import find
+
     column = str(ctx.params.get("column", "")).strip()
     if not column:
         raise ValueError(
             "no column selected — set 'Column' in the node's properties")
-    if column not in table.columns:
-        available = ", ".join(str(c) for c in table.columns)
-        raise ValueError(f"column {column!r} not in table (has: {available})")
+    column = find(table, column)
 
     out = table.copy(deep=False)
     target = ctx.params.get("new_column", "").strip() or column
-    out[target] = table[column] * float(ctx.params.get("factor", 1.0))
+    numbers = amounts(table[column], column, "sum", ctx)
+    out[target] = numbers * float(ctx.params.get("factor", 1.0))
     ctx.log(f"wrote {target!r} = {column!r} * {ctx.params['factor']}")
     return {"table": out}
 ```
 
-Five things are worth noticing, because they recur in every node below:
+Six things are worth noticing, because they recur in every node below:
 
 - The **docstring's first line is the label** and its first paragraph is what
   the properties panel shows. Write it for whoever will use the node, not for
   whoever will maintain it.
 - Params are read with `.get()` and a default. A node saved by an older
   version of itself may not carry every key you now declare.
-- The column is checked, and the failure **says what to fix and lists what
-  was available**. That message is the node's error UI.
+- `find` looks the column up, and its failure **says what is missing and lists
+  what is there**. That message is the node's error UI.
+- `amounts` stops at numbers held as text, which pandas would repeat or join.
+  See *Numbers, dates and headings* in [[Writing a Node]].
 - `table.copy(deep=False)` before writing. See *Treat inputs as read-only* in
   [[Writing a Node]].
 - One `ctx.log` line, in the user's terms, saying what happened.
@@ -120,15 +124,17 @@ PARAMS = [
 
 
 def run(ctx, table):
+    from flograph.core.amounts import amounts
+    from flograph.core.headings import find
+
     column = str(ctx.params.get("column", "")).strip()
     if not column:
         raise ValueError(
             "no column selected — set 'Column' in the node's properties")
-    if column not in table.columns:
-        available = ", ".join(str(c) for c in table.columns)
-        raise ValueError(f"column {column!r} not in table (has: {available})")
+    column = find(table, column)
 
-    mask = table[column] >= float(ctx.params.get("threshold", 0.0))
+    numbers = amounts(table[column], column, "range", ctx)
+    mask = numbers >= float(ctx.params.get("threshold", 0.0))
     ctx.log(f"{int(mask.sum())} at or above, {int((~mask).sum())} below")
     return {"high": table[mask], "low": table[~mask]}
 ```
@@ -226,23 +232,23 @@ PARAMS = [
 
 def run(ctx, table):
     from matplotlib.figure import Figure   # the OO API — never pyplot
+    from flograph.core.amounts import amounts
+    from flograph.core.headings import find
 
     column = str(ctx.params.get("column", "")).strip()
     if not column:
         raise ValueError(
             "no column selected — set 'Column' in the node's properties")
-    if column not in table.columns:
-        available = ", ".join(str(c) for c in table.columns)
-        raise ValueError(f"column {column!r} not in table (has: {available})")
+    column = find(table, column)
 
-    values = table[column].dropna()
+    values = amounts(table[column], column, "bins", ctx, plain=True).dropna()
     if values.empty:
         raise ValueError(f"column {column!r} has no values to plot")
 
     fig = Figure(figsize=(7, 4.5), layout="tight")
     ax = fig.add_subplot()
     ax.hist(values, bins=int(ctx.params.get("bins", 20)))
-    ax.set_xlabel(column)
+    ax.set_xlabel(str(column))
     ax.set_ylabel("count")
     if ctx.params.get("title", "").strip():
         ax.set_title(ctx.params["title"].strip())
@@ -295,6 +301,7 @@ PARAMS = [
 
 def run(ctx, table=None):
     import pandas as pd
+    from flograph.core.headings import find
 
     column = str(ctx.params.get("column", "")).strip()
 
@@ -307,9 +314,7 @@ def run(ctx, table=None):
     if not column:
         raise ValueError(
             "no column selected — set 'Column' in the node's properties")
-    if column not in table.columns:
-        available = ", ".join(str(c) for c in table.columns)
-        raise ValueError(f"column {column!r} not in table (has: {available})")
+    column = find(table, column)
 
     values = sorted(table[column].astype(str).unique())
     ctx.log(f"{len(values)} distinct values of {column!r}")
@@ -440,6 +445,9 @@ test too. They are user-facing text.
 - [ ] Long loops call `ctx.check_cancelled()` and `ctx.progress()`.
 - [ ] Every error names the param label to fix, and lists what was available
       when a name wasn't found.
+- [ ] Columns are looked up with `find` or `find_all`, numbers and dates are
+      read with `amounts` and `to_dates`, and what is left out is said with
+      `ctx.lost`.
 - [ ] `"exclusive": True` if — and only if — the node draws with matplotlib
       or touches something process-wide.
 
@@ -485,7 +493,8 @@ keeps its code, and the message says which line to look at.
 | writing into a numpy input | `arr = arr.copy()` — the one you get is read-only |
 | a module-level `_cache = {}` | keep state in what you return; nodes run side by side |
 | `os.chdir(folder)` | absolute paths — the working directory is shared |
-| `assert column in table.columns` | `raise ValueError` with a message naming the column and listing what's there |
+| `assert column in table.columns` | `column = find(table, column)`, which says what is there |
+| `pd.to_numeric(..., errors="coerce")` and `pd.to_datetime` on a user's column | `amounts` and `to_dates`, which say what they could not read |
 | `raise ValueError("invalid input")` | say which param to fix and why |
 | `except Exception: return {}` | let it raise — a silent empty result is worse downstream |
 | a `text` param holding one short value | `string`, with a `placeholder` |

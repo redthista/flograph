@@ -158,6 +158,11 @@ class NodeInstance:
     # Runtime only: this node ran, and its value was dropped as Drop Output
     # asked. Drawn as a badge and explained in the tooltip; never saved.
     released: bool = False
+    # Runtime only here, though the file keeps it with the results: what this
+    # node's result leaves out, a line each, in the step's own words
+    # (`ctx.lost`, core.losses). It worked, so its status is DONE like any
+    # other's; a view shows this by the shape of the light.
+    lost: tuple[str, ...] = ()
     # What this node's params and inputs hashed to at the moment it was
     # frozen. Compared after a run to tell a pin that still reflects the
     # graph from one that has been quietly overtaken by an edit upstream;
@@ -237,6 +242,9 @@ class NodeInstance:
     extra_inputs: list[PortSpec] = field(default_factory=list)
     status: NodeStatus = NodeStatus.IDLE
     status_message: str = ""
+    # The NodeError that message is of, for who can't use it as it stands: it
+    # may show cells, or speak of buttons. Runtime only, None without one.
+    error: Any = None
     # How far through its own work the running node says it is, 0..1, from
     # ctx.progress(). Runtime-only like status, and only meaningful while
     # RUNNING: Graph.set_status zeroes it on the way to any other status, so

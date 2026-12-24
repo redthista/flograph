@@ -15,7 +15,11 @@ rows instead, which is the right answer for a log of events.
 
 **Year** picks which one to draw; leave it blank for the most recent year in
 the data. A table spanning several years draws the one you asked for and
-says in the log how many rows it left out.
+says in the log how many days it left out.
+
+Text is read as dates in the flow's date order. Values held as text are read
+if they are plain digits; ones written £1,250 or 12% need Convert Types in
+front.
 
 **Click a day** and it filters: the date goes to **selected** and **table**
 narrows to that day's rows. Click it again to clear.
@@ -23,7 +27,7 @@ narrows to that day's rows. Click it again to clear.
 NODE = {
     "label": "Calendar Heatmap",
     "category": "Viz",
-    "version": "1.1",
+    "version": "1.2",
     "card": "webview",
     "interactive": True,
     "inputs": [("table", "dataframe")],
@@ -55,6 +59,12 @@ PARAMS = [
     {"name": "scale", "type": "int", "label": "Scale %", "default": 100,
      "min": 25, "max": 400, "cosmetic": True},
 ]
+
+#: What is shown when there is nothing to draw.
+_NOTHING = """
+<p style="margin: 0; padding: 24px; text-align: center; color: #94a3b8;
+          background: #0b1220; font: 14px system-ui, sans-serif">%s</p>
+"""
 
 #: Low-to-high ends for the colour ramp. Deliberately not a rainbow: a
 #: calendar is read as "more or less", and a hue ramp makes that a lookup.
@@ -195,36 +205,28 @@ _PAGE = """
 
 
 def run(ctx, table):
+    import html as html_mod
     import json
 
     import pandas as pd
 
+    from flograph.core.amounts import amounts, is_number
     from flograph.core.controls import selected_values
+    from flograph.core.dates import to_dates
+    from flograph.core.headings import find
     from flograph.weblibs import markup
 
     params = ctx.params
     date_column = str(params.get("date", "") or "").strip()
     if not date_column:
         raise ValueError("set 'Date' — a calendar needs a date column")
-    if date_column not in table.columns:
-        available = ", ".join(str(c) for c in table.columns)
-        raise ValueError(f"Date column {date_column!r} is not in the table "
-                         f"(has: {available})")
-
+    date_label = find(table, date_column)
     value_column = str(params.get("value", "") or "").strip()
-    if value_column and value_column not in table.columns:
-        raise ValueError(f"Value column {value_column!r} is not in the table")
+    value_label = find(table, value_column) if value_column else None
 
-    # Coercing whatever is in the column is the whole point here, so
-    # pandas' "could not infer format" warning is noise: it fires on
-    # exactly the mixed input this is written to survive, and it would
-    # land in the user's log looking like a fault.
-    import warnings
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", UserWarning)
-        days = pd.to_datetime(table[date_column], errors="coerce")
+    days = pd.to_datetime(to_dates(table[date_label], date_label, ctx))
     usable = days.notna()
-    if not usable.any():
+    if len(table) and not usable.any():
         raise ValueError(
             f"nothing in {date_column!r} reads as a date — a Convert Types "
             f"node before this one will fix it")
@@ -234,8 +236,13 @@ def run(ctx, table):
     frame = pd.DataFrame({"day": days[usable]})
     combine = str(params.get("combine", "sum") or "sum")
     if value_column and combine != "count":
-        frame["value"] = pd.to_numeric(
-            table.loc[usable, value_column], errors="coerce")
+        values = amounts(table[value_label], value_label, combine, ctx,
+                         plain=True)
+        if values.notna().any() and not is_number(values):
+            raise ValueError(f"{value_column!r} holds dates or times, not "
+                             "numbers — pick another Value, or leave it "
+                             "empty to count rows")
+        frame["value"] = pd.to_numeric(values)[usable]
         grouped = frame.dropna(subset=["value"]).groupby(
             frame["day"].dt.normalize())["value"].agg(combine)
         unit = value_column
@@ -243,10 +250,28 @@ def run(ctx, table):
         grouped = frame.groupby(frame["day"].dt.normalize())["day"].count()
         unit = "rows"
 
+    picked = selected_values(params.get("selected", ""))
+    mode = str(params.get("on_click", "select one") or "nothing")
+
+    filtered = table
+    if mode != "nothing" and picked:
+        stamps = days.dt.strftime("%Y-%m-%d")
+        filtered = table[stamps.isin(picked)]
+        ctx.log(f"clicked {', '.join(picked)}: kept {len(filtered)} of "
+                f"{len(table)} rows")
+
     # Which year to draw. Blank means the latest one present, which is what
     # someone looking at a live feed wants without having to say so.
     asked = str(params.get("year", "") or "").strip()
     years = sorted({stamp.year for stamp in grouped.index})
+    if not years:
+        said = (f"No numbers in {value_column!r} to show" if len(table)
+                else "No rows to show")
+        ctx.log(said)
+        return {"html": "<!doctype html><html><head><meta charset='utf-8'>"
+                        "</head><body style='margin: 0; background: #0b1220'>"
+                        f"{_NOTHING % html_mod.escape(said)}</body></html>",
+                "selected": picked, "table": filtered}
     if asked:
         try:
             year = int(asked)
@@ -266,16 +291,6 @@ def run(ctx, table):
               for stamp, amount in grouped.items() if stamp.year == year]
     top = max((point[1] for point in points), default=1.0) or 1.0
     ctx.log(f"{len(points)} day(s) in {year}, peak {top:g} {unit}")
-
-    picked = selected_values(params.get("selected", ""))
-    mode = str(params.get("on_click", "select one") or "nothing")
-
-    filtered = table
-    if mode != "nothing" and picked:
-        stamps = days.dt.strftime("%Y-%m-%d")
-        filtered = table[stamps.isin(picked)]
-        ctx.log(f"clicked {', '.join(picked)}: kept {len(filtered)} of "
-                f"{len(table)} rows")
 
     ramp = _RAMPS.get(str(params.get("palette", "green")), _RAMPS["green"])
     page = (_PAGE

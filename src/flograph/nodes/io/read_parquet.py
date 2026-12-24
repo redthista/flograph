@@ -9,9 +9,13 @@ node can use it.
 
 Row filters push down to the reader so filtered row groups are never
 loaded: one `column op value` per line (ops: == != < <= > >= in
-not in; `in` takes a comma-separated list), combined with AND. Values
-that look numeric are compared as numbers. Lines starting with # are
-ignored.
+not in; `in` takes a comma-separated list), combined with AND. A value is
+compared as what its column holds: numbers as numbers, dates as dates, and
+in a column of text as text, so `code == 00123` finds the code 00123. Lines
+starting with # are ignored.
+
+A column is found by how its heading reads, so spaces round it don't matter.
+In **Columns**, put a heading that has a comma in it in quotes.
 
 **Max rows** keeps the first N rows, for building a flow against a slice of
 something large. It trims after the read rather than during it — pandas'
@@ -22,7 +26,7 @@ read itself cheaper.
 NODE = {
     "label": "Read Parquet",
     "category": "IO",
-    "version": "1.0",
+    "version": "1.1",
     "inputs": [],
     "outputs": [("table", "dataframe")],
 }
@@ -40,47 +44,9 @@ PARAMS = [
      "default": 0, "min": 0},
 ]
 
-_FILTER_OPS = ("not in", "in", "==", "!=", "<=", ">=", "<", ">")
-
-
-def _value(raw):
-    raw = raw.strip().strip("'\"")
-    try:
-        return int(raw)
-    except ValueError:
-        pass
-    try:
-        return float(raw)
-    except ValueError:
-        return raw
-
-
-def _filters(text):
-    import re
-
-    pattern = re.compile(
-        r"^(?P<col>.+?)\s+(?P<op>not in|in|==|!=|<=|>=|<|>)\s+(?P<val>.+)$")
-    filters = []
-    for lineno, line in enumerate((text or "").splitlines(), 1):
-        line = line.strip()
-        if not line or line.startswith("#"):
-            continue
-        match = pattern.match(line)
-        if not match:
-            ops = " ".join(_FILTER_OPS)
-            raise ValueError(f"row filters line {lineno}: expected "
-                             f"'column op value' (ops: {ops}), got {line!r}")
-        op = match.group("op")
-        raw = match.group("val")
-        value = ([_value(v) for v in raw.split(",")] if op in ("in", "not in")
-                 else _value(raw))
-        filters.append((match.group("col").strip(), op, value))
-    return filters
-
 
 def run(ctx):
-    import pandas as pd
-
+    from flograph import readers
     from flograph.packages import parquet_problem
 
     p = ctx.params
@@ -92,19 +58,11 @@ def run(ctx):
     if not path:
         raise ValueError("no file selected — set 'Parquet file' in the node's properties")
 
-    kwargs = {}
-    columns_raw = (p.get("columns") or "").strip()
-    if columns_raw:
-        kwargs["columns"] = [c.strip() for c in columns_raw.split(",") if c.strip()]
-    filters = _filters(p.get("filters"))
-    if filters:
-        kwargs["filters"] = filters
-    if p.get("engine", "auto") != "auto":
-        kwargs["engine"] = p["engine"]
-    if p.get("dtype_backend", "default") != "default":
-        kwargs["dtype_backend"] = p["dtype_backend"]
-
-    table = pd.read_parquet(path, **kwargs)
+    table = readers.read_parquet(
+        ctx, path, columns=p.get("columns") or "",
+        filters=readers.row_filters(p.get("filters")),
+        engine=p.get("engine", "auto"),
+        dtype_backend=p.get("dtype_backend", "default"))
     nrows = int(p.get("nrows", 0) or 0)
     if nrows and len(table) > nrows:
         # Trimmed after reading, not while: pandas' Parquet reader has no

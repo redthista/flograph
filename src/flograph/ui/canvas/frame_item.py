@@ -8,6 +8,7 @@ from PySide6.QtGui import (QBrush, QColor, QFont, QFontMetrics, QPainter,
 from PySide6.QtWidgets import QGraphicsItem, QGraphicsObject, QInputDialog
 
 from flograph.core import Frame
+from flograph.core.losses import in_words
 from flograph.core.node import NodeStatus
 
 from .. import theme
@@ -520,6 +521,11 @@ class FrameItem(QGraphicsObject):
             counts[node.status] = counts.get(node.status, 0) + 1
         return counts
 
+    def lost_steps(self) -> int:
+        """How many members worked and left something out."""
+        return sum(1 for node in self._member_nodes()
+                   if node.lost and node.status == NodeStatus.DONE)
+
     def aggregate(self) -> tuple:
         """(status, progress, stale) for the frame as a whole.
 
@@ -575,6 +581,8 @@ class FrameItem(QGraphicsObject):
                      for node in self._member_nodes())
         if behind:
             parts.append(f"{behind} out of date")
+        if lost := self.lost_steps():
+            parts.append(in_words(lost))
         for status, word in ((NodeStatus.RUNNING, "running"),
                              (NodeStatus.QUEUED, "queued"),
                              (NodeStatus.ERROR, "failed"),
@@ -665,7 +673,8 @@ class FrameItem(QGraphicsObject):
                              pulse=self._pulse,
                              stale=node.dirty,
                              behind=QColor(self.frame.color),
-                             radius=radius)
+                             radius=radius,
+                             lost=bool(node.lost))
             slot += 1
 
     def _paint_frame_led(self, painter: QPainter, cx: float, cy: float) -> None:
@@ -676,7 +685,8 @@ class FrameItem(QGraphicsObject):
                          pulse=self._pulse,
                          stale=stale,
                          behind=theme.CANVAS_BG,
-                         radius=LED_RADIUS)
+                         radius=LED_RADIUS,
+                         lost=self.lost_steps() > 0)
 
     # ----------------------------------------------------------- the pins
 

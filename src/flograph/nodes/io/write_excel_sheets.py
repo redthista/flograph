@@ -21,7 +21,7 @@ step — an email, a File Operations move to an archive folder.
 NODE = {
     "label": "Write Excel (Sheets)",
     "category": "IO",
-    "version": "1.0",
+    "version": "1.1",
     "inputs": [
         ("sheet1", "dataframe"),
         ("sheet2", "dataframe", {"optional": True}),
@@ -70,6 +70,8 @@ def run(ctx, **inputs):
 
     import pandas as pd
 
+    from flograph.core.turns import alone_with
+
     p = ctx.params
     path = str(p["path"]).strip()
     if not path:
@@ -104,7 +106,8 @@ def run(ctx, **inputs):
     folder = os.path.dirname(os.path.abspath(path))
     os.makedirs(folder, exist_ok=True)
     index = bool(p["index"])
-    with pd.ExcelWriter(path, engine="openpyxl") as writer:
+    with (alone_with(path, ctx),
+          pd.ExcelWriter(path, engine="openpyxl") as writer):
         if p["add_summary"]:
             pd.DataFrame({
                 "sheet": titles,

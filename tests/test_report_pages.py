@@ -247,6 +247,16 @@ class TestRendering:
         assert "23,518,518,304" in html
         assert "e+" not in html
 
+    @pytest.mark.parametrize("nothing", [None, float("nan")])
+    def test_a_card_that_ran_and_has_no_value(self, env, registry, nothing):
+        graph, cache = env
+        node = graph.add_node(registry.instantiate("flograph.viz.card"))
+        graph.set_label(node.id, "Revenue")
+        cache.set(node.id, {"value": nothing}, 0.0)
+        done = render_report("Revenue: ![[Revenue]]", graph, cache)
+        assert "Revenue: No value" in done.document.toPlainText()
+        assert not done.problems
+
     def test_a_string_embed_is_inlined_as_markdown(self, env):
         """The programmatic path: a node returning prose becomes real
         headings and bold, not a quoted blob."""

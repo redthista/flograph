@@ -85,6 +85,11 @@ away, is read again, and what is below it follows.
   On the canvas the mark is a **hollow green** light, on the minimap a green
   outline, on a dashboard the word STALE, and in a report a note beside the
   figure saying when it is from.
+- **A step that worked but left something out**, such as a date it couldn't
+  read, shows an **amber triangle** in place of its green light. Rest on the
+  node to read what. The line at the bottom counts these steps at the end of
+  the run. See
+  [[Numbers Dates and Blanks#The amber triangle|the amber triangle]].
 - **A moved slider or slicer** runs what it feeds by itself, on the data the
   last Run read. It doesn't go looking for new files. If a source could not
   be read, a control works on the last data that was, and the result is
@@ -95,6 +100,9 @@ away, is read again, and what is below it follows.
 - **Any other setting** you change marks its node, and everything below it, as
   out of date. They wait for the next Run, also when you change it while the
   flow is running.
+- **The flow's date order** marks only the results that went by a date such as
+  03/04/2026. See
+  [[Numbers Dates and Blanks#The date order of a flow|the date order of a flow]].
 - On a slow network drive the line says *Checking source files…* and the
   window stays usable. **Stop** calls it off.
 

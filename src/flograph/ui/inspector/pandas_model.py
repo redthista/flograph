@@ -6,18 +6,27 @@ data()."""
 from __future__ import annotations
 
 import math
+from contextlib import contextmanager
 from typing import Any, Optional
 
 import numpy as np
 import pandas as pd
-from PySide6.QtCore import QAbstractTableModel, QModelIndex, Qt, Signal
+from PySide6.QtCore import (QAbstractTableModel, QModelIndex, Qt, QTimer,
+                            Signal)
 from PySide6.QtGui import QColor, QFont
+from shiboken6 import isValid
 
+from flograph.core import dates
 from flograph.core.table_bands import face_header
 
+from ..controls import flow_of, follow_order
 from ..table_delegate import BAR_ROLE, DECOR_ROLE, HEIGHT_ROLE, ICON_ROLE
 
 PAGE_SIZE = 500
+#: More rows than this are sorted, and their text read for totals, on a thread
+#: of its own. So many amounts or dates written as text take a tenth of a
+#: second to read.
+SORT_AT_ONCE_ROWS = 5_000
 
 # Values are read out of the frame this many rows at a time and kept: one
 # `iat` costs ~7us, Qt asks data() for about ten roles of every visible cell
@@ -120,9 +129,24 @@ def _is_missing(value: Any) -> bool:
         return False
 
 
+def _in_order_of(frame, column: int, ascending: bool):
+    """`frame` by its `column`-th column, or as it is if that can't be done:
+    a table in its own order beats a blank card."""
+    from ..table_sort import pandas_sort_key
+    try:
+        key = pandas_sort_key(frame.iloc[:, column]).reset_index(drop=True)
+        return frame.take(key.sort_values(
+            ascending=ascending, kind="stable",
+            na_position="last").index.to_numpy())
+    except Exception:
+        return frame
+
+
 class PandasModel(QAbstractTableModel):
     #: a column heading was folded or opened — the heading strip repaints
     headingsChanged = Signal()
+    #: the rows wait for a sort, or are in their order — see `is_sorting`
+    sortingChanged = Signal()
 
     def __init__(self, df: pd.DataFrame, parent=None, rules=None,
                  hidden=None, shown=None, grand=None,
@@ -130,6 +154,16 @@ class PandasModel(QAbstractTableModel):
         super().__init__(parent)
         #: what a missing cell says — Show Table's Missing values
         self._missing = missing
+        #: the flow the table is from, once the view is somewhere in it, and
+        #: the orders ("day", "month") that anything here was read in
+        self._flow = None
+        self._went_by: set = set()
+        #: (column, order) of a header's sort, None while there was none
+        self._sorted: Optional[tuple] = None
+        #: (column, order) the rows are yet to be put in, and whether a
+        #: thread is at it: one at a time, whatever is clicked meanwhile
+        self._to_sort: Optional[tuple] = None
+        self._at_it = False
         # A spark can add a column (drawn in one the table lacks) and put
         # the columns it reads out of view. Worked out before anything else
         # here, because every projection below has to see the new column —
@@ -251,24 +285,70 @@ class PandasModel(QAbstractTableModel):
             return -1
         return col if self._visible is None else self._visible[col]
 
+    # ---------------------------------------------------- the date order
+
+    @contextmanager
+    def _in_order(self):
+        """Read dates written as text the way the flow does that the table is
+        from, and look once more if something here went by it: the preview
+        window fills its view before the view has a place in a window."""
+        order, went = self._date_order(), set()
+        with dates.using(order):
+            dates.listen(order, went)
+            yield
+        if went - self._went_by:
+            self._went_by |= went
+            QTimer.singleShot(0, self, self.date_order_changed)
+
+    def _date_order(self) -> str:
+        if self._flow is None:
+            self._flow = flow_of(self.parent())
+        return (dates.order() if self._flow is None
+                else self._flow.date_order or dates.DAY)
+
+    def date_order_changed(self) -> None:
+        """Do again what went by another order than the flow has now."""
+        order = self._date_order()
+        if self._flow is None or not self._went_by:
+            return
+        follow_order(self._flow, self)
+        if self._went_by == {order}:
+            return
+        self._went_by = set()
+        self._plan.take(None, {})
+        self.beginResetModel()
+        self._set_rules(self._all_rules)
+        if self._sorted is None:
+            self._apply_default_sort()
+        else:
+            self._sort_rows(*self._sorted)
+        self._relayout()
+        self.endResetModel()
+
     # ------------------------------------------------ totals and groups
 
     def _relayout(self) -> None:
         """Lay the (sorted) frame out with its total rows and groups. Called
-        whenever the row order or a fold changes; cheap next to a sort."""
+        whenever the row order or a fold changes; cheap next to a sort, as a
+        long column of text is read for its totals elsewhere: they are blank
+        until then."""
         self._special_styles = {}
         if not self._plan.active:
             self._layout = None
             return
         from flograph.core.table_totals import build_layout
+        self._plan.later = set() if len(self._df) > SORT_AT_ONCE_ROWS else None
         try:
-            self._layout = build_layout(self._df, self._plan, self._toggled,
-                                        grand=self._grand)
+            with self._in_order():
+                self._layout = build_layout(self._df, self._plan,
+                                            self._toggled, grand=self._grand)
         except Exception:
             # the render path: a table with no totals beats a blank card
             self._layout = None
             self._lead = 0
         self._loaded = min(max(PAGE_SIZE, self._loaded), self._row_total())
+        if self._plan.later and not self._at_it:
+            self._work_aside()
 
     def _row_total(self) -> int:
         return len(self._df) if self._layout is None else len(self._layout)
@@ -307,8 +387,9 @@ class PandasModel(QAbstractTableModel):
         toggled = set(self._toggled)
         toggled ^= {key}
         try:
-            layout = build_layout(self._df, self._plan, toggled,
-                                  grand=self._grand)
+            with self._in_order():
+                layout = build_layout(self._df, self._plan, toggled,
+                                      grand=self._grand)
         except Exception:
             return False
         old, new = len(self._layout), len(layout)
@@ -346,8 +427,9 @@ class PandasModel(QAbstractTableModel):
             return
         from flograph.core.table_totals import build_layout, is_collapsed
         # every group key there is, whatever is folded now
-        whole = build_layout(self._df, self._plan, grand=self._grand,
-                             expand_all=True)
+        with self._in_order():
+            whole = build_layout(self._df, self._plan, grand=self._grand,
+                                 expand_all=True)
         toggled = {s.key for s in whole.specials
                    if s.kind == "group"
                    and is_collapsed(self._plan, s.level, s.key, ()) != folded}
@@ -466,8 +548,9 @@ class PandasModel(QAbstractTableModel):
                     row[where] = s.label
                 return row
             try:
-                styles = special_styles(of_kind, kind, self._all_rules,
-                                        names, values_of)
+                with self._in_order():
+                    styles = special_styles(of_kind, kind, self._all_rules,
+                                            names, values_of)
             except Exception:
                 styles = [{} for _ in of_kind]
             for s, style in zip(of_kind, styles):
@@ -687,18 +770,13 @@ class PandasModel(QAbstractTableModel):
         order rather than this one — "no sort" is the honest reading of
         clear, and the default comes back with the next run.
         """
-        if not self._sort:
-            return
-        from flograph.core.table_sort import sorted_frame
-        ordered = sorted_frame(self._source, self._sort[0], self._sort[1])
-        if ordered is self._source:
-            return                     # no such column, or the sort failed
-        self._df = ordered
-        self._loaded = min(PAGE_SIZE, len(self._df))
-        self._col_cache.clear()
-        self._row_cache.clear()
-        self._values.clear()
-        self._styles_at.clear()
+        names = [str(c) for c in self._source.columns]
+        name, ascending = self._sort or (None, True)
+        if name is None or str(name) not in names:
+            self._sort_rows(0, None)
+        else:
+            self._sort_rows(names.index(str(name)), Qt.AscendingOrder
+                            if ascending else Qt.DescendingOrder)
 
     def _is_row_rule(self, rule) -> bool:
         return rule.mode == "highlight" and rule.scope == "row"
@@ -709,9 +787,17 @@ class PandasModel(QAbstractTableModel):
             from flograph.core.table_format import evaluate_rows
             start = block * _BLOCK
             rows = self._df.iloc[start:start + _BLOCK]
-            found = self._row_cache[block] = {
-                i: evaluate_rows(rows, [rule], pool_frame=self._df)
-                for i, rule in enumerate(self._rules) if self._is_row_rule(rule)}
+            found = self._row_cache[block] = {}
+            for i, rule in enumerate(self._rules):
+                if not self._is_row_rule(rule):
+                    continue
+                try:
+                    with self._in_order():
+                        found[i] = evaluate_rows(
+                            rows, [rule], pool_frame=self._df,
+                            memo=self._measured)
+                except Exception:
+                    continue        # as in _col_styles: Qt is painting
         return found
 
     def _col_styles(self, col: int, block: int) -> list:
@@ -738,9 +824,10 @@ class PandasModel(QAbstractTableModel):
                     self._col_stats[col] = stats
                     rows = self._df.iloc[start:start + _BLOCK]
                 try:
-                    styles = evaluate_column(
-                        rows.iloc[:, col], [rule], stats, frame=rows,
-                        pool_frame=self._df, memo=self._measured)
+                    with self._in_order():
+                        styles = evaluate_column(
+                            rows.iloc[:, col], [rule], stats, frame=rows,
+                            pool_frame=self._df, memo=self._measured)
                 except Exception:
                     # This runs inside data(), which Qt calls from the middle
                     # of painting and measuring. An exception escaping there
@@ -817,33 +904,100 @@ class PandasModel(QAbstractTableModel):
         column = self._src(column) if 0 <= column < self.columnCount() else column
         if not 0 <= column < len(self._source.columns):
             return                   # the group column sorts nothing
-        from ..table_sort import pandas_sort_key
-
+        self._sorted = column, order
+        if self._sorts_aside(order):
+            self._sort_rows(column, order)
+            return
         self.beginResetModel()
-        try:
-            if order is None:
-                self._df = self._source
-            else:
-                ascending = order == Qt.AscendingOrder
-                key = pandas_sort_key(
-                    self._source.iloc[:, column]).reset_index(drop=True)
-                positions = key.sort_values(
-                    ascending=ascending, kind="stable",
-                    na_position="last").index.to_numpy()
-                self._df = self._source.take(positions)
-        except Exception:
-            self._df = self._source
-        self._loaded = min(PAGE_SIZE, len(self._df))
-        # the data rows moved; the totals stay where they are, and groups
-        # keep their rows together — in the order their first row now comes
+        self._sort_rows(column, order)
         self._relayout()
+        self.endResetModel()
+
+    def is_sorting(self) -> bool:
+        """Whether the rows are still in an earlier order than the one asked
+        for."""
+        return self._to_sort is not None
+
+    def _sorts_aside(self, order) -> bool:
+        return order is not None and len(self._source) > SORT_AT_ONCE_ROWS
+
+    def _sort_rows(self, column: int, order) -> None:
+        """Put the rows in order: at once, or with many of them on a thread
+        of their own, as each amount or date written as text is read for it.
+        Until that is done they stay as they are."""
+        aside = self._sorts_aside(order)
+        self._to_sort = (column, order) if aside else None
+        self.sortingChanged.emit()
+        if aside:
+            if not self._at_it:
+                self._work_aside()
+            return
+        rows = self._source
+        if order is not None:
+            with self._in_order():
+                rows = _in_order_of(rows, column, order == Qt.AscendingOrder)
+        self._take_rows(rows)
+
+    def _work_aside(self) -> None:
+        """On a thread of its own, put the rows in the order asked for, if one
+        is, and read their text for the totals."""
+        from ..report.layout_job import LayoutJob
+
+        asked, read_in, went = self._to_sort, self._date_order(), set()
+        plan, given = self._plan, self._source if asked else self._df
+
+        def work(rows):
+            dates.listen(read_in, went)
+            if asked:
+                rows = _in_order_of(rows, asked[0],
+                                    asked[1] == Qt.AscendingOrder)
+            try:
+                return rows, plan.read(rows)
+            except Exception:
+                return rows, None       # as in `_relayout`
+
+        def done(job) -> None:
+            rows, read = job.result or (given, None)
+            job.release()
+            self._at_it = False
+            if not isValid(self):
+                return                  # the table is gone
+            if (self._to_sort != asked or not asked and rows is not self._df
+                    or went and read_in != self._date_order()):
+                if self._to_sort or self._plan.later:
+                    self._work_aside()  # something else is wanted by now
+                return
+            if read is not None:
+                plan.take(rows, read)
+            if asked:
+                self._to_sort = None
+                self.beginResetModel()
+                self._take_rows(rows)
+                self._relayout()
+                self.endResetModel()
+                self.sortingChanged.emit()
+            elif read is not None:
+                self._relayout()        # the same rows, now with the totals
+                self.dataChanged.emit(self.index(0, 0), self.index(
+                    self._loaded - 1, self.columnCount() - 1))
+            self._went_by |= went
+            self.date_order_changed()
+
+        self._at_it = True
+        LayoutJob(0, given, work, done).start()
+
+    def _take_rows(self, rows) -> None:
+        """Show the frame's rows in the order they have in `rows`. The totals
+        stay where they are, and groups keep their rows together, in the
+        order their first row now comes: `_relayout` sees to that."""
+        self._df = rows
+        self._loaded = min(PAGE_SIZE, len(self._df))
         # colours follow values: the per-cell styles were built against the
         # old order, the column stats (whole-column min/max/…) still hold
         self._col_cache.clear()
         self._row_cache.clear()
         self._values.clear()
         self._styles_at.clear()
-        self.endResetModel()
 
     # ------------------------------------------------------------- shape
 
@@ -1068,31 +1222,31 @@ class PandasModel(QAbstractTableModel):
         return str(self._df.index[pos])
 
     def _column_texts(self, section: int):
-        """A visible column as text, converted whole and kept.
-
-        Whole, because `astype(str)` formats a column as one: a datetime
-        column with a single time of day in it prints every value with a
-        time, so a slice converted alone could print a picked value
-        differently from the node's table — and match nothing. Kept, because
-        highlighting a pick asks for the same column again on every click.
+        """A visible column as text and as a test for picked values, worked
+        out whole and kept: highlighting a pick asks for the same column
+        again on every click.
         """
         src = self._src(section)
         cache = getattr(self, "_texts_cache", None)
         if cache is None or cache[0] is not self._df:
             cache = (self._df, {})
             self._texts_cache = cache
-        texts = cache[1].get(src)
-        if texts is None:
-            texts = self._df.iloc[:, src].astype(str).to_numpy()
-            cache[1][src] = texts
-        return texts
+        found = cache[1].get(src)
+        if found is None:
+            from flograph.core.conditions import picker, shown_text
+            cells = self._df.iloc[:, src]
+            texts = shown_text(cells).to_numpy(copy=True)
+            gone = cells.isna().to_numpy()
+            texts[gone] = cells[gone].map(str)
+            found = cache[1][src] = texts, picker(cells, missing=True)
+        return found
 
     def pick_texts(self, section: int, rows) -> list[str]:
         """The values at `rows` of a visible column, as a pick records them
         — the way core.table_picks reads the node's table."""
         if self._src(section) < 0:
             return ["" for _ in rows]
-        texts = self._column_texts(section)
+        texts, _pick = self._column_texts(section)
         out = []
         for r in rows:
             pos, special = self._at(r)
@@ -1101,17 +1255,16 @@ class PandasModel(QAbstractTableModel):
 
     def rows_matching(self, section: int, values) -> list[int]:
         """The paged-in rows whose value in a visible column is one of
-        `values` (as text)."""
-        wanted = set(values)
-        if self._layout is None:
-            texts = self._column_texts(section)[:self._loaded]
-            return [r for r, text in enumerate(texts) if text in wanted]
+        `values` — the rows core.table_picks keeps for them."""
         if self._src(section) < 0:
             return []
-        texts = self._column_texts(section)
+        _texts, pick = self._column_texts(section)
+        with self._in_order():
+            hits = pick(values).to_numpy()
+        if self._layout is None:
+            return hits[:self._loaded].nonzero()[0].tolist()
         return [r for r in range(self._loaded)
-                if (e := int(self._layout.entries[r])) >= 0
-                and texts[e] in wanted]
+                if (e := int(self._layout.entries[r])) >= 0 and hits[e]]
 
     def rows_labelled(self, labels) -> list[int]:
         """The paged-in rows whose index label is one of `labels`."""

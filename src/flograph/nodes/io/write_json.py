@@ -7,7 +7,7 @@ can continue. 'lines' writes one JSON object per line (JSONL). A
 NODE = {
     "label": "Write JSON",
     "category": "IO",
-    "version": "1.0",
+    "version": "1.1",
     "inputs": [("table", "dataframe")],
     "outputs": [("table", "dataframe")],
 }
@@ -30,6 +30,8 @@ PARAMS = [
 
 
 def run(ctx, table):
+    from flograph.core.turns import alone_with
+
     p = ctx.params
     path = p["path"]
     if not path:
@@ -49,6 +51,7 @@ def run(ctx, table):
     if not p.get("force_ascii", True):
         kwargs["force_ascii"] = False
 
-    table.to_json(path, **kwargs)
+    with alone_with(path, ctx):
+        table.to_json(path, **kwargs)
     ctx.log(f"wrote {len(table)} rows to {path}")
     return table

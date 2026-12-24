@@ -342,7 +342,7 @@ class TestCharts:
     def test_a_chart_is_counted_not_shown(self):
         import plotly.graph_objects as go
         fig = go.Figure([go.Scatter(x=[1, 2, 3], y=[5.0, None, 7.0], name="HCT")])
-        out = Disclosure(d.SCHEMA).describe(fig)
+        out = Disclosure(d.SCHEMA, known_columns=["HCT"]).describe(fig)
         assert out == {"kind": "chart", "traces": [
             {"type": "scatter", "name": "HCT", "points": 2}]}
 

@@ -1,11 +1,17 @@
 """Sheet schema: tolerant parsing, structural ops, validation, formatting."""
 import json
 
+import pytest
+
 from flograph.core.sheet import (COLUMN_TYPES, ColumnSpec, FormulaError,
-                                 Sheet, format_value, is_formula,
-                                 literal_value, next_column_name,
+                                 Sheet, evaluate_sheet, format_value,
+                                 is_formula, literal_value, next_column_name,
                                  normalize_date, parse_sheet, sheet_to_dict,
-                                 sheet_to_json, validate_cell)
+                                 sheet_to_json, validate_cell, validation)
+from flograph.core.sheet.fill import fill_values
+from flograph.core.sheet.numfmt import format_value_as, parse_typed
+from flograph.core.sheet.paste import combine
+from flograph.core.sheet.series import series_values
 
 
 class TestParseSheet:
@@ -140,6 +146,131 @@ class TestStructuralOps:
         assert [r[0] for r in sheet.rows] == [
             "1", "3", "2024-06-01", "apple"]
 
+    # what each row's formula works out must be the same after the rows have
+    # changed places: a reference to its own row goes along, and one that is
+    # pinned, or names another row or a whole column, stays
+    @pytest.mark.parametrize("formula,after", [
+        ("=B{n}*C{n}", None), ("=$B{n}*C{n}", None), ("=SUM(B{n}:C{n})", None),
+        ("=C{n}/SUM(C1:C4)", None), ("=C{n}/SUM($C$1:$C$4)", None),
+        ("=[@Units]*[@Price]", None), ('=B{n}&" of B{n}"', "strings"),
+        ("=SUM(B$1:B{n})", [1, 2, 6, 16]),          # a running total runs on
+        ("=B{n}*C$1", [150, 150, 600, 1500]),       # C$1 is the first row's
+    ])
+    def test_rows_that_change_places_keep_their_totals(self, formula, after):
+        cells = [["pen", "10", "2"], ["desk", "1", "150"],
+                 ["lamp", "4", "20"], ["ink", "1", "7"]]
+        order = ["desk", "ink", "lamp", "pen"]
+
+        def sheet():
+            return Sheet([ColumnSpec("Item"), ColumnSpec("Units"),
+                          ColumnSpec("Price"), ColumnSpec("Total")],
+                         [[*row, formula.format(n=i + 1)]
+                          for i, row in enumerate(cells)])
+
+        def totals(s):
+            return {row[0]: row[3] for row in evaluate_sheet(s).values}
+
+        before = totals(sheet())
+        listed = sheet()
+        listed.columns[0].choices = order
+        moves = [lambda s: s.sort_by(0), lambda s: s.sort_levels([(0, 1, 0)]),
+                 lambda s: listed.sort_by_list(0),
+                 lambda s: (s.move_rows([0], 3), s.move_rows([1, 2], 1),
+                            s.move_rows([2], 1))]
+        for move in moves:
+            s = sheet()
+            move(s)
+            s = listed if move is moves[2] else s
+            assert [row[0] for row in s.rows] == order
+            if after is None:
+                assert totals(s) == before
+            elif after != "strings":
+                assert [row[3] for row in evaluate_sheet(s).values] == after
+            else:
+                assert [row[3] for row in s.rows] == [
+                    f'=B{i + 1}&" of B{n}"' for i, n in enumerate((2, 4, 3, 1))]
+            assert not any("#REF!" in row[3] for row in s.rows)
+
+    # a formula filled down that reads the rows around it goes by position: a
+    # balance runs on in the new order, and no row is left with #REF!
+    @pytest.mark.parametrize("first,rest,want", [
+        ("=B1", "=D{p}+B{n}", [1, 2, 6, 16]),
+        ("", "=B{n}-B{p}", ["", 0, 3, 6]),
+        ("", "=AVERAGE(B{p}:B{n})", ["", 1, 2.5, 7]),
+    ])
+    def test_a_running_balance_runs_on_in_the_new_order(self, first, rest,
+                                                        want):
+        sheet = Sheet([ColumnSpec("Item"), ColumnSpec("Units"),
+                       ColumnSpec("Price"), ColumnSpec("Balance")],
+                      [[item, units, "", rest.format(n=i + 1, p=i) if i
+                        else first] for i, (item, units) in enumerate(
+                           [("pen", "10"), ("desk", "1"), ("lamp", "4"),
+                            ("ink", "1")])])
+        sheet.sort_by(0)
+        assert [row[0] for row in sheet.rows] == ["desk", "ink", "lamp",
+                                                  "pen"]
+        got = [row[3] for row in evaluate_sheet(sheet).values]
+        assert ["" if v is None else v for v in got] == want
+
+    def test_a_formula_sorts_by_its_answer(self):
+        sheet = Sheet([ColumnSpec("N"), ColumnSpec("Double")],
+                      [["10", "=A1*2"], ["9", "=A2*2"], ["-3", "=A3*2"],
+                       ["", ""], ["", "7"]])
+        sheet.sort_levels([(1, True, False)], evaluate_sheet(sheet).values)
+        assert sheet.rows == [["-3", "=A1*2"], ["", "7"], ["9", "=A3*2"],
+                              ["10", "=A4*2"], ["", ""]]
+
+    def test_long_whole_numbers_keep_their_digits(self):
+        long = "9007199254740993"
+        after, last = "9007199254740994", "9007199254740995"
+        sheet = Sheet([ColumnSpec("N", "integer")], [[after], [long]])
+        sheet.sort_by(0)
+        assert sheet.rows == [[long], [after]]
+        assert fill_values([long, after], 1) == [last]
+        assert fill_values([long], 1, series=True) == [after]
+        assert series_values(long, 2, "linear") == [after, last]
+        assert combine("add", long, 9007199254740993, "1") == after
+        assert combine("multiply", long, 9007199254740993, "1") == long
+        fmt = {"kind": "number", "decimals": 0, "thousands": True}
+        assert parse_typed("9,007,199,254,740,993", fmt) == long
+        assert format_value_as(int(long), fmt) == ("9,007,199,254,740,993",
+                                                   False)
+        # and ordinary ones read as they did
+        assert fill_values(["1", "3"], 2) == ["5", "7"]
+        assert fill_values(["0.5"], 1, series=True) == ["1.5"]
+        assert series_values("2", 3, "growth", "2") == ["4", "8", "16"]
+        assert combine("add", "1.5", 1.5, "2") == "3.5"
+        assert combine("divide", "7", 7.0, "2") == "3.5"
+        assert parse_typed("(1,200)", fmt) == "-1200"
+        assert parse_typed("1.0", fmt) == "1.0"
+
+    def test_a_date_the_other_way_round_is_copied_not_counted_on(self):
+        assert fill_values(["01/15/2027"], 2) == ["01/15/2027"] * 2
+        assert fill_values(["15/01/2027"], 1) == ["2027-01-16"]
+        assert fill_values(["Item 1"], 1) == ["Item 2"]
+        # a version or a month counts on by its last number
+        assert fill_values(["1.10.12"], 2) == ["1.10.13", "1.10.14"]
+        assert fill_values(["12-05-26"], 1) == ["12-05-27"]
+        assert fill_values(["12-13-26"], 1) == ["12-13-27"]
+        assert fill_values(["2026.04.03"], 1) == ["2026.04.04"]
+        assert fill_values(["2026-04"], 2) == ["2026-05", "2026-06"]
+        assert series_values("2026-04", 1, "date").startswith("The first")
+        rule = {"kind": "date", "op": "ge", "a": "2026-01-01"}
+        assert "can't be day first" in validation.check("01/15/2027", rule)
+        assert "is not a date" in validation.check("soon", rule)
+
+    def test_notes_find_their_rows_again_when_a_sort_is_taken_back(self):
+        sheet = Sheet([ColumnSpec("Item"), ColumnSpec("Double")],
+                      [["b", "=A1&A1"], ["a", "=A2&A2"], ["c", "=A3&A$1"]])
+        sheet.set_note(0, 1, "about b")
+        sheet.set_note(2, 0, "about c")
+        snapshot = [list(row) for row in sheet.rows]
+        sheet.sort_by(0, ascending=False)
+        assert sheet.notes == {(1, 1): "about b", (0, 0): "about c"}
+        sheet.set_rows(snapshot)
+        assert sheet.rows == snapshot
+        assert sheet.notes == {(0, 1): "about b", (2, 0): "about c"}
+
     def test_set_rows_replaces_and_deep_copies(self):
         sheet = Sheet([ColumnSpec("A")], [["1"], ["2"]])
         snapshot = [list(r) for r in sheet.rows]
@@ -168,6 +299,20 @@ class TestValidation:
         assert validate_cell("42", "integer") is None
         assert validate_cell("3.7", "integer") is not None
 
+    # red means it won't go out as it stands (nodes/io/table.py)
+    @pytest.mark.parametrize("col_type,fine,red", [
+        ("number", ["5.0", "1e3", "-0.5", "inf", "9007199254740992"],
+         ["nan", "1,000", "9007199254740993", "-12345678901234567890"]),
+        ("integer", ["5.0", "1.", "1e3", "-7", "9007199254740993",
+                     "-9223372036854775808"],
+         ["0.5", "nan", "inf", "9223372036854775808",
+          "12345678901234567890"]),
+        ("bool", ["yes", "No", "1", "0", "true"], ["y", "on", "2"]),
+    ])
+    def test_red_is_what_will_not_go_out(self, col_type, fine, red):
+        assert [t for t in fine if validate_cell(t, col_type)] == []
+        assert [t for t in red if not validate_cell(t, col_type)] == []
+
     def test_date(self):
         assert validate_cell("2026-07-23", "date") is None
         assert validate_cell("23/07/2026", "date") is None
@@ -190,18 +335,19 @@ class TestValidation:
         assert normalize_date("not a date") is None
         assert normalize_date("") is None
 
-    def test_custom_date_formats_win_over_builtins(self):
+    def test_custom_date_formats_are_for_what_is_typed(self):
         from flograph.core.sheet import set_extra_date_formats
+        from flograph.core.sheet.schema import typed_date
         try:
-            set_extra_date_formats(["%Y.%m.%d", "%m/%d/%Y"])
-            assert normalize_date("2026.07.23") == "2026-07-23"
-            # custom month-first beats the built-in day-first default
-            assert normalize_date("03/04/2026") == "2026-03-04"
-            assert validate_cell("2026.07.23", "date") is None
+            set_extra_date_formats(["%Y|%m|%d", "%m/%d/%Y"])
+            assert typed_date("2026|07|23") == "2026-07-23"
+            assert typed_date("03/04/2026") == "2026-03-04"
+            # what is stored already reads the same on every PC
+            assert normalize_date("03/04/2026") == "2026-04-03"
+            assert validate_cell("2026|07|23", "date") is not None
         finally:
             set_extra_date_formats([])
-        assert normalize_date("2026.07.23") is None
-        assert normalize_date("03/04/2026") == "2026-04-03"   # day-first again
+        assert typed_date("03/04/2026") == "03/04/2026"
 
     def test_formulas_and_blanks_always_pass(self):
         for col_type in COLUMN_TYPES:
@@ -235,6 +381,16 @@ class TestHelpers:
         assert literal_value("hello") == "hello"
         assert literal_value("5", "text") == "5"
         assert literal_value("nan") == "nan"   # not a silent float NaN
+        # all its digits, where a float would drop the last
+        assert literal_value("9007199254740993") == 9007199254740993
+        assert literal_value("1" * 400) == "1" * 400
+        # a date to the grid and the output, so to a formula too
+        assert literal_value("20260403", "date") == "2026-04-03"
+        assert literal_value("12-05-26", "date") == "2026-05-12"
+        assert literal_value("12-05-26") == "12-05-26"
+        assert literal_value("2026-04", "date") == "2026-04"
+        assert literal_value("2026", "date") == 2026.0
+        assert literal_value("20260403") == 20260403.0
 
     def test_format_value(self):
         assert format_value(None) == ""

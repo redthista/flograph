@@ -1,5 +1,6 @@
 #!/usr/bin/env python
-"""Which of flograph's shared functions each built-in step uses, on record.
+"""Which of flograph's shared functions each built-in step uses, on record,
+and the version each step's own script had.
 
     python scripts/helper_reach.py        renew the record
 
@@ -11,11 +12,16 @@ the old number as current, and Run All had nothing to do (flograph issue
 result can change with it. tests/test_helper_reach.py asks, by comparing the
 code with the record in tests/data/helper_reach.json.
 
+A step's own script that changes does put its results out of date. Its version
+is what tells the user why, and which figures moved. So a script that changes
+and keeps its version is asked about too.
+
 The record has one line per function (or class, or constant) that a step's
 script leads to, by following names: a hash of its text, and the steps. The
 text is hashed as written, without comments, docstrings and blank lines, and
 not as a parsed tree, which looks different in each version of Python. A
-function called by a name put together while running would be missed.
+function called by a name put together while running would be missed. And one
+line per step: a hash of its script, made the same way, and its version.
 
 Nothing is imported from flograph, so this works on any copy of the source.
 """
@@ -69,9 +75,27 @@ Decide for each function above: can any step now give a different result?
 Either way, commit tests/data/helper_reach.json together with the change.
 """
 
+NO_NEW_VERSION = """\
+The scripts of these built-in steps have changed, and their versions have not:
+
+{scripts}
+
+The version is what tells somebody who opens a saved file that an update
+changed a figure. Without a new one they read that it was a change of their
+own, and are not shown the figures that moved. So for each script above:
+
+      1. Raise "version" in its NODE. (Not again if the version above has
+         never been in a release.)
+      2. If the old result was wrong, say so in one sentence in CORRECTIONS,
+         in src/flograph/core/corrections.py.
+      3. python scripts/helper_reach.py
+
+Commit tests/data/helper_reach.json together with the change.
+"""
+
 JUST_RENEW = """\
-The record of which steps use which shared functions is out of date. Nothing
-to decide about this, it only has to be written again:
+The record of which steps use which shared functions, and of their versions,
+is out of date. Nothing to decide about this, it only has to be written again:
 
       python scripts/helper_reach.py
 
@@ -154,6 +178,21 @@ class Module:
                             and part.id in self.imports)
         return "\n".join(lines + [f"{used} = {'.'.join(self.imports[used])}"
                                   for used in sorted(imported)])
+
+
+def _hash(text: str) -> str:
+    return hashlib.sha256(text.encode()).hexdigest()[:12]
+
+
+def _script(module: Module) -> list[str]:
+    """[a hash of a step's script, its version]"""
+    version = next((value.value for stmt in module.defines.get("NODE", ())
+                    for node in ast.walk(stmt) if isinstance(node, ast.Dict)
+                    for key, value in zip(node.keys, node.values)
+                    if isinstance(key, ast.Constant) and key.value == "version"
+                    and isinstance(value, ast.Constant)), "")
+    return [_hash("\n".join(text for _, text in sorted(module._code.items()))),
+            str(version)]
 
 
 def _names_made_by(stmt: ast.stmt) -> set[str]:
@@ -270,14 +309,17 @@ class Source:
 
 
 def survey(package: Path) -> dict[str, list[str]]:
-    """{"core/sheet/values.py::format_number": [hash, "io/table"]}"""
+    """{"core/sheet/values.py::format_number": [hash, "io/table"],
+    "nodes/io/table.py": [hash, "1.7"]}"""
     source = Source(package)
+    record = {}
     users: dict[Place, set[str]] = defaultdict(set)
     for module in source.modules.values():
         script = module.path.relative_to(package).with_suffix("")
         if script.parts[0] == "nodes" and not script.name.startswith("_"):
             used = source.used_by(module.name, module.tree.body)
             step = "/".join(script.parts[1:])
+            record[module.file] = _script(module)
         elif module.file in AROUND_EVERY_STEP:
             used = {(module.name, name) for name
                     in AROUND_EVERY_STEP[module.file] or module.defines}
@@ -287,11 +329,9 @@ def survey(package: Path) -> dict[str, list[str]]:
         for place in source.reached_from(used):
             if place[0] != module.name or step == EVERY_STEP:
                 users[place].add(step)
-    record = {}
     for (name, defined), steps in users.items():
-        text = source.modules[name].text(defined)
         record[f"{source.modules[name].file}::{defined}"] = [
-            hashlib.sha256(text.encode()).hexdigest()[:12],
+            _hash(source.modules[name].text(defined)),
             *([EVERY_STEP] if EVERY_STEP in steps else sorted(steps))]
     return dict(sorted(record.items()))
 
@@ -300,19 +340,27 @@ def changed(then: dict, now: dict) -> str:
     """The functions somebody has to decide about, with their steps."""
     by_steps: dict[str, str] = defaultdict(str)
     for name, (text, *steps) in now.items():
-        if name in then and then[name][0] != text:
+        if "::" in name and name in then and then[name][0] != text:
             by_steps[", ".join(steps)] += f"  {name}\n"
     return "\n".join(f"{names}      used by {steps}"
                      for steps, names in by_steps.items())
 
 
+def same_version(then: dict, now: dict) -> str:
+    """The scripts that changed and kept their version."""
+    return "\n".join(f"  {name}, still {entry[1]}" for name, entry in now.items()
+                     if "::" not in name and name in then
+                     and then[name][0] != entry[0] and then[name][1] == entry[1])
+
+
 def stale(then: dict, now: dict) -> str:
     """What else the record has wrong."""
+    moved = [n for n in now if n in then and now[n][1:] != then[n][1:]]
     lists = {
         "gone, or no longer used by a step": [n for n in then if n not in now],
-        "newly used by a step": [n for n in now if n not in then],
-        "used by other steps than before": [
-            n for n in now if n in then and now[n][1:] != then[n][1:]],
+        "new, or newly used by a step": [n for n in now if n not in then],
+        "used by other steps than before": [n for n in moved if "::" in n],
+        "of another version than before": [n for n in moved if "::" not in n],
     }
     return "\n".join(
         f"  {what}: {', '.join(names[:8])}"
@@ -323,8 +371,13 @@ def stale(then: dict, now: dict) -> str:
 def problem(then: dict, now: dict) -> str:
     """What to do about it, for somebody whose test run just failed. Empty
     when the record is right."""
+    said = []
+    if same_version(then, now):
+        said.append(NO_NEW_VERSION.format(scripts=same_version(then, now)))
     if changed(then, now):
-        return WHAT_TO_DO.format(changed=changed(then, now))
+        said.append(WHAT_TO_DO.format(changed=changed(then, now)))
+    if said:
+        return "\n".join(said)
     if stale(then, now):
         return JUST_RENEW.format(stale=stale(then, now))
     return ""
@@ -342,7 +395,11 @@ def main() -> None:
     RECORD.parent.mkdir(exist_ok=True)
     RECORD.write_text(f"{{\n{lines}\n}}\n", encoding="utf-8")
     print(f"Renewed {RECORD.relative_to(ROOT).as_posix()}: "
-          f"{len(now)} functions.")
+          f"{sum('::' in name for name in now)} functions, "
+          f"{sum('::' not in name for name in now)} steps.")
+    if same_version(then, now):
+        print("Changed without a new version, and from now on taken to be "
+              "decided about:\n" + same_version(then, now))
     if changed(then, now):
         print("Changed since it was last written, and from now on taken to be "
               "decided about:\n" + changed(then, now))

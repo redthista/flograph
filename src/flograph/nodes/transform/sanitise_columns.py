@@ -13,7 +13,7 @@ fill them. Fixes run in the order listed; results replace the cell in place.
 NODE = {
     "label": "Sanitise Columns",
     "category": "Transform",
-    "version": "1.1",
+    "version": "1.2",
     "inputs": [("table", "dataframe")],
     "outputs": [("table", "dataframe")],
 }
@@ -49,28 +49,30 @@ _EMAIL = r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+"
 def run(ctx, table):
     import pandas as pd
 
+    from flograph.core.amounts import whole_text
+    from flograph.core.headings import find_all
+
     p = ctx.params
-    names = [c.strip() for c in p["columns"].split(",") if c.strip()]
-    if names:
-        missing = [c for c in names if c not in table.columns]
-        if missing:
-            raise ValueError(f"columns not in table: {missing}")
-    else:
-        names = [c for c in table.columns
-                 if pd.api.types.is_object_dtype(table[c])
-                 or pd.api.types.is_string_dtype(table[c])]
-        if not names:
+    names = find_all(table, p["columns"], ctx, each=True)
+    text = [at for at in range(table.shape[1])
+            if pd.api.types.is_object_dtype(table.iloc[:, at])
+            or pd.api.types.is_string_dtype(table.iloc[:, at])]
+    # by place: a heading may be there twice
+    places = table.columns.get_indexer_for(names).tolist() if names else text
+    if len(table):
+        if not places:
             raise ValueError("no text columns to clean")
+        other = [table.columns[at] for at in places if at not in text]
+        if other:
+            raise ValueError(f"{str(other[0])!r} is not text, so there is "
+                             f"nothing to clean in it. Take it out of Columns")
 
     result = table.copy(deep=False)
-    for name in names:
+    for at in places:
         ctx.check_cancelled()
-        s = table[name]
-        if not (pd.api.types.is_object_dtype(s) or pd.api.types.is_string_dtype(s)):
-            if p["columns"].strip():
-                raise ValueError(f"column {name!r} is not text ({s.dtype})")
+        if at not in text:
             continue
-        s = s.astype("string")
+        s = whole_text(table.iloc[:, at])
         if p["nonprintable"]:
             s = s.str.replace(_NONPRINTABLE, "", regex=True)
         if p["urls"]:
@@ -87,6 +89,6 @@ def run(ctx, table):
             s = s.mask(s.str.strip() == "", pd.NA)
         if p["replace_na"] != "":
             s = s.fillna(p["replace_na"])
-        result[name] = s
-    ctx.log(f"sanitised {len(names)} column(s)")
+        result.isetitem(at, s)
+    ctx.log(f"sanitised {len(places)} column(s)")
     return result

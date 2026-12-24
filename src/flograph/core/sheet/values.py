@@ -1,10 +1,17 @@
 """Value model shared by the formula engine and its function library.
 
-Formula values are ``float | str | bool | None`` (``None`` is a blank cell).
+Formula values are ``float | str | bool | None`` (``None`` is a blank cell),
+and ``int`` for a whole number too long for a float to hold every digit of.
 Errors travel as :class:`FormulaError` instances so they can flow through
 operators and functions the way Excel error codes do.
 """
 from __future__ import annotations
+
+import math
+import re
+from typing import Optional
+
+from .. import dates
 
 ERR_VALUE = "#VALUE!"
 ERR_DIV0 = "#DIV/0!"
@@ -41,6 +48,47 @@ def is_error(value: object) -> bool:
     return isinstance(value, FormulaError)
 
 
+class WrongOrder(ValueError):
+    """A formula went by `cell` as a date, and it can't be one in the order
+    this thread reads dates in. Raised, not handed on as a FormulaError: no
+    IFERROR may turn it into an answer. The evaluator makes it the error of
+    the cell (engine.py)."""
+
+    def __init__(self, cell: str) -> None:
+        super().__init__(wrong_order(cell))
+        self.cell = cell
+
+
+def wrong_order(cell: str) -> str:
+    return (f"{cell!r} can't be {dates.order()} first, the order this flow "
+            f"reads dates in")
+
+
+LONG = 2 ** 53      # a float can't tell every whole number past this apart
+_WHOLE = re.compile(r"[+-]?\d+")
+
+
+def read_number(text: str):
+    """The number a text is, or None: a float, or an int where it is too long
+    a whole number for one, such as an order number of 17 digits."""
+    try:
+        number = float(text)
+    except ValueError:
+        return None
+    if LONG <= abs(number) < math.inf and _WHOLE.fullmatch(text.strip()):
+        return int(text)
+    return number
+
+
+def comparable(value):
+    """`to_number`, with all its digits: for what compares, not calculates."""
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value
+    if isinstance(value, str) and type(number := read_number(value)) is int:
+        return number
+    return to_number(value)
+
+
 def to_number(value):
     """Coerce to float: blank is 0, bools are 1/0, numeric text counts,
     other text is #VALUE!."""
@@ -69,7 +117,7 @@ def to_text(value) -> str | FormulaError:
         return ""
     if isinstance(value, bool):
         return "TRUE" if value else "FALSE"
-    if isinstance(value, (int, float)):
+    if isinstance(value, float):
         return format_number(float(value))
     return str(value)
 
@@ -143,45 +191,77 @@ class RangeValue(list):
         return self[col::self.cols]
 
 
-_as_date_cache: dict = {}
+#: What may be a sort code, a shelf or a version: 12-05-26, 1.10.12 and
+#: 2026.4.3. A Date column reads a day in it; to any other it is a label.
+_CODE = re.compile(rf"\s*(?:{dates._CODE.pattern}"
+                   r"|\d{4}(?P<dot>[. ])\d{1,2}(?P=dot)\d{1,2})\s*")
+_MONTH = re.compile(r"\s*\d{4}-\d\d\s*")
 
 
-def clear_date_cache() -> None:
-    _as_date_cache.clear()
+def is_code(text: str) -> bool:
+    return _CODE.fullmatch(text) is not None
+
+
+def is_label(text: str) -> bool:
+    """A code, or a month like 2026-04."""
+    return is_code(text) or _MONTH.fullmatch(text) is not None
 
 
 def as_date(value):
-    """A text value that reads as a date, as a datetime; else None. Numbers
-    are never dates here — the grid keeps dates as text (2026-10-07), and a
-    number that happened to look like one would be a surprise."""
-    if not isinstance(value, str):
+    """A text value that reads as a date, as a datetime; else None. Read as
+    the node reads a Date column (core/dates.py), by the clock where a time
+    zone stands with it, but for a label (`is_label`). Numbers are never
+    dates here, 20260403 included — the grid keeps dates as text
+    (2026-10-07), and a number that happened to look like one would be a
+    surprise."""
+    if (not isinstance(value, str) or value.strip().isdigit()
+            or is_label(value)):
         return None
-    try:
-        return _as_date_cache[value]
-    except KeyError:
-        pass
-    result = _as_date(value)
-    if len(_as_date_cache) >= 50_000:
-        _as_date_cache.clear()
-    _as_date_cache[value] = result      # a datetime never changes
-    return result
+    moment = dates.moment(value)
+    return None if moment is None else moment.replace(tzinfo=None,
+                                                      microsecond=0)
 
 
-def _as_date(value: str):
-    text = value.strip()
-    if not 6 <= len(text) <= 40 or not any(ch.isdigit() for ch in text):
-        return None
-    from datetime import datetime
-    from .schema import normalize_date
-    iso = normalize_date(text)
-    if iso is None:
-        return None
-    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d"):
-        try:
-            return datetime.strptime(iso, fmt)
-        except ValueError:
-            continue
-    return None
+def asked_date(value):
+    """`as_date` for what is looked for, or held against a date: there
+    12-05-26 is one."""
+    if isinstance(value, str) and is_code(value):
+        return dates.moment(value)
+    return as_date(value)
+
+
+def needed_date(value):
+    """`asked_date` where nothing but a date will do, as in YEAR."""
+    if dates.other_way(value):
+        raise WrongOrder(value)
+    return asked_date(value)
+
+
+def other_way(text) -> bool:
+    """Is this a date, no label, that can't be in the order asked for?"""
+    return dates.other_way(text) and not is_label(text)
+
+
+def check_order(cells, asked, memo=None, part=None) -> None:
+    """Raise WrongOrder where the date `asked` is held against `cells`, and
+    it or a date among them can't be in the order: that would give an answer,
+    and a wrong one. `memo` belongs to a range many formulas share, and
+    `part` is which of its cells these are."""
+    wrong = other_way(asked)
+    if not wrong and as_date(asked) is None:
+        return
+    key = ("order", part, wrong)
+    if memo is None or key not in memo:
+        found = next((cell for cell in dict.fromkeys(cells)
+                      if isinstance(cell, str) and (
+                          other_way(cell)
+                          or wrong and as_date(cell) is not None)), None)
+        if memo is not None:
+            memo[key] = found
+    else:
+        found = memo[key]
+    if found is not None:
+        raise WrongOrder(found if other_way(found) else asked)
 
 
 def date_text(moment, keep_time: bool = False) -> str:

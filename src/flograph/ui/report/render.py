@@ -32,7 +32,7 @@ from PySide6.QtGui import (QImage, QImageReader, QPainter, QPainterPath,
 # parse_aspect lives in core: a dashboard tile's shape is stated in the same
 # words as a `ratio=` here, and two readers of "16:9" would drift. Imported
 # by name so the renderer, and the tests that reach it through here, keep it.
-from flograph.core import app_facts, perf
+from flograph.core import app_facts, dates, perf
 from flograph.core.aspect import parse_aspect
 from flograph.core.app_facts import fact_name
 from flograph.core.report import (IMAGE_TOKEN, IMAGE_TOKEN_URL,
@@ -44,6 +44,7 @@ from flograph.core.report import (IMAGE_TOKEN, IMAGE_TOKEN_URL,
                                   nodes_labelled, replace_columns,
                                   replace_embeds, unrun_embed)
 from flograph.ui.emoji_font import with_emoji
+from flograph.ui.stopped import WHERE, stopped_step
 
 # Default rendered width of an embedded figure, in points: the printable
 # width of A4 portrait at the margins export.py uses (210mm - 2x15mm).
@@ -745,6 +746,19 @@ def nested_by_wired_input(graph, cache, node_id: str):
     return find
 
 
+def _no_result(graph, node, ref: str) -> str:
+    """What an embed shows whose node has no result. It asks for a run only
+    where that would bring one: the reader may have just run the flow."""
+    step = stopped_step(graph, node)
+    if step is None:
+        return unrun_embed(ref)
+    if step is node:
+        return (f"> **⚠ “{ref}” stopped**, so there is nothing to show "
+                f"here. {WHERE}")
+    return (f"> **⚠ “{ref}” has nothing to show** — it waits for "
+            f"“{escape_markdown(step.label)}”, which stopped. {WHERE}")
+
+
 def by_label(graph, cache):
     """Lookup for a report *page*: embeds name a node by its label.
 
@@ -773,14 +787,16 @@ def by_label(graph, cache):
         entry = cache.get(node.id) if cache is not None else None
         name = port or (node.spec.outputs[0].name if node.spec.outputs else "")
         if entry is None or name not in entry.ports():
-            return None, unrun_embed(ref), f"“{ref}” hasn’t run"
+            return None, _no_result(graph, node, ref), \
+                f"“{ref}” hasn’t run"
         # outputs_for, not entry.outputs: rendering is the point at which the
         # value has to be real. Writing a report is an export, not a preview,
         # so a blob that has not been loaded is worth reading now — the
         # alternative is a report with a hole where the table should be.
         outputs = cache.outputs_for(node.id)
         if name not in outputs:
-            return None, unrun_embed(ref), f"“{ref}” hasn’t run"
+            return None, _no_result(graph, node, ref), \
+                f"“{ref}” hasn’t run"
         return outputs[name], "", ""
     return lookup
 
@@ -815,12 +831,15 @@ def by_wired_input(graph, cache, node_id: str):
             return None, (f"> **⚠ Nothing wired into “{name}”** — connect "
                           "something to that input."), \
                 f"nothing wired into “{name}”"
+        source = graph.nodes.get(conn.src_node)
         entry = cache.get(conn.src_node) if cache is not None else None
         if entry is None or conn.src_port not in entry.ports():
-            return None, unrun_embed(name), f"“{name}” hasn’t run"
+            return None, _no_result(graph, source, name), \
+                f"“{name}” hasn’t run"
         outputs = cache.outputs_for(conn.src_node)   # an export: load it
         if conn.src_port not in outputs:
-            return None, unrun_embed(name), f"“{name}” hasn’t run"
+            return None, _no_result(graph, source, name), \
+                f"“{name}” hasn’t run"
         return outputs[conn.src_port], "", ""
     return lookup
 
@@ -1486,6 +1505,11 @@ class _Resolver:
 
     def render_value(self, value, ref: str) -> str:
         if value is None:
+            from ..canvas.node_item import NO_VALUE, card_kind
+
+            node = self._node_for(ref)
+            if node is not None and card_kind(node) == "kpi":
+                return NO_VALUE         # it ran, and has nothing to show
             self.problems.append(f"“{ref}” produced nothing")
             return unrun_embed(ref)
 
@@ -1681,12 +1705,15 @@ class _Resolver:
         width, rows = self._image_width, self._max_rows
         if self._width_raw == "auto":
             width = None
+        # and maybe on another thread, which knows nothing of the flow
+        order = getattr(self._graph, "date_order", "") or dates.order()
 
         def build(rows: int, size: "float | None") -> str:
-            return frame_to_html(value, rules, hidden, shown, max_rows=rows,
-                                 width=width, font_pt=size,
-                                 marker=marker, text_width=_table_text_width,
-                                 grand=grand, baked=baked)
+            with dates.using(order):
+                return frame_to_html(
+                    value, rules, hidden, shown, max_rows=rows, width=width,
+                    font_pt=size, marker=marker, text_width=_table_text_width,
+                    grand=grand, baked=baked)
 
         def first_build() -> str:
             try:
@@ -1696,9 +1723,10 @@ class _Resolver:
 
         if live:
             def live_build() -> str:
-                return frame_to_html(value, rules, hidden, shown,
-                                     max_rows=LIVE_TABLE_ROWS, font_pt=font_pt,
-                                     grand=grand, baked=baked, live=True)
+                with dates.using(order):
+                    return frame_to_html(
+                        value, rules, hidden, shown, max_rows=LIVE_TABLE_ROWS,
+                        font_pt=font_pt, grand=grand, baked=baked, live=True)
             # 0 = the whole table, no scroll box (`rows=all`)
             self.live_tables.append((marker, live_build, self._search,
                                      0 if self._rows_all else rows))

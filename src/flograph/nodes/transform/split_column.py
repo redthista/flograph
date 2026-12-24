@@ -8,12 +8,15 @@ land in new columns beside the original, or — with *Split into* set to
 
 *Number of columns* left at 0 makes as many columns as the widest value
 needs; set to N and every row gets exactly N (short ones padded, extra
-pieces dropped) — a stable schema for whatever comes next.
+pieces dropped) — a stable schema for whatever comes next. With 2 or more, the
+step says how many rows had pieces dropped.
+
+A whole number is split as it is written, 1001 and not 1001.0.
 """
 NODE = {
     "label": "Split Column",
     "category": "Transform",
-    "version": "1.1",
+    "version": "1.2",
     "inputs": [("table", "dataframe")],
     "outputs": [("table", "dataframe")],
 }
@@ -82,19 +85,26 @@ def _unique(name, seen):
 
 
 def run(ctx, table):
+    import numpy as np
     import pandas as pd
 
+    from flograph.core import headings
+    from flograph.core.amounts import whole_text
+    from flograph.core.losses import examples
+
     p = ctx.params
-    column = p["column"].strip()
-    if not column:
+    if not p["column"].strip():
         raise ValueError(
             "no column selected — set 'Column' in the node's properties")
-    if column not in table.columns:
-        raise ValueError(f"column {column!r} not in table")
+    column = headings.find(table, p["column"])
 
-    s = table[column].astype("string")
     mode = p["split_by"]
     at = p["split_at"]
+    # at a point, 12.0 is meant to come apart as 12.5 does
+    s = table[column].astype("string") \
+        if mode == "Delimiter" and "." in p["delimiter"] \
+        else whole_text(table[column])
+    usual = 1 if at == "Each occurrence" else 2     # columns, with no rows
 
     if mode == "Delimiter":
         delim = p["delimiter"]
@@ -103,7 +113,7 @@ def run(ctx, table):
         if at == "Left-most":
             lists = s.str.split(delim, n=1, regex=False)
         elif at == "Right-most":
-            lists = s.str.rsplit(delim, n=1, regex=False)
+            lists = s.str.rsplit(delim, n=1)
         else:
             lists = s.str.split(delim, regex=False)
     elif mode == "Number of characters":
@@ -114,28 +124,27 @@ def run(ctx, table):
     elif mode == "Positions":
         cuts = _parse_positions(p["positions"])
         lists = s.astype(object).map(lambda t: _by_positions(t, cuts))
+        usual = len(cuts) + 1
     else:
         raise ValueError(f"unknown 'Split by' mode: {mode!r}")
 
     lists = lists.map(lambda v: list(v) if isinstance(v, list) else [])
 
-    prefix = p["name_prefix"].strip() or f"{column}."
+    called = column.strip() if isinstance(column, str) \
+        else headings.reads(column)
+    prefix = p["name_prefix"].strip() or f"{called}."
     keep = bool(p["keep_original"])
     result = table.copy(deep=False)
 
     if p["split_into"] == "Rows":
-        tmp = "__flograph_split__"
-        work = result.assign(**{tmp: lists.values}).explode(tmp,
-                                                            ignore_index=True)
-        work[tmp] = work[tmp].astype("string")
+        pieces = lists.reset_index(drop=True).explode()
+        work = table.iloc[pieces.index].reset_index(drop=True)
+        pieces = pieces.astype("string").array
         if keep:
-            target = _unique(prefix.rstrip(".") or f"{column}_part",
-                             set(work.columns))
-            work = work.rename(columns={tmp: target})
+            work[_unique(prefix.rstrip(".") or f"{called}_part",
+                         set(work.columns))] = pieces
         else:
-            order = list(result.columns)
-            work = work.drop(columns=[column]).rename(columns={tmp: column})
-            work = work[order]
+            work.isetitem(work.columns.get_loc(column), pieces)
         ctx.log(f"split {column!r} by {mode.lower()} into "
                 f"{len(work)} rows (was {len(result)})")
         return work
@@ -145,8 +154,20 @@ def run(ctx, table):
         width = fixed  # exactly this many — pad short rows, drop the overflow
     else:
         width = max((len(v) for v in lists), default=0)
+    if width == 0 and not len(table):
+        width = usual
     if width == 0:
         raise ValueError(f"nothing to split — every value in {column!r} was empty")
+
+    cut = np.array([any(v[width:]) for v in lists], dtype=bool)
+    if cut.any():
+        # the first piece alone is asked for; that a row had a fourth, only
+        # this step knows
+        (ctx.lost if width > 1 else ctx.log)(
+            f"{int(cut.sum()):,} of {len(table):,} values in '{called}' have "
+            f"more than {width} piece{'' if width == 1 else 's'}, and the rest "
+            f"was left out, such as {examples(s[cut])}. Set Number of columns "
+            f"to 0 to keep them all.")
 
     seen = set(result.columns)
     if not keep:

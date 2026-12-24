@@ -34,7 +34,8 @@ that row's value in **Click column** (the first column shown, when blank)
 into **Clicked values**, shades the rows that match, and re-runs everything
 downstream. **table** is the input filtered to those rows and **selected**
 is the bare list. Clicking the selected row again clears it; a header is
-not a row and does nothing.
+not a row and does nothing. A number or a date is matched by its value, so
+2026 still finds its rows when a blank has made the column read 2026.0.
 
 **This node stands alone.** It imports nothing from flograph that it
 cannot do without, so the file can be copied into a user-nodes folder on an
@@ -48,7 +49,7 @@ if it is missing.
 NODE = {
     "label": "Plotly Table",
     "category": "Viz",
-    "version": "1.0",
+    "version": "1.1",
     "card": "webview",
     # Lets the table's own page write this node's "selected" param when a row
     # is clicked — see "On click" above and flograph.core.bridge.
@@ -167,7 +168,7 @@ def _column_list(value):
     if value is None:
         return []
     if isinstance(value, (list, tuple)):
-        return [str(v).strip() for v in value if str(v).strip()]
+        return [str(v) for v in value if str(v).strip()]
     return [c.strip() for c in str(value).split(",") if c.strip()]
 
 
@@ -229,6 +230,54 @@ def _selected(raw) -> list:
         return [str(parsed)]
 
 
+def _headed(ctx, table, settings) -> tuple:
+    """(`table` with each heading once, how those headings read, {setting:
+    the columns it names}). `settings` is {setting: may it name several}."""
+    texts = {name: ctx.params.get(name) or "" for name in settings}
+    try:
+        from flograph.core import chart_rules, headings
+    except ImportError:         # an older flograph
+        found = {name: _column_list(text) if settings[name]
+                 else [text.strip()] if text.strip() else []
+                 for name, text in texts.items()}
+        for name, columns in found.items():
+            for column in columns:
+                if column not in table.columns:
+                    raise ValueError(f"No column called {column!r}") from None
+        return table, {c: str(c) for c in table.columns}, found
+    labels = list(table.columns)
+    table, found = chart_rules.headed(
+        table, {name: (text, settings[name]) for name, text in texts.items()},
+        ctx, each=True)
+    return table, dict(zip(table.columns,
+                           map(headings.heading_text, labels))), found
+
+
+def _clicks(cells, chosen: list, limit: int) -> tuple:
+    """(what a click on each row shown sends, the saved picks as those read
+    now, which rows of all are picked). By value where the column holds
+    numbers or dates."""
+    try:
+        from flograph.core.conditions import listing, picker, shown_text
+    except ImportError:         # an older flograph
+        keys = cells.astype(str)
+        return (keys.head(limit).tolist(), chosen,
+                keys.isin(chosen).to_numpy())
+    keys = shown_text(cells.head(limit))
+    # A blank sends "nan", as it always did.
+    keys = keys.where(keys.notna(), cells.head(limit).map(str))
+    return (keys.tolist(), list(dict.fromkeys(map(listing(cells), chosen))),
+            picker(cells, missing=True)(chosen).to_numpy())
+
+
+def _is_number(cells) -> bool:
+    try:
+        from flograph.core.amounts import is_number
+    except ImportError:         # an older flograph
+        return cells.dtype.kind in "iufc"
+    return is_number(cells) and cells.dtype.kind != "b"
+
+
 def run(ctx, table):
     import importlib.util
 
@@ -240,23 +289,23 @@ def run(ctx, table):
 
     import plotly.graph_objects as go
 
-    picked = _column_list(ctx.params.get("columns"))
-    if picked:
-        missing = [c for c in picked if c not in table.columns]
-        if missing:
-            raise ValueError(f"columns not in table: {missing}")
-    else:
-        picked = list(table.columns)
+    mode = str(ctx.params.get("on_click", "nothing") or "nothing")
+    clicking = mode in ("select one", "select many")
+    settings = {"columns": True}
+    if clicking:
+        settings["click_column"] = False
+    read, headings, named = _headed(ctx, table, settings)
+    picked = named["columns"] or list(read.columns)
     if not picked:
         raise ValueError("nothing to show — the input table has no columns")
 
     limit = int(ctx.params.get("max_rows", 100))
-    shown = table.head(limit)
+    shown = read.head(limit)
     if len(table) > limit:
         ctx.log(f"{len(table)} rows — showing the first {limit}. Raise "
                 f"'Max rows', or filter or aggregate upstream.")
 
-    header = {"values": [f"<b>{c}</b>" for c in picked],
+    header = {"values": [f"<b>{headings[c]}</b>" for c in picked],
               "align": ctx.params.get("align", "left")}
     if ctx.params.get("header_fill"):
         header["fill_color"] = ctx.params["header_fill"]
@@ -266,16 +315,14 @@ def run(ctx, table):
     cells = {"values": [shown[c].tolist() for c in picked],
              "align": ctx.params.get("align", "left")}
 
-    mode = str(ctx.params.get("on_click", "nothing") or "nothing")
-    clicking = mode in ("select one", "select many")
+    if not len(shown):
+        cells["values"] = [["No rows"], *([""] for _ in picked[1:])]
+
     chosen = _selected(ctx.params.get("selected", "")) if clicking else []
-    click_column = str(ctx.params.get("click_column") or "").strip()
-    click_column = click_column or picked[0]
-    if clicking and click_column not in table.columns:
-        raise ValueError(
-            f"Click column {click_column!r} is not in the table")
-    keys = shown[click_column].astype(str).tolist() if clicking else []
-    marked = {i for i, key in enumerate(keys) if key in chosen}
+    click_column = (named.get("click_column") or picked)[0]
+    keys, listed, hits = (_clicks(read[click_column], chosen, limit)
+                          if clicking else ([], [], []))
+    marked = {at for at, hit in enumerate(hits[:limit]) if hit}
 
     fill = _row_fill(ctx.params, len(shown), len(picked), marked)
     if fill is not None:
@@ -285,8 +332,8 @@ def run(ctx, table):
     # plotly reads as "leave it alone".
     fmt = str(ctx.params.get("number_format") or "").strip()
     if fmt:
-        numeric = set(shown.select_dtypes("number").columns)
-        cells["format"] = [fmt if c in numeric else "" for c in picked]
+        cells["format"] = [fmt if _is_number(read[c]) else ""
+                           for c in picked]
     if int(ctx.params.get("row_height") or 0):
         cells["height"] = int(ctx.params["row_height"])
 
@@ -315,12 +362,12 @@ def run(ctx, table):
         # "</" is escaped so a cell holding "</script>" cannot end the
         # script it is embedded in.
         figure._flograph_post_script = _CLICK_JS % {
-            "picked": json.dumps(chosen),
+            "picked": json.dumps(listed),
             "multi": "true" if mode == "select many" else "false",
             "values": json.dumps(keys).replace("</", "<\\/"),
         }
         if chosen:
-            filtered = table[table[click_column].astype(str).isin(chosen)]
+            filtered = table[hits]
             ctx.log(f"click filter on {click_column!r}: kept "
                     f"{len(filtered)} of {len(table)} rows")
     return {"figure": figure, "selected": chosen, "table": filtered}

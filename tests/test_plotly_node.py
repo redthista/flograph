@@ -72,7 +72,7 @@ class TestRun:
 
     def test_missing_column(self, registry, table):
         pytest.importorskip("plotly")
-        with pytest.raises(ValueError, match="not in table"):
+        with pytest.raises(ValueError, match="No column called 'nope'"):
             run_node(registry, {"y": "nope"}, table=table)
 
     def test_no_numeric(self, registry):

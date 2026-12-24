@@ -6,8 +6,10 @@ project. This says which, and how they differ, before anybody runs anything:
 has changed and those a change reaches, and compares.
 
 Nothing outside is touched. The project is only read, and a step runs only if
-`check_steps` names it, so none that writes, sends, asks a service or reads a
-file does. What that leaves unknown is said to be: a result is "same" only if
+`check_steps` names it, so none that writes, sends or asks a service does. One
+that reads a file runs if that is still the one its result is from, by the
+size and time that were saved with it: other figures are then the update's
+doing. What all that leaves unknown is said to be: a result is "same" only if
 it was found to be, or if nothing it is made from has changed.
 
 A step runs by itself, on this thread, prepared as the engine prepares it
@@ -17,15 +19,17 @@ all the memory there is, or never end.
 """
 from __future__ import annotations
 
+import builtins
 import functools
 import hashlib
 import io
 import json
 import os
+import sys
 import time
 from collections import OrderedDict
 from dataclasses import asdict, dataclass, field
-from typing import Any, Callable, Iterable, NamedTuple, Optional
+from typing import Any, Callable, Iterable, Mapping, NamedTuple, Optional
 
 from flograph import dated, secrets, sources
 from flograph.core import serialization
@@ -35,10 +39,11 @@ from flograph.core.control_apply import required_problem
 from flograph.core.corrections import number, since
 from flograph.core.drop_output import readers
 from flograph.core.graph import Graph
+from flograph.core.losses import Lost
 from flograph.core.ports import is_flow
 from flograph.core.varlinks import VariableError, uses_env, var_problem
 
-from . import cache_persistence as cp, check_steps, varsubst
+from . import cache_persistence as cp, check_steps, date_order, varsubst
 from .context import CancellationToken
 from .frames import normalize_strings
 from .headless import frame_members
@@ -97,6 +102,16 @@ class Finding:
     waits_for: str = ""
     #: where a step whose input moved would write
     not_written: str = ""
+    #: What was run to find this out, this step and those above it that keep
+    #: no result, and what goes beside their results if they are taken for
+    #: current: {id: {"lost": what it says it left out, a line each (as in
+    #: NodeInstance.lost), "order": the order it read dates in, or ""}}.
+    ran: dict[str, dict] = field(default_factory=dict)
+
+    @property
+    def lost(self) -> list[str]:
+        """What the step says it leaves out now, if it was run."""
+        return self.ran.get(self.id, {}).get("lost", [])
 
 
 @dataclass
@@ -132,8 +147,12 @@ class Report:
             del out[later]
         return out
 
+    def same(self) -> dict[str, Finding]:
+        """The results that are as they were, for `ExecutionEngine.adopt`."""
+        return {f.id: f for f in self.findings.values() if f.state == "same"}
+
     def same_ids(self) -> list[str]:
-        return [f.id for f in self.findings.values() if f.state == "same"]
+        return list(self.same())
 
     def moved(self) -> list[Finding]:
         """The results that change, but not those only held another way."""
@@ -361,6 +380,8 @@ def check(path, registry, *, quick: bool = False, own_code: bool = False,
         stamps = cp.stored_stamps(path) if metas else {}
         made = cp.saved_made(path)
         graph = serialization.load(path, registry)
+        if not graph.date_order:        # as the window that opens it
+            graph.set_date_order(date_order.for_this_pc())
         report.newer = any(_is_newer(graph.nodes[n], by)
                            for n, by in made.items() if n in graph.nodes)
         if not metas:
@@ -413,6 +434,32 @@ class _Ended(Exception):
     """The check ends here. Its text is why, a sentence."""
 
 
+def far_away(path: str) -> bool:
+    """Whether a file is on a network drive, or in a cloud folder that would
+    have to download it first. To read it can take minutes, and is not for
+    something nobody asked for. Never asks the network itself."""
+    path = os.path.abspath(os.path.expanduser(path))
+    if sys.platform == "win32":
+        import ctypes
+        drive = os.path.splitdrive(path)[0]
+        if (drive.startswith("\\\\")
+                or ctypes.windll.kernel32.GetDriveTypeW(f"{drive}\\") == 4):
+            return True
+        try:
+            inside = ([entry.path for entry in os.scandir(path)]
+                      if os.path.isdir(path) else [])
+            # offline, or fetched as it is opened
+            return any(os.stat(each).st_file_attributes & 0x441000
+                       for each in [path, *inside[:1000]])
+        except OSError:
+            return False
+    from PySide6.QtCore import QStorageInfo
+    kind = bytes(QStorageInfo(path).fileSystemType()).decode().lower()
+    return kind.startswith(("nfs", "cifs", "smb", "afp", "9p", "webdav",
+                            "davfs", "fuse.sshfs", "fuse.rclone",
+                            "fuse.gvfs"))
+
+
 class _LeftOut(Exception):
     """A step that is not to be run after all: `(kind, words)`, as in
     `Finding`."""
@@ -456,12 +503,9 @@ class _Walk:
         self.quick, self.own_code, self.began = quick, own_code, began
         self.in_file, self.stamps = metas, stamps
         self.metas = {n: m for n, m in metas.items() if n in graph.nodes}
-        known = (secrets.values(graph) | secrets.typed(graph)
-                 | frozenset(graph.secrets_seen))
-        # and as they stand in a list or an error message, or on one line
-        self.known = known | {
-            spelt for text in known
-            for spelt in (repr(text)[1:-1], text.replace("\n", " "))}
+        self.known = secrets.spelt(
+            secrets.values(graph) | secrets.typed(graph)
+            | frozenset(graph.secrets_seen))
         self.made = made
         self.judged = judge(graph, path, self.metas, made, registry)
         self.order = graph.topo_order()
@@ -512,10 +556,14 @@ class _Walk:
         #: what was read from the file: {id: (its outputs, their size)}
         self.loaded: "OrderedDict[str, tuple[dict, int]]" = OrderedDict()
         self.bytes_read = 0
+        #: what each step read when it gave its result, as saved with it
+        self.reads = cp.saved_reads(path)
+        #: {id: what a step that was run said of its result}: see Finding.ran
+        self.ran: dict[str, dict] = {}
         self.written_by: dict[str, list[str]] = {}
 
     def hide(self, text: str) -> str:
-        return secrets.hide(text, self.known)
+        return secrets.hide_cut(text, self.known)
 
     def describe(self) -> None:
         """What the update did to the steps of this flow, for the report."""
@@ -601,13 +649,28 @@ class _Walk:
         for name in ("label", "what", "old", "new", "change", "words",
                      "reason", "not_written"):
             setattr(finding, name, self.hide(getattr(finding, name)))
+        finding.ran = {
+            n: {**said, "lost": [self.hide(line) for line in said["lost"]]}
+            for n, said in finding.ran.items()}
         self.report.findings[finding.id] = finding
         self.tell({"event": "step", **asdict(finding)})
 
     def _finding(self, n: str, state: str, **said) -> Finding:
         node = self.graph.nodes[n]
         return Finding(n, node.label, node.type_id, state,
-                       waits_for=self.waits.get(n, ""), **said)
+                       waits_for=self.waits.get(n, ""), ran=self._was_run(n),
+                       **said)
+
+    def _was_run(self, n: str) -> dict[str, dict]:
+        found, stack, seen = {}, [n], {n}
+        while stack:
+            p = stack.pop()
+            if p in self.ran:
+                found[p] = self.ran[p]
+            without = self.above[p] - seen - self.metas.keys()
+            seen |= without
+            stack += without
+        return found
 
     def _label(self, n: str) -> str:
         return self.graph.nodes[n].label
@@ -825,14 +888,18 @@ class _Walk:
                 raise _LeftOut("random", "gives a different answer each time")
 
         handed = check_steps.hands_on(node) and not node.bypassed
-        if handed and (ports or n in self.judged.updated):
+        # One that adds its rows to a file has added these: that the step was
+        # updated is no reason to have them there twice.
+        updated = n in self.judged.updated and not (
+            handed and check_steps.adds(node, self._settings(n)))
+        if handed and (ports or updated):
             self.unwritten.add(n)
         if ports:
             self.moved[n] = ports
             self.new[n] = new
         most = _what_matters(found.values())
         if most is None:
-            if handed and n in self.judged.updated:
+            if handed and updated:
                 return self._finding(
                     n, "unchecked", kind="outside", reason="has been updated, "
                     "and what it writes was not compared")
@@ -924,6 +991,11 @@ class _Walk:
         reason = check_steps.left_out(node, params, wired)
         if reason is None:
             return
+        if reason[0] == "file" and check_steps.reads_again(node):
+            if wired or check_steps.files_of(node, params) is not None:
+                return      # `_same_files` says, once it has its inputs
+            if check_steps.on_the_web(node, params):
+                reason = "file", check_steps.WEB
         if reason[0] == "own-code" and self.own_code:
             if check_steps.may_send(node):
                 reason = "own-code", (f"{check_steps.OWN_CODE}, which may send "
@@ -1011,8 +1083,12 @@ class _Walk:
             raise _Stops(str(exc)) from None
         except NoValue as exc:
             raise _Unknown(exc.args[0]) from None
+        files = self._same_files(n, params, inputs, now)
+        known = set(map(_place, files))
         reading = sources.Reading([], goes_by=functools.partial(
-            dated.parts, node.type_id, params, inputs))
+            dated.parts, node.type_id, params, inputs),
+            order=self.graph.date_order)
+        lost = Lost()
         outcome: dict[str, Any] = {}
         signals = WorkerSignals()
         signals.finished.connect(
@@ -1020,29 +1096,81 @@ class _Walk:
         signals.failed.connect(lambda _n, error: outcome.update(error=error))
         NodeRunnable(n, node.source, params, inputs, list(node.spec.outputs),
                      CancellationToken(), signals, variables=variables,
-                     reading=reading).run()
+                     reading=reading, lost=lost).run()
+        # before anything is made of what it gave, or of why it stopped
+        self._unchanged(files)
         error = outcome.get("error")
         if error is not None:
             if error.exc_type == "MemoryError":
                 raise _LeftOut("size", "needs more memory than there is")
-            raise _Stops(error.message)
+            if known and issubclass(getattr(builtins, error.exc_type, Exception),
+                                    OSError):
+                raise _LeftOut("file", "reads a file that can't be opened "
+                               "just now")
+            raise _Stops(error.by_hand or error.message)
         # only now does it show whether a wired "today" was in it
-        read = {r["kind"] for r in (reading.record() or {}).get("reads", ())}
-        if sources.CLOCK in read:
+        record = reading.record()
+        if len(sources.outside(record)) > len(sources.files(record)):
             raise _LeftOut("date", "goes by today's date")
-        if read:
+        if not known.issuperset(map(_place, sources.files(record))):
             raise _LeftOut("file", "reads a file")
+        if now or n not in self.moved:
+            self.ran[n] = {"lost": cp.lost_without_cells(
+                               self.graph, n, lost.lines()),
+                           "order": next(iter(reading.went_by), "")}
         return outcome["outputs"]
 
-    def _room_for(self, n: str, now: bool) -> None:
+    def _same_files(self, n: str, params: Mapping[str, Any],
+                    inputs: Mapping[str, Any], now: bool) -> list[dict]:
+        """Whether a step that reads files may do so again: only if they are
+        the ones its result is from. Then it returns what it read of them;
+        _LeftOut says why not."""
+        node = self.graph.nodes[n]
+        if not check_steps.reads_again(node):
+            return []
+        named = check_steps.files_of(node, params, inputs)
+        if named is None:
+            raise _LeftOut("file", check_steps.WEB if check_steps.on_the_web(
+                node, params, inputs) else "reads a file")
+        if not named:
+            return []
+        record = self.reads.get(n)
+        files = sources.files(record)
+        known = set(map(_place, files))
+        if self.quick and any(map(far_away, known.union(named))):
+            raise _LeftOut("file", "reads a file that is on a network drive, "
+                           "or has yet to be downloaded")
+        if not known.issuperset(_place({"path": path}) for path in named):
+            raise _LeftOut("file", "reads a file, and it isn't known whether "
+                           "that is still as it was")
+        if len(sources.outside(record)) > len(files):
+            raise _LeftOut("date", "goes by today's date")
+        self._unchanged(files)
+        size = sum(read["sig"][0] for read in files if len(read["sig"]) > 1
+                   and all(isinstance(each, int) for each in read["sig"][:2]))
+        self._room_for(n, now, size)
+        self.bytes_read += size
+        return files
+
+    def _unchanged(self, files: list[dict]) -> None:
+        """_LeftOut unless they are as they were. It is asked before a step
+        reads them and once more after, and nothing is remembered: a check
+        can take minutes, and a new file can come in meanwhile."""
+        state, missing = sources.compare({"reads": files})
+        if missing:
+            raise _LeftOut("file", "reads a file that isn't there now")
+        if state != sources.SAME:
+            raise _LeftOut("file", "reads a file that has changed since")
+
+    def _room_for(self, n: str, now: bool, load: int = 0) -> None:
         """Leave out a step that is too big. The file says how big each
-        result is and how long it took."""
+        result is and how long it took. `load` is what else it has to read."""
         meta = self.metas.get(n, {})
         size = meta.get("bytes") or 0
         owners = {self._owner(p)[0] for p in (*self.above[n], n)
                   if p in self.metas and not (now and p in self.moved)}
-        load = sum(self.in_file[o].get("bytes") or 0 for o in owners
-                   if o in self.in_file and o not in self.loaded)
+        load += sum(self.in_file[o].get("bytes") or 0 for o in owners
+                    if o in self.in_file and o not in self.loaded)
         if self.quick and (
                 (meta.get("wall_time") or 0) > QUICK_STEP_S
                 and not check_steps.hands_on(self.graph.nodes[n])
@@ -1133,7 +1261,6 @@ class _Walk:
                    and (target := self._target(n))}
         if not written:
             return {}
-        records = cp.saved_reads(self.path)
         found: dict[str, list[str]] = {}
         for n in self.order:
             node = self.graph.nodes[n]
@@ -1142,12 +1269,11 @@ class _Walk:
             # What it read last time, by the whole path; and what it is set
             # to read, which can be a path that begins where the flow is run,
             # like the one it is written to.
-            reads = [*(records.get(n) or {}).get("reads", ()),
+            reads = [*sources.files(self.reads.get(n)),
                      *sources.planned(node, self._settings(n),
                                       self._wired_text(n))]
             for w, target in written.items():
-                if any(read["kind"] != sources.CLOCK
-                       and sources.overlaps(read, target)
+                if any(sources.overlaps(read, target)
                        for read in reads) and not self._leads_to(n, w, found):
                     found.setdefault(n, []).append(w)
         return found
@@ -1237,6 +1363,11 @@ def _what_matters(found: Iterable[Difference]) -> Optional[Difference]:
     return min((d for d in found if not d.strict), key=lambda d: (
         kinds.index(d.kind) if d.kind in kinds else 3, not (d.old or d.new)),
         default=None)
+
+
+def _place(read: dict) -> str:
+    """Where a read is, spelled one way."""
+    return os.path.normcase(os.path.abspath(os.path.expanduser(read["path"])))
 
 
 def _after_its_name(words: str) -> str:

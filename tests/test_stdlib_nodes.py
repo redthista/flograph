@@ -6,7 +6,7 @@ import re
 import pandas as pd
 import pytest
 
-from flograph.core import compile_run
+from flograph.core import compile_run, dates
 from flograph.core.datatypes import PortType, can_connect
 from tests.conftest import FakeContext
 
@@ -40,7 +40,7 @@ class TestTransformNodes:
         assert "revenue" not in out.columns
 
     def test_select_columns_missing(self, registry, table):
-        with pytest.raises(ValueError, match="not in table"):
+        with pytest.raises(ValueError, match="No column called"):
             run_node(registry, "flograph.transform.select_columns",
                      {"columns": "nope"}, table=table)
 
@@ -61,7 +61,7 @@ class TestTransformNodes:
         assert "price" in out.columns and len(out) == 4
 
     def test_join_missing_key(self, registry, table):
-        with pytest.raises(ValueError, match="missing from a side"):
+        with pytest.raises(ValueError, match="No column called 'nope'"):
             run_node(registry, "flograph.transform.join", {"on": "nope"},
                      left=table, right=table)
 
@@ -108,7 +108,7 @@ class TestTransformNodes:
 
     def test_asof_join_missing_column(self, registry):
         events = pd.DataFrame({"t": ["2026-01-01"], "x": [1]})
-        with pytest.raises(ValueError, match="not in the left table"):
+        with pytest.raises(ValueError, match="No column called 'nope'"):
             run_node(registry, "flograph.transform.asof_join",
                      {"left_on": "nope"}, left=events, right=events)
 
@@ -261,7 +261,7 @@ class TestEtlNodes:
                      {"mapping": "just-a-word"}, table=table)
 
     def test_rename_columns_missing(self, registry, table):
-        with pytest.raises(ValueError, match="not in table"):
+        with pytest.raises(ValueError, match="No column called"):
             run_node(registry, "flograph.transform.rename_columns",
                      {"mapping": "nope = x"}, table=table)
 
@@ -504,6 +504,11 @@ class TestEtlNodes:
         assert out["d"].iloc[0] == pd.Timestamp("2024-04-03")
         out = run_node(registry, "flograph.transform.convert_types",
                        {"columns": "d", "to": "datetime"}, table=t)
+        # not ticked: the flow's own order, which is day first if none is set
+        assert out["d"].iloc[0] == pd.Timestamp("2024-04-03")
+        with dates.using("month"):
+            out = run_node(registry, "flograph.transform.convert_types",
+                           {"columns": "d", "to": "datetime"}, table=t)
         assert out["d"].iloc[0] == pd.Timestamp("2024-03-04")
 
     def test_convert_types_bool_words(self, registry):
@@ -623,7 +628,7 @@ class TestEtlNodes:
         assert out["p.3"].iloc[1:].isna().all()  # short rows padded
 
     def test_split_column_missing_column(self, registry, table):
-        with pytest.raises(ValueError, match="not in table"):
+        with pytest.raises(ValueError, match="No column called"):
             run_node(registry, "flograph.transform.split_column",
                      {"column": "nope"}, table=table)
 
@@ -657,7 +662,7 @@ class TestEtlNodes:
         assert pd.isna(vals[3])  # nothing below to fill from
 
     def test_fill_missing_column(self, registry, table):
-        with pytest.raises(ValueError, match="not in table"):
+        with pytest.raises(ValueError, match="No column called"):
             run_node(registry, "flograph.transform.fill",
                      {"columns": "nope"}, table=table)
 
@@ -917,7 +922,7 @@ class TestEtlNodes:
     def test_sanitise_columns_errors(self, registry):
         import pandas as pd
         df = pd.DataFrame({"a": ["x"], "n": [1]})
-        with pytest.raises(ValueError, match="not in table"):
+        with pytest.raises(ValueError, match="No column called 'zzz'"):
             run_node(registry, "flograph.transform.sanitise_columns",
                      {"columns": "zzz"}, table=df)
         with pytest.raises(ValueError, match="not text"):
@@ -953,7 +958,7 @@ class TestEtlNodes:
                                     "unit": "business days", "amount": 2,
                                     "output_column": "n"}, table=df)
         assert bd["n"].dt.strftime("%Y-%m-%d").tolist() == ["2026-02-04", "2026-03-10"]
-        with pytest.raises(ValueError, match="not in table"):
+        with pytest.raises(ValueError, match="No column called 'zzz'"):
             run_node(registry, t, {"start_column": "zzz"}, table=df)
         with pytest.raises(ValueError, match="not a date"):
             run_node(registry, t, {"start_column": "a", "end_date": "nope"}, table=df)
@@ -980,7 +985,7 @@ class TestEtlNodes:
         t = "flograph.transform.complete_date_range"
         with pytest.raises(ValueError, match="repeated dates"):
             run_node(registry, t, {"date_column": "d"}, table=df)
-        with pytest.raises(ValueError, match="not in table"):
+        with pytest.raises(ValueError, match="No column called 'q'"):
             run_node(registry, t, {"date_column": "q"}, table=df)
 
     def test_replace_values_whole_cell(self, registry):
@@ -1024,7 +1029,7 @@ class TestEtlNodes:
         assert out["tags"].tolist() == ["a", "b", "c"]
 
     def test_explode_missing_column(self, registry, table):
-        with pytest.raises(ValueError, match="not in table"):
+        with pytest.raises(ValueError, match="No column called"):
             run_node(registry, "flograph.transform.explode_column",
                      {"column": "nope"}, table=table)
 
@@ -1060,7 +1065,7 @@ class TestEtlNodes:
         assert out["tier"].iloc[2] != "unknown"
 
     def test_numeric_binning_missing_column(self, registry, table):
-        with pytest.raises(ValueError, match="not in table"):
+        with pytest.raises(ValueError, match="No column called 'nope'"):
             run_node(registry, "flograph.transform.numeric_binning",
                      {"column": "nope"}, table=table)
 
@@ -1087,7 +1092,7 @@ class TestEtlNodes:
         out = run_node(registry, "flograph.transform.crosstab",
                        {"rows": "device", "cols": "browser"}, table=df)
         assert list(out.index) == ["desktop", "mobile"]
-        assert list(out.columns) == ["chrome", "safari", "edge"]
+        assert list(out.columns) == ["device", "chrome", "safari", "edge"]
         assert out.loc["desktop", "edge"] == 1
         assert out.loc["mobile", "safari"] == 1
         assert out.loc["mobile", "chrome"] == 0
@@ -1141,7 +1146,7 @@ class TestEtlNodes:
                      {"rows": "region"}, table=table)
 
     def test_crosstab_missing_column(self, registry, table):
-        with pytest.raises(ValueError, match="not in table"):
+        with pytest.raises(ValueError, match="No column called 'nope'"):
             run_node(registry, "flograph.transform.crosstab",
                      {"rows": "nope", "cols": "region"}, table=table)
 
@@ -1217,7 +1222,7 @@ class TestEtlNodes:
                       "period": "month"}, table=df)
 
     def test_period_comparison_missing_measure(self, registry, table):
-        with pytest.raises(ValueError, match="not in table"):
+        with pytest.raises(ValueError, match="No column called 'nope'"):
             run_node(registry, "flograph.transform.period_comparison",
                      {"date_column": "region", "measure": "nope",
                       "period": "month"}, table=table)
@@ -1505,7 +1510,7 @@ class TestIONodes:
                  {"path": str(path), "columns": "region, units",
                   "quoting": "all"}, table=table)
         assert path.read_text().splitlines()[0] == '"region","units"'
-        with pytest.raises(ValueError, match="columns not in table"):
+        with pytest.raises(ValueError, match="No column called"):
             run_node(registry, "flograph.io.write_csv",
                      {"path": str(path), "columns": "nope"}, table=table)
 
@@ -1717,7 +1722,7 @@ class TestVizNodes:
         assert out["figure"].axes[0].get_title() == "T"
 
     def test_plot_bad_column(self, registry, table):
-        with pytest.raises(ValueError, match="not in table"):
+        with pytest.raises(ValueError, match="No column called 'nope'"):
             run_node(registry, "flograph.viz.show_plot", {"y": "nope"}, table=table)
 
     def test_plot_no_numeric(self, registry):
@@ -1737,7 +1742,7 @@ class TestVizNodes:
         assert len(ax.lines) == 2  # units + revenue
 
     def test_show_plot_bad_column(self, registry, table):
-        with pytest.raises(ValueError, match="not in table"):
+        with pytest.raises(ValueError, match="No column called 'nope'"):
             run_node(registry, "flograph.viz.show_plot", {"y": "nope"}, table=table)
 
 
@@ -1780,18 +1785,18 @@ class TestCardNode:
             run_node(registry, "flograph.viz.card", {}, table=table)
 
     def test_bad_column(self, registry, table):
-        with pytest.raises(ValueError, match="not in table"):
+        with pytest.raises(ValueError, match="No column called 'nope'"):
             run_node(registry, "flograph.viz.card", {"column": "nope"},
                      table=table)
 
     def test_first_on_empty_table(self, registry):
-        with pytest.raises(ValueError, match="no rows"):
-            run_node(registry, "flograph.viz.card",
-                     {"column": "v", "aggregation": "First"},
-                     table=pd.DataFrame({"v": []}))
+        out = run_node(registry, "flograph.viz.card",
+                       {"column": "v", "aggregation": "First"},
+                       table=pd.DataFrame({"v": []}))
+        assert out["value"] is None
 
     def test_average_of_strings_is_actionable(self, registry, table):
-        with pytest.raises(ValueError, match="cannot compute Average"):
+        with pytest.raises(ValueError, match="can't be averaged. Choose count"):
             run_node(registry, "flograph.viz.card",
                      {"column": "region", "aggregation": "Average"},
                      table=table)
@@ -1827,7 +1832,7 @@ class TestSlicerNode:
             run_node(registry, "flograph.viz.slicer", {}, table=table)
 
     def test_bad_column(self, registry, table):
-        with pytest.raises(ValueError, match="not in table"):
+        with pytest.raises(ValueError, match="No column called 'nope'"):
             run_node(registry, "flograph.viz.slicer", {"column": "nope"},
                      table=table)
 
@@ -1859,7 +1864,7 @@ class TestSlicerNode:
         assert out["selected"] == ["10"]
 
     def test_a_missing_second_column_is_named(self, registry, table):
-        with pytest.raises(ValueError, match="'nope' not in table"):
+        with pytest.raises(ValueError, match="No column called 'nope'"):
             run_node(registry, "flograph.viz.slicer",
                      {"column": "region, nope"}, table=table)
 
@@ -2521,5 +2526,5 @@ class TestLookupRules:
             "data.ndjson", '{"id":1,"name":"café"}\n'.encode("latin-1"))
         assert read_table(folder, "data.csv.gz", encoding="cp1252")["name"].tolist() == ["café"]
         assert read_table(folder, "data.ndjson", encoding="latin-1")["name"].tolist() == ["café"]
-        with pytest.raises(UnicodeDecodeError):
+        with pytest.raises(ValueError, match="Clear Encoding"):
             read_table(folder, "data.csv.gz", encoding="utf-8")

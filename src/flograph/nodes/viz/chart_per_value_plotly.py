@@ -7,7 +7,20 @@ The chart's **Color by**, **Color from column** and **Color map (JSON)**
 settings work the same way as Show Plotly.
 
 Set "Split by" to the column to loop over and set up the chart as you would
-on Show Plotly. Each chart sees only that group's rows.
+on Show Plotly. Each chart sees only that group's rows. The charts come in
+the order of the values: by number and by date, also when those are held as
+text. Rows with nothing in the Split by column are on no chart, and the step
+says how many.
+
+**Amounts and dates held as text.** Plain digits such as 1200.50 are drawn
+as the numbers they are. A cell like 1,234.50, £5 or 12% stops the step,
+which then offers to put a Convert Types step in front; words among the
+amounts are left out, and the step says how many. A column of days held as
+text is read in the flow's date order and drawn to scale, or by name, a place
+for each day, in a histogram or density chart without Bins and where a setting
+goes by places: sorted categories, a range from -0.5 to 2.5, a line at 2. Any
+other label stays as it is written: months, quarters, times of day, and
+days with a TBC or a Total among them.
 
 This is the Plotly half of Chart per Value. The mechanism is identical and
 is not special-cased in either node: the node returns a **list** of
@@ -107,7 +120,7 @@ from typing import Any, Iterable, Optional
 NODE = {
     "label": "Chart per Value (Plotly)",
     "category": "Viz",
-    "version": "2.2",
+    "version": "2.3",
     "card": "webview",
     "inputs": [("table", "dataframe"),
                ("compare", "dataframe", {"optional": True}),
@@ -840,7 +853,7 @@ def _column_list(value: Any) -> list[str]:
     if value is None:
         return []
     if isinstance(value, (list, tuple)):
-        return [str(v).strip() for v in value if str(v).strip()]
+        return [str(v) for v in value if str(v).strip()]
     return [c.strip() for c in str(value).split(",") if c.strip()]
 
 
@@ -951,7 +964,7 @@ def _color_discrete_map(values: dict[str, Any], table,
 
 
 def _default_columns(table, values: dict[str, Any],
-                     exclude: Iterable[str] = ()) -> list[str]:
+                     exclude: Iterable[str] = (), ctx=None) -> list[str]:
     """The numeric columns to plot when the user named none.
 
     Anything already spoken for — the x axis, the colour, the facets — is
@@ -963,8 +976,12 @@ def _default_columns(table, values: dict[str, Any],
     for name in _ARG_OF:
         if _TYPE_OF.get(name) == "columns":
             spoken_for.update(_column_list(values.get(name)))
-    return [c for c in table.select_dtypes("number").columns
-            if c not in spoken_for]
+    try:
+        from flograph.core.chart_rules import number_columns
+    except ImportError:         # an older flograph
+        return [c for c in table.select_dtypes("number").columns
+                if c not in spoken_for]
+    return number_columns(table, spoken_for, ctx)
 
 
 def _as_bound(value: Any) -> Optional[float]:
@@ -990,7 +1007,7 @@ def _as_bound(value: Any) -> Optional[float]:
 _PAD = 0.05
 
 
-def _data_extent(frame, columns, stacked: bool = False
+def _data_extent(frame, columns, stacked: bool = False, log: bool = False
                  ) -> Optional[tuple[float, float]]:
     """(low, high) covering `columns` of `frame`, padded, or None if the
     data has no numbers in it.
@@ -999,21 +1016,33 @@ def _data_extent(frame, columns, stacked: bool = False
     why this node carries its own rather than importing it. `stacked`
     bounds by the row totals instead of the individual values, with the
     positive and negative piles measured separately so a negative series
-    doesn't eat into the height of the positive ones.
+    doesn't eat into the height of the positive ones. A `log` axis shows
+    amounts above 0 only, and is padded in powers of ten.
     """
+    import math
+
     if not len(columns):
         return None
     values = frame[list(columns)].apply(lambda s: s.astype("float64"), axis=0)
     if values.empty:
         return None
-    if stacked:
+    if log:
+        values = values.where((values > 0) & (values < math.inf))
+        low = float(values.min().min())
+        high = values.sum(axis=1) if stacked else values.max()
+        high = float(high.max())
+    elif stacked:
         low = float(values.clip(upper=0).sum(axis=1).min())
         high = float(values.clip(lower=0).sum(axis=1).max())
     else:
         low, high = float(values.min().min()), float(values.max().max())
     if low != low or high != high:      # NaN — nothing numeric to bound
         return None
+    if log:
+        low, high = math.log10(low), math.log10(high)
     pad = (high - low) * _PAD or 1.0
+    if log:
+        return (10.0 ** (low - pad), 10.0 ** (high + pad))
     return (low - pad, high + pad)
 
 
@@ -1036,7 +1065,8 @@ def _y_limits(extent: Optional[tuple[float, float]],
 
 
 def _build(values: dict[str, Any], table, px,
-          exclude: Iterable[str] = ()) -> tuple[dict[str, Any], list[str]]:
+          exclude: Iterable[str] = (),
+          ctx=None) -> tuple[dict[str, Any], list[str]]:
     """Keyword arguments for `px.<kind>(table, **kwargs)`.
 
     `px` is `plotly.express`, passed in rather than imported, so this
@@ -1130,7 +1160,7 @@ def _build(values: dict[str, Any], table, px,
             ignored.append(f"{_LABEL_OF[given]} without "
                            f"{_LABEL_OF[absent]}")
 
-    _fill_defaults(kwargs, values, table, kind, accepted, exclude)
+    _fill_defaults(kwargs, values, table, kind, accepted, exclude, ctx)
     _check_columns(kwargs, columns, kind)
     # Every px function takes these, so they are outside the per-kind
     # table and never reported as ignored.
@@ -1149,28 +1179,23 @@ def _log_range(bounds: list[float], arg: str,
     """A pinned range as plotly wants it for that axis.
 
     A log axis takes its range in *exponents* — `[0, 3]` means 1 to 1000 —
-    which is not what anyone types into a box labelled "Max Y". The bounds
-    are converted when the matching log tick is on, so the numbers in the
-    boxes always mean the numbers on the axis.
+    which is not what anyone types into a box labelled "Max Y". Plotly
+    Express works those out itself, so the numbers go in as typed.
 
     Zero and negatives have no logarithm, and plotly fails deep inside
     itself on them (a bare "math domain error"), so they are refused here
     by the name of the box that holds them.
     """
-    import math
-
     log_param = _RANGE_LOG.get(arg)
     if not log_param or not values.get(log_param):
         return bounds
-    out = []
     for bound, name in zip(bounds, _RANGE_PAIRS[arg]):
         if bound <= 0:
             raise ValueError(
                 f"{_LABEL_OF[name]} is {bound:g}, which a log axis has no "
                 f"room for — pin it above zero or turn "
                 f"{_LABEL_OF[log_param]} off")
-        out.append(math.log10(bound))
-    return out
+    return bounds
 
 
 def _number(raw: Any, default: Any) -> Any:
@@ -1187,19 +1212,23 @@ def _number(raw: Any, default: Any) -> Any:
 
 
 def _mapping(text: str) -> dict[str, str]:
-    """`column = Label` lines as a dict. Blank and # lines are skipped."""
+    """`column = Label` lines as a dict. Blank and # lines are skipped. A
+    column with a = in its name goes in backticks."""
+    import re
+
     out = {}
     for line in str(text).splitlines():
         line = line.strip()
         if not line or line.startswith("#") or "=" not in line:
             continue
-        key, _, label = line.partition("=")
+        named = re.match(r"`([^`]+)`\s*=(.*)", line)
+        key, label = named.groups() if named else line.split("=", 1)
         out[key.strip()] = label.strip()
     return out
 
 
 def _fill_defaults(kwargs, values, table, kind, accepted,
-                   exclude=()) -> None:
+                   exclude=(), ctx=None) -> None:
     """Plot every numeric column when the user named none.
 
     Which axis gets them depends on the chart: a distribution chart with
@@ -1213,7 +1242,7 @@ def _fill_defaults(kwargs, values, table, kind, accepted,
         # column is a candidate there; the other two are numeric.
         picked = ([c for c in table.columns if c not in set(exclude)]
                   if kind == "parallel_categories"
-                  else _default_columns(table, values, exclude))
+                  else _default_columns(table, values, exclude, ctx))
         if picked:
             kwargs["dimensions"] = picked
         return
@@ -1225,7 +1254,7 @@ def _fill_defaults(kwargs, values, table, kind, accepted,
         if "y" in kwargs or "y" not in accepted:
             return
         axis = "y"
-    picked = _default_columns(table, values, exclude)
+    picked = _default_columns(table, values, exclude, ctx)
     if not picked:
         raise ValueError("no numeric columns to plot — choose the columns "
                          "to chart, or feed this node a table with numbers "
@@ -1918,15 +1947,125 @@ def _stacks(kind, barmode):
 
 
 
+def _named(ctx, table, kind: str, exclude=()) -> tuple:
+    """(the settings with their columns looked up, the table to draw from).
+
+    A column is found by how its heading reads, and the table's headings are
+    made text that Plotly can take. `exclude` names the settings of this
+    node's own that hold a column.
+    """
+    values = dict(ctx.params)
+    accepted = _KIND_ARGS.get(kind, frozenset()) | _UNIVERSAL_ARGS
+    settings = {name: (values.get(name), name in _MULTI)
+                for name, arg in _ARG_OF.items()
+                if _TYPE_OF[name] == "columns" and arg in accepted}
+    if "color_discrete_map" in accepted:
+        settings["color_map_column"] = (values.get("color_map_column"), False)
+    settings.update((name, (values.get(name), False)) for name in exclude)
+    try:
+        from flograph.core.chart_rules import headed
+    except ImportError:         # an older flograph
+        return values, table
+    table, found = headed(table, settings, ctx)
+    values.update((name, columns) for name, columns in found.items()
+                  if columns or name in exclude)
+    return values, table
+
+
+def _measured(ctx, table, kwargs: dict, kind: str, how: str = "",
+              settings=None):
+    """The rows with their amounts as numbers and days held as text on an axis
+    as dates, unless `settings` go by the places of names; stops on amounts
+    that only Convert Types can read. A column that is a colour or a label too
+    keeps its cells for that, in a copy that `kwargs` then names."""
+    try:
+        from flograph.core.chart_rules import measured
+    except ImportError:         # an older flograph
+        import pandas as pd
+
+        across = "x" if kwargs.get("orientation") == "h" else "y"
+        return table.assign(**{
+            column: pd.to_numeric(table[column], errors="coerce")
+            for column in _column_list(kwargs.get(across))
+            if how not in ("", "count")})
+    return measured(table, kwargs, kind, ctx, how, settings=settings)
+
+
+def _settings_alone(params, layers, rules: str):
+    """An empty figure with a chart's own styling and rules on it, and those
+    of the style that is wired in."""
+    import plotly.graph_objects as go
+
+    fig = go.Figure(layout={"xaxis": {}, "yaxis": {}})
+    _apply_style_layers(fig, layers)
+    _style_scale(params, fig)
+    _apply_styling(fig, params)
+    chart_rules = _chart_rules()
+    found, _ = chart_rules.parse(f"{rules}\n{params.get('chart_rules') or ''}")
+    chart_rules.apply_rules(fig, [rule for rule in found if rule.kind in (
+        "axis", "refline", "layout")])
+    return fig
+
+
+def _keep_names(fig, table, kwargs: dict, known: dict) -> None:
+    """A row of names along an axis stays one, also where Plotly would take
+    some of them for dates and leave out the rest."""
+    try:
+        from flograph.core.chart_rules import keep_names
+    except ImportError:         # an older flograph
+        return
+    keep_names(fig, table, kwargs, known)
+
+
+def _no_rows(values: dict):
+    """A chart of a table without rows: its title, and that there are none."""
+    import plotly.graph_objects as go
+
+    hidden = {"visible": False}
+    fig = go.Figure(layout={"xaxis": hidden, "yaxis": hidden})
+    fig.add_annotation(text="No rows to draw", showarrow=False, x=0.5, y=0.5,
+                       xref="paper", yref="paper")
+    if values.get("title"):
+        fig.update_layout(title_text=values["title"])
+    if values.get("subtitle"):
+        fig.update_layout(title_subtitle_text=values["subtitle"])
+    if values.get("template", "default") != "default":
+        fig.update_layout(template=values["template"])
+    return fig
+
+
+def _panels(ctx, table, split_by: str, by) -> list:
+    """[(value, its rows)], in order: text dates by date and digits held as
+    text by number, not by alphabet. Rows without a value get no chart, which
+    is said. `by` is the column as it came, for the titles."""
+    blank = int(by.isna().sum())
+    if blank:
+        lost = getattr(ctx, "lost", ctx.log)
+        lost(f"{blank:,} of {len(table):,} rows are on no chart, because "
+             f"{split_by!r} is blank there. Fill it in with Missing Values "
+             f"to give them one.")
+    groups = list(table.groupby(by, sort=True, observed=True))
+    try:
+        from flograph.core.chart_rules import value_order
+    except ImportError:         # an older flograph
+        return groups
+    return [groups[at] for at in value_order([v for v, _ in groups],
+                                             split_by)]
+
+
 def _panel_rows(compare, split_by: str, value):
     """The compare table cut to this panel, when it has the split column.
 
     A compare table without it is used whole — a single historic total is a
     reasonable thing to draw on every panel.
     """
-    if compare is None or split_by not in getattr(compare, "columns", ()):
-        return compare
-    return compare[compare[split_by] == value]
+    try:
+        from flograph.core.chart_rules import rows_for
+    except ImportError:         # an older flograph
+        if compare is None or split_by not in compare.columns:
+            return compare
+        return compare[compare[split_by] == value]
+    return rows_for(compare, split_by, value)
 
 
 # ----------------------------------------------------------------------------
@@ -2057,10 +2196,11 @@ def _apply_chart_rules(ctx, fig, frame, raw, compare, kwargs, kind,
                        inherited="") -> None:
     """The Chart rules box: extra series, and styling beyond the rows.
 
-    Runs last, so a rule wins over a setting, and never raises — a line
-    that cannot be read, or names a column that isn't there, is logged and
-    skipped, and the chart still draws. `inherited` is the rules a wired
-    Plotly Style carries; they are read first, so this box's own win.
+    Runs last, so a rule wins over a setting. A line that cannot be read, or
+    names a column that isn't there, is logged and skipped, and the chart
+    still draws; a series over amounts like 1,200 held as text stops it.
+    `inherited` is the rules a wired Plotly Style carries; they are read
+    first, so this box's own win.
     """
     text = "\n".join(part for part in (
         inherited, str(ctx.params.get("chart_rules", "") or "")) if part)
@@ -2071,17 +2211,21 @@ def _apply_chart_rules(ctx, fig, frame, raw, compare, kwargs, kind,
         return
 
     rules, problems = chart_rules.parse(text)
+    if not len(frame):
+        rules = [rule for rule in rules if rule.kind != "series"]
     if rules:
         x = kwargs.get("x") if isinstance(kwargs.get("x"), str) else ""
+        ys = kwargs.get("y") or ()
         problems += chart_rules.apply_rules(
             fig, rules, frame=frame, raw=raw, compare=compare, x=x,
-            ys=tuple(_column_list(kwargs.get("y"))))
+            ys=(ys,) if isinstance(ys, str) else tuple(ys), ctx=ctx)
     for problem in problems:
         ctx.log(f"chart rule skipped \N{EM DASH} {problem}")
 
 
 def run(ctx, table, compare=None, style=None):
     import importlib.util
+    import math
 
     if importlib.util.find_spec("plotly") is None:
         raise RuntimeError(
@@ -2091,13 +2235,16 @@ def run(ctx, table, compare=None, style=None):
 
     import plotly.express as px
 
-    split_by = (ctx.params.get("split_by") or "").strip()
-    if not split_by:
+    if not (ctx.params.get("split_by") or "").strip():
         raise ValueError("set 'Split by' to the column to make one chart per")
+    kind = ctx.params.get("kind", "line")
+    # From here on `table` is the table as the charts read it: same rows,
+    # headings as text, amounts as numbers.
+    values, table = _named(ctx, table, kind, exclude=("split_by",))
+    split_by = values["split_by"]
+    split_by = split_by[0] if isinstance(split_by, list) else split_by.strip()
     if split_by not in table.columns:
         raise ValueError(f"no column {split_by!r} in the input")
-
-    kind = ctx.params.get("kind", "line")
     barmode = ctx.params.get("barmode", "group")
     # Each panel is titled with its value, and a style's one title on every
     # panel would take that away.
@@ -2105,17 +2252,23 @@ def run(ctx, table, compare=None, style=None):
                                                 skip=("title",))
     # The two range boxes are this node's own shared-scale controls, so
     # they are kept away from the figure's plain axis range below.
-    values = dict(ctx.params, min_y="", max_y="")
-    kwargs, ignored = _build(values, table, px, exclude=[split_by])
+    values.update(min_y="", max_y="")
+    kwargs, ignored = {}, []
+    if len(table):
+        kwargs, ignored = _build(values, table, px, [split_by], ctx)
+    by = table[split_by]            # the charts' X may be the same column
+    table = _measured(ctx, table, kwargs, kind, settings=lambda: _settings_alone(
+        ctx.params, style_layers, style_rules))
 
     # Only the numeric part of Y can be measured for a shared scale. It
     # used to be all of it, back when the seven kinds all plotted numbers
     # up the Y axis — a timeline's Y is task names and a funnel's is
     # stages, and asking for the extent of those raises inside pandas.
     numeric = set(table.select_dtypes("number").columns)
-    y = [c for c in _column_list(kwargs.get("y")) if c in numeric]
+    y = kwargs.get("y") or []
+    y = [c for c in ([y] if isinstance(y, str) else y) if c in numeric]
     limit = int(ctx.params.get("max_charts", 20))
-    groups = list(table.groupby(split_by, sort=True, observed=True))
+    groups = _panels(ctx, table, split_by, by)
     if len(groups) > limit:
         ctx.log(f"{len(groups)} values in {split_by!r} — charting the first "
                 f"{limit}. Raise 'Max charts' or filter upstream.")
@@ -2124,6 +2277,12 @@ def run(ctx, table, compare=None, style=None):
     min_y = _as_bound(ctx.params.get("min_y"))
     max_y = _as_bound(ctx.params.get("max_y"))
     pinned = min_y is not None or max_y is not None
+    log = bool(kwargs.get("log_y"))
+    for name, bound in (("Min Y", min_y), ("Max Y", max_y)):
+        if log and bound is not None and bound <= 0:
+            raise ValueError(
+                f"{name} is {bound:g}, which a log axis has no room for — "
+                f"pin it above zero or turn Log Y off")
     stacked = _stacks(kind, barmode) and len(y) > 1
     # Only a chart with a Y axis made of columns can be bounded: a
     # distribution derives its own value axis, and a pie has none.
@@ -2138,7 +2297,7 @@ def run(ctx, table, compare=None, style=None):
         # itself, but both ends pinned by hand still bounds it
         limits = _y_limits(None, min_y, max_y)
     elif shared:
-        limits = _y_limits(_data_extent(table, y, stacked), min_y, max_y)
+        limits = _y_limits(_data_extent(table, y, stacked, log), min_y, max_y)
 
     title = str(ctx.params.get("title") or "").strip()
     # The stack sizes each cell itself; a figure that insists on its own
@@ -2147,7 +2306,7 @@ def run(ctx, table, compare=None, style=None):
                   autosize=True,
                   margin={"t": 40, "b": 30, "l": 40, "r": 20})
     plot = getattr(px, kind)
-    figures = []
+    figures, known = [], {}
     for index, (value, group) in enumerate(groups):
         ctx.check_cancelled()
         ctx.progress(index / len(groups))
@@ -2159,13 +2318,16 @@ def run(ctx, table, compare=None, style=None):
         # flow for the whole of it.
         with _figure_lock():
             figure = plot(group, **kwargs)
+        _keep_names(figure, table, kwargs, known)
         if scalable and not shared and pinned:
             # each chart keeps its own scale, but the pinned end holds —
             # measured on this group's rows, since there is no shared
             # extent to take the free end from
-            limits = _y_limits(_data_extent(group, y, stacked), min_y, max_y)
+            limits = _y_limits(_data_extent(group, y, stacked, log),
+                               min_y, max_y)
         if limits is not None:
-            figure.update_yaxes(range=list(limits))
+            figure.update_yaxes(range=[math.log10(end) for end in limits]
+                                if log else list(limits))
         figure.update_layout(**layout)
         # The wired style is the base; this node's own styling and rules
         # go on top of it, so what is set here wins.
@@ -2180,6 +2342,11 @@ def run(ctx, table, compare=None, style=None):
         figures.append(figure)
 
     ctx.log(f"{len(figures)} chart(s), one per value of {split_by!r}")
+    if not figures:
+        with _figure_lock():
+            figures = [_no_rows(values)]
+        _apply_style_layers(figures[0], style_layers)
+        _apply_styling(figures[0], ctx.params)
     if ignored:
         ctx.log(f"a {kind} chart has no use for: {', '.join(ignored)}")
     return {"figures": figures}

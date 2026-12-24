@@ -4,8 +4,9 @@ A step's saved result counts as current while its own script is the same.
 Where the arithmetic is in shared code, a correction there left saved files
 showing the old number as current (flograph issue #156). The first test
 fails whenever such code changes, until somebody has decided what it means
-for the steps that use it. The rest are about when it should speak, and when
-it had better not.
+for the steps that use it, and whenever a step's own script changes and keeps
+its version. The rest are about when it should speak, and when it had better
+not.
 """
 from __future__ import annotations
 
@@ -46,6 +47,13 @@ def test_the_real_steps_are_seen(script, now):
     assert now["engine/scheduler.py::_read_only_view"][1:] == ["every step"]
     files = {name.partition("::")[0] for name in now}
     assert set(script.AROUND_EVERY_STEP) <= files
+
+
+def test_the_version_on_record_is_the_one_the_user_sees(registry, now):
+    read = {spec.type_id.removeprefix("flograph.").replace(".", "/"): spec.version
+            for spec in registry.all() if spec.type_id.startswith("flograph.")}
+    assert read == {name.removeprefix("nodes/").removesuffix(".py"): entry[1]
+                    for name, entry in now.items() if "::" not in name}
 
 
 FILES = {
@@ -183,9 +191,28 @@ class TestItSpeaks:
     def test_wherever_the_change_is(self, small, file, old, new, name, steps):
         assert f"{file}::{name}\n      used by {steps}\n" in small(file, old, new)
 
+    def test_when_a_step_changes_and_keeps_its_version(self, small, script):
+        said = small("nodes/transform/sort.py", "return table", "return None")
+        assert "nodes/transform/sort.py, still 1.0" in said
+        for part in ('Raise "version"', "src/flograph/core/corrections.py",
+                     "python scripts/helper_reach.py"):
+            assert part in said
+        # with a new version the record only has to be written again
+        said = small("nodes/transform/sort.py", '"1.0"', '"1.1"')
+        assert "Nothing to decide" in said
+        assert "of another version than before: nodes/transform/sort.py" in said
+        script.main()
+        assert not script.problem(script.read(), script.survey(script.PACKAGE))
+
+    def test_about_a_step_and_shared_code_at_once(self, small):
+        small(VALUES, "return text", "return text or '0'")
+        said = small("nodes/transform/sort.py", "return table", "return None")
+        assert "nodes/transform/sort.py, still 1.0" in said and NUMBER in said
+
     def test_a_function_that_is_gone_is_cleared_up(self, small, script):
+        small("nodes/transform/pivot.py", '"1.0"', '"1.1"')
         said = small("nodes/transform/pivot.py", "make(table)", "table")
-        assert "Nothing\nto decide" in said
+        assert "Nothing to decide" in said
         assert "gone, or no longer used by a step: core/matrix.py::pivot" in said
         assert f"used by other steps than before: {VALUES}::PLACES, {NUMBER}" in said
         script.main()
@@ -194,6 +221,7 @@ class TestItSpeaks:
 
     def test_a_function_that_starts_being_used_goes_on_the_record(self, small):
         """Without it, the next change to it would go by unseen."""
+        small("nodes/transform/sort.py", '"1.0"', '"1.1"')
         said = small("nodes/transform/sort.py", "    return table",
                      "    from flograph.core.sheet.values import nobody_uses_this"
                      "\n    return nobody_uses_this(table)")
@@ -223,9 +251,9 @@ class TestItKeepsQuiet:
     def test_about_the_line_endings(self, small):
         assert not small(VALUES, "", "", newline="\r\n")
 
-    def test_about_the_step_itself(self, small):
-        """Its script is part of what its saved results go by already."""
-        assert not small("nodes/transform/sort.py", "return table", "return None")
+    def test_about_what_a_step_says_of_itself(self, small):
+        assert not small("nodes/transform/sort.py", "\nNODE",
+                         '\n"""Puts rows in order."""\n\n# by one column\nNODE')
 
     def test_about_what_is_only_a_note_on_the_type(self, small):
         assert not small("core/matrix.py", "class Frame:\n    pass",

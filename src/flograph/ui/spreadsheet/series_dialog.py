@@ -120,7 +120,7 @@ class SeriesDialog(QDialog):
 
     def first_value(self, row: int, col: int) -> str:
         model = self._model
-        source = model.cell_source(row, col)
+        source = model.fill_source(row, col)
         return source if not is_formula(source) else model.value_text(row,
                                                                       col)
 
@@ -142,7 +142,7 @@ class SeriesDialog(QDialog):
         length = (r1 - r0) if c["down"] else (c1 - c0)
         out = []
         for origin in lines:
-            source = self._model.cell_source(*origin)
+            source = self._model.fill_source(*origin)
             first = (source if c["kind"] == "autofill"
                      else self.first_value(*origin))
             if not first.strip() and len(lines) > 1:

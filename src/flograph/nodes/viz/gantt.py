@@ -34,11 +34,14 @@ or on the task names when there is no id column — and **selected** is the
 bare list of ids. Clicking the selected task again clears it. The schedule
 output always carries the whole plan: a task's dates depend on the tasks
 before it, so a filtered schedule would be a different plan.
+
+Text is read as dates in the flow's date order. Times without a date (9:30)
+go on 1 January 2000. A table with no rows gives an empty chart that says so.
 """
 NODE = {
     "label": "Gantt Chart",
     "category": "Viz",
-    "version": "1.0",
+    "version": "1.1",
     # "webview" is what gives this node the embedded browser, so the chart's
     # own pan and zoom work on the card. The figure goes out on an "object"
     # port, not a "figure" one: "figure" means a matplotlib Figure.
@@ -181,8 +184,9 @@ def run(ctx, table):
     clicking = mode in ("select one", "select many")
     chosen = selected_values(params.get("selected", "")) if clicking else []
     baseline = bool(params.get("show_baseline"))
+    tasks = _picked(table, params, baseline)
     plan = schedule(
-        table,
+        tasks,
         task=params["task"],
         id=params["task_id"],
         start=params["start"],
@@ -196,13 +200,12 @@ def run(ctx, table):
         unit=params["duration_unit"],
         calendar=params["calendar"],
         project_start=params["project_start"],
+        ctx=ctx,
     )
-    if plan.empty:
-        raise ValueError("there are no tasks to chart")
 
     # The colour key rides along as a column so it survives the sort. It is
     # read off the *input* table, which has columns the schedule does not.
-    plan["_color"] = _color_key(table, plan, params)
+    plan["_color"] = _color_key(tasks, plan, params)
     plan = _ordered(plan, params["sort"])
     rows = _rows(plan)
     # Precautionary: building a Plotly figure while another node builds one
@@ -211,9 +214,13 @@ def run(ctx, table):
     # palette off the shared template, and never stamps one on.
     from flograph.core.plotly_spec import FIGURE_LOCK
     with FIGURE_LOCK:
-        figure = _figure(go, pd, plan, rows, params, chosen)
-    first, last = plan["start"].min(), plan["finish"].max()
-    ctx.log(f"{len(plan)} task(s), {first:%d %b %Y} to {last:%d %b %Y}")
+        figure = (_figure(go, pd, plan, rows, params, chosen) if rows
+                  else _nothing(go, params))
+    if rows:
+        first, last = plan["start"].min(), plan["finish"].max()
+        ctx.log(f"{len(plan)} task(s), {first:%d %b %Y} to {last:%d %b %Y}")
+    else:
+        ctx.log("no rows, so there are no tasks to draw")
     html = ""
     if params.get("emit_html"):
         # The same helper the card and Open in Browser use, so the file on
@@ -237,11 +244,33 @@ def run(ctx, table):
             # came from
             column = ((params["task_id"] or "").strip()
                       or (params["task"] or "").strip())
-            filtered = table[table[column].map(_key).isin(chosen)]
+            filtered = table[tasks[column].map(_key).isin(chosen)]
             ctx.log(f"click filter: kept {len(filtered)} of {len(table)} "
                     f"task(s)")
     return {"figure": figure, "schedule": plan.drop(columns=["_color"]),
             "html": html, "selected": chosen, "table": filtered}
+
+
+def _picked(table, params, baseline):
+    """The columns the settings name, called what the settings call them."""
+    from flograph.core.headings import find
+
+    labels = {}
+    for name, what in (
+            ("task", "Task"), ("task_id", "Task id"), ("start", "Start"),
+            ("finish", "Finish"), ("duration", "Duration"),
+            ("depends_on", "Depends on"), ("progress", "Progress"),
+            ("group", "Group by"), ("color", "Color by"),
+            ("baseline_start", "Baseline start"),
+            ("baseline_finish", "Baseline finish")):
+        typed = (params[name] or "").strip()
+        if not typed or name.startswith("baseline") and not baseline:
+            continue
+        try:
+            labels[typed] = find(table, typed)
+        except ValueError as exc:
+            raise ValueError(f"{what} column {typed!r}: {exc}") from None
+    return table[list(labels.values())].set_axis(list(labels), axis=1)
 
 
 def _color_key(table, plan, params):
@@ -253,8 +282,6 @@ def _color_key(table, plan, params):
         return [str(v) for v in plan["group"]]
     if column == (params["group"] or "").strip():
         return [str(v) for v in plan["group"]]
-    if column not in table.columns:
-        raise ValueError(f"Color by column {column!r} is not in the table")
     return [_label(v) for v in table[column]]
 
 
@@ -302,6 +329,19 @@ def _rows(plan):
         rows.append({"index": i, "group": group,
                      "label": f"&nbsp;&nbsp;{label}" if grouped else label})
     return rows
+
+
+def _nothing(go, params):
+    figure = go.Figure()
+    figure.add_annotation(
+        text="No rows, so there are no tasks to draw", showarrow=False,
+        xref="paper", yref="paper", x=0.5, y=0.5,
+        font={"size": 14, "color": _PLAIN})
+    figure.update_layout(title=params["title"] or None, autosize=True,
+                         plot_bgcolor="white")
+    figure.update_xaxes(visible=False)
+    figure.update_yaxes(visible=False)
+    return figure
 
 
 def _figure(go, pd, plan, rows, params, chosen=()):
@@ -590,7 +630,7 @@ def _add_bands(figure, rows):
 
 
 def _add_today(figure, pd, plan):
-    today = pd.Timestamp.now().normalize()
+    today = pd.Timestamp.now(plan["start"].dt.tz).normalize()
     if not (plan["start"].min() <= today <= plan["finish"].max()):
         return
     figure.add_shape(type="line", xref="x", yref="paper",

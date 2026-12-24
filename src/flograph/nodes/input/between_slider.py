@@ -31,7 +31,7 @@ dashboard moves the handles, the charts follow, and they never see the model.
 NODE = {
     "label": "Between",
     "category": "Input",
-    "version": "1.1",
+    "version": "1.2",
     "card": "control",
     "control": "range",
     "inputs": [("minimum", "any", {"optional": True}),
@@ -63,9 +63,9 @@ def run(ctx, minimum=None, maximum=None):
                                         reduce_bound)
 
     decimals = int(ctx.params.get("decimals", 0) or 0)
-    low_bound = as_number(reduce_bound(minimum, high=False),
+    low_bound = as_number(reduce_bound(minimum, high=False, ctx=ctx),
                           as_number(ctx.params.get("minimum"), 0.0))
-    high_bound = as_number(reduce_bound(maximum, high=True),
+    high_bound = as_number(reduce_bound(maximum, high=True, ctx=ctx),
                            as_number(ctx.params.get("maximum"), 100.0))
     if high_bound < low_bound:
         high_bound = low_bound

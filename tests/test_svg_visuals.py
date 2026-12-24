@@ -126,9 +126,9 @@ class TestEveryOne:
     @pytest.mark.parametrize("type_id", NODES)
     def test_an_empty_table_says_something_useful(self, registry, type_id):
         empty = pd.DataFrame({"region": [], "revenue": []})
-        with pytest.raises(ValueError) as caught:
-            run_node(registry, type_id, defaults_for(type_id), table=empty)
-        assert str(caught.value)
+        _, out = run_node(registry, type_id, defaults_for(type_id),
+                          table=empty)
+        assert "No rows" in out["html"] and len(out["table"]) == 0
 
     @pytest.mark.parametrize("type_id", NODES)
     def test_a_column_that_is_not_there_names_the_ones_that_are(
@@ -201,6 +201,20 @@ class TestWaffle:
                           defaults_for("flograph.viz.waffle", {"cells": 50}),
                           table=regions)
         assert out["html"].count("<rect") == 50
+
+    @pytest.mark.parametrize("name, columns", [
+        ("waffle", ["who"]), ("tile_map", ["who"]),
+        ("slope_chart", ["who", "when"]), ("bump_chart", ["who", "when"])])
+    def test_the_column_it_uses_is_not_said_to_be_left_out(self, registry,
+                                                           name, columns):
+        table = pd.DataFrame({
+            "who": ["London", "Wales"] * 2, "when": ["2025", "2025", "2026", "2026"],
+            "v": ["10", "9", "7", "8"], "w": ["1", "2", "3", "4"]})
+        said, _ = run_node(registry, f"flograph.viz.{name}",
+                           {"label_column": "who", "period_column": "when"},
+                           table=table[columns + ["v", "w"]])
+        left = [line for line in said.logs if "Left out" in line]
+        assert left and "'w'" in left[0] and "'v'" not in left[0]
 
     def test_an_icon_waffle_draws_glyphs_not_boxes(self, registry, regions):
         _, out = run_node(registry, "flograph.viz.waffle",

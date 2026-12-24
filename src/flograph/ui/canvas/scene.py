@@ -7,9 +7,11 @@ travel the same path.
 """
 from __future__ import annotations
 
+from dataclasses import replace
+from types import SimpleNamespace
 from typing import Optional
 
-from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, Signal
+from PySide6.QtCore import QPointF, QRectF, QSizeF, Qt, QTimer, Signal
 from PySide6.QtGui import QBrush, QColor, QPainter, QPen, QUndoStack
 from PySide6.QtWidgets import QGraphicsItem, QGraphicsScene
 
@@ -17,21 +19,25 @@ from flograph.core import (
     Connection, Frame, Graph, NodeInstance, NodeRegistry, PortSpec, Shape,
     can_connect,
 )
+from flograph.core.headings import find_all, join, reads, split
 from flograph.core.node import NodeStatus
 from flograph.core.ports import is_flow
+from flograph.core.usage import uses_of
 
 from ..commands import (
     AddNodeCommand, ConnectCommand, DisconnectCommand, MoveNodesCommand,
     RemoveSelectionCommand, SetCompactViewCommand, SetLabelCommand,
-    SetNodeColorCommand, SetNodeMarkCommand, UpdateFrameCommand,
-    UpdateShapeCommand,
+    SetFrameCanvasCommand, SetNodeColorCommand, SetNodeMarkCommand,
+    SetParamCommand, UpdateFrameCommand, UpdateShapeCommand,
 )
 from .base_view import SCENE_MARGIN
 from .connection_item import ConnectionItem, PendingConnectionItem
 from .frame_item import FrameItem
+from .grid import snap_point
 from .shape_item import ShapeItem
 from .node_item import (
-    DEFAULT_LOD_THRESHOLD, NodeItem, PortItem, card_kind, compact_on,
+    COMPACT_MIN_H, COMPACT_W, DEFAULT_LOD_THRESHOLD, HEADER_H, NODE_WIDTH,
+    ROW_H, NodeItem, PortItem, card_kind, compact_on,
 )
 from .stacking import LAYER_LABELS
 from .. import catch_up, theme
@@ -262,6 +268,9 @@ class NodeGraphScene(QGraphicsScene, ContentFittedSceneRect):
         # before its wire is cut (see _push_orphan_snapshots); None simply
         # means no snapshot, which is what a scene without an engine wants.
         self.output_cache = None
+        # Why a failed node stopped, as its tooltip puts it
+        # (MainWindow._why_stopped); without a window, what the node says.
+        self.why_stopped = None
         # Nodes with a re-run queued but not yet started, injected by the
         # main window from the engine (see set_requested_nodes). Cards fade
         # their output previews from it, so a scene without an engine simply
@@ -384,6 +393,7 @@ class NodeGraphScene(QGraphicsScene, ContentFittedSceneRect):
         events.bypassed_changed.connect(self._on_bypassed_changed)
         events.drop_output_changed.connect(self._on_drop_output_changed)
         events.released_changed.connect(self._on_drop_output_changed)
+        events.lost_changed.connect(self._on_lost_changed)
         events.preview_enabled_changed.connect(self._on_preview_enabled_changed)
         events.port_labels_changed.connect(self._on_port_labels_changed)
         events.flow_pins_changed.connect(self._on_flow_pins_changed)
@@ -1160,7 +1170,10 @@ class NodeGraphScene(QGraphicsScene, ContentFittedSceneRect):
         self._drop_frame_pins(
             key for key, pin in self._frame_pins.items()
             if key not in wanted
-            or wanted[key][0] != pin.frame_item.frame.id)
+            or wanted[key][0] != pin.frame_item.frame.id
+            # its name was given, changed or taken away since
+            or pin.declared != self.declared_port(
+                wanted[key][0], pin.node_id, pin.spec.name))
         for key, (frame_id, conn, side, is_link) in wanted.items():
             if key in self._frame_pins:
                 continue
@@ -1660,6 +1673,12 @@ class NodeGraphScene(QGraphicsScene, ContentFittedSceneRect):
         item = self.node_items.get(node_id)
         if item is not None:
             item.set_drop_output(item.node.drop_output, item.node.released)
+
+    def _on_lost_changed(self, node_id: str, _lines: tuple) -> None:
+        item = self.node_items.get(node_id)
+        if item is not None:
+            item.on_lost_changed()
+        self._notify_owning_frame(node_id)
 
     def refresh_stale_pins(self, stale: set) -> None:
         """Amber the frozen nodes in `stale`, plain-grey the rest. Called
@@ -2535,39 +2554,51 @@ class NodeGraphScene(QGraphicsScene, ContentFittedSceneRect):
 
     # ----------------------------------------------------- splice / replace
 
+    def _ports_in_wire(self, type_id: str, conn_id: str
+                       ) -> Optional[tuple[PortSpec, PortSpec]]:
+        """Where the two halves of wire `conn_id` would land on a node of
+        `type_id` put into it, or None when one of them finds no port."""
+        conn = self.graph.connections.get(conn_id)
+        spec = self.registry.maybe_get(type_id) if self.registry else None
+        if conn is None or spec is None:
+            return None
+        src = self.graph.nodes.get(conn.src_node)
+        dst = self.graph.nodes.get(conn.dst_node)
+        if src is None or dst is None:
+            return None
+        out_spec = src.spec.output(conn.src_port)
+        in_spec = dst.spec.input(conn.dst_port)
+        if out_spec is None or in_spec is None:
+            return None
+        port_in = next((p for p in spec.inputs
+                        if can_connect(out_spec.type, p.type)), None)
+        port_out = next((p for p in spec.outputs
+                        if can_connect(p.type, in_spec.type)), None)
+        if port_in is None or port_out is None:
+            return None
+        return port_in, port_out
+
     def splice_into_wire(self, type_id: str, conn_id: str,
-                         scene_pos: QPointF) -> bool:
+                         scene_pos: QPointF,
+                         params: Optional[dict] = None) -> bool:
         """Drop-splice: insert a new node of `type_id` into wire `conn_id`,
-        between its source and destination, at `scene_pos`.
+        between its source and destination, at `scene_pos`, with `params`
+        set on it from the start.
 
         All-or-nothing by design: both ends must find a compatible port on
         the new node, or nothing happens and the caller falls back to a
         plain add — half a splice would silently cut the flow it was meant
         to join. Returns whether the splice happened.
         """
-        if self.registry is None:
+        ports = self._ports_in_wire(type_id, conn_id)
+        if ports is None:
             return False
-        conn = self.graph.connections.get(conn_id)
-        if conn is None:
-            return False
-        spec = self.registry.maybe_get(type_id)
-        src = self.graph.nodes.get(conn.src_node)
-        dst = self.graph.nodes.get(conn.dst_node)
-        if spec is None or src is None or dst is None:
-            return False
-        out_spec = src.spec.output(conn.src_port)
-        in_spec = dst.spec.input(conn.dst_port)
-        if out_spec is None or in_spec is None:
-            return False
-        port_in = next((p for p in spec.inputs
-                        if can_connect(out_spec.type, p.type)), None)
-        port_out = next((p for p in spec.outputs
-                        if can_connect(p.type, in_spec.type)), None)
-        if port_in is None or port_out is None:
-            return False
+        port_in, port_out = ports
+        conn = self.graph.connections[conn_id]
         node = self.place_here(self.registry.instantiate(
             type_id, pos=(scene_pos.x(), scene_pos.y())))
-        self.undo_stack.beginMacro(f"splice in {spec.label}")
+        node.params.update(params or {})
+        self.undo_stack.beginMacro(f"splice in {node.spec.label}")
         self.undo_stack.push(AddNodeCommand(self.graph, node))
         # free the destination's input before the new wire claims it, so no
         # connection of the flow's is displaced by its own splice
@@ -2578,6 +2609,166 @@ class NodeGraphScene(QGraphicsScene, ContentFittedSceneRect):
             self.graph, node.id, port_out.name, conn.dst_node, conn.dst_port))
         self.undo_stack.endMacro()
         return True
+
+    # A failed step's error can name the step that puts it right, and the
+    # input it goes in front of: `NodeError.fix`, see engine.errors.
+
+    def can_put_in_front(self, node_id: str, fix: dict) -> bool:
+        """Whether `fix` has a place to go: a wire comes in where it belongs,
+        and it is not there already."""
+        conn = self.graph.input_connection(node_id, fix["port"])
+        if (conn is None
+                or self._ports_in_wire(fix["type_id"], conn.id) is None):
+            return False
+        there = self._set_like(conn, fix)
+        if there is None:
+            return True
+        has = self._named_in(there) or split(there.params["columns"])
+        return not (set(map(reads, split(fix["params"]["columns"])))
+                    <= set(map(reads, has)))
+
+    def put_in_front(self, node_id: str, fix: dict) -> str:
+        """Put the step `fix` names in front of this one, as one undo step.
+        Returns the id of the step that does it now, "" if there is none.
+
+        A step of that kind with the same settings may be feeding the wire
+        already: that one takes the column as well, rather than the flow
+        getting a second one behind it. Not where anything else reads what it
+        gives, and would change with it. A locked step is left as it is.
+        """
+        if (not self.can_put_in_front(node_id, fix)
+                or self.graph.nodes[node_id].locked):
+            return ""
+        port = fix["port"]
+        conn = self.graph.input_connection(node_id, port)
+        before = self._set_like(conn, fix)
+        if before is not None and not before.locked and not uses_of(
+                self.graph, before.id) and not any(
+                other.id != conn.id and not is_flow(other.src_port)
+                for other in self.graph.out_connections(before.id)):
+            named = self._named_in(before)
+            if named:
+                self.undo_stack.push(SetParamCommand(
+                    self.graph, before.id, "columns",
+                    join([*named, *split(fix["params"]["columns"])]),
+                    merge=False))
+                return before.id
+        self.undo_stack.beginMacro(
+            f"put {self.registry.get(fix['type_id']).label} in front")
+        # Folded away, the new step would stand on the canvas where its
+        # neighbours are not to be seen: open what they are folded into.
+        for _ in range(len(self.graph.frames)):
+            item = self.frame_items.get(self._owner_of(node_id))
+            if item is None:
+                break
+            item.toggle_collapsed()
+        self.splice_into_wire(fix["type_id"], conn.id,
+                              self._spot_in_wire(conn, fix["type_id"]),
+                              fix["params"])
+        added = self.graph.input_connection(node_id, port).src_node
+        self._move_pins(conn, added)
+        self.undo_stack.endMacro()
+        return added
+
+    def _move_pins(self, conn: Connection, added: str) -> None:
+        """Where a model canvas's box has an input for the end of `conn`,
+        have it lead to `added`, the step that stands in front of there now
+        and takes the wire from outside. The pin would be left empty beside a
+        second one."""
+        way_in, = (c.dst_port for c in self.graph.in_connections(added))
+        outside = self.graph.nodes[conn.src_node].canvas
+        for frame in list(self.graph.frames.values()):
+            if frame.own_canvas in ("", outside):
+                continue
+            ports = tuple(
+                replace(p, node_id=added, port=way_in)
+                if (p.node_id, p.port, p.side)
+                == (conn.dst_node, conn.dst_port, "input") else p
+                for p in frame.ports)
+            if ports != frame.ports:
+                self.undo_stack.push(SetFrameCanvasCommand(
+                    self.graph, frame.id, frame.own_canvas, ports=ports,
+                    box_size=frame.rect[2:]))
+
+    def _set_like(self, conn: Connection, fix: dict) -> Optional[NodeInstance]:
+        """The step this wire comes from, if it is the one `fix` would put
+        in, columns apart: the same kind, set the same. Not one that a run
+        leaves out: there the column would change nothing."""
+        node = self.graph.nodes[conn.src_node]
+        if (node.type_id != fix["type_id"] or node.forked
+                or node.frozen or node.bypassed or self._left_out(node.id)
+                or not node.params.get("columns")
+                or "columns" not in fix["params"]):
+            return None
+        want = {**node.spec.default_params(), **fix["params"]}
+        same = all(node.params.get(p.name, p.default) == want.get(p.name)
+                   for p in node.spec.params
+                   if p.name != "columns" and p.visible_for(want))
+        return node if same else None
+
+    def _named_in(self, node: NodeInstance) -> Optional[list[str]]:
+        """The columns this step is set to, as it reads them: Net, GBP is one
+        column where the table has that heading. None if that can't be told."""
+        if self.output_cache is None:
+            return None
+        from flograph.engine.introspect import upstream_columns
+        table = SimpleNamespace(columns=upstream_columns(
+            self.graph, self.output_cache, node.id))
+        try:
+            return [str(name) for name in find_all(
+                table, node.params["columns"], each=True)]
+        except ValueError:
+            return None
+
+    def _left_out(self, node_id: str) -> bool:
+        """Whether Run passes this step by: switched off, or only run when
+        asked, by itself or with the frame that holds it."""
+        from flograph.engine.scheduler import RunFlags
+        flags = RunFlags(self.graph, self.flagged_frame_members())
+        return flags.manual(node_id) or not flags.active(node_id)
+
+    def _spot_in_wire(self, conn: Connection, type_id: str) -> QPointF:
+        """Where a new step goes on a wire: halfway along it and level with
+        the step it leads to, or as near below or above that as it covers no
+        other. Not in a frame that Run leaves out, unless the step is in one:
+        there it would do nothing."""
+        end = self.wire_anchor(conn, "dst").scenePos().x()
+        start = self.wire_anchor(conn, "src")
+        start = (start.scenePos().x()
+                 if start is not None and start.isVisible() else end - 160)
+        wide, high = ((COMPACT_W, COMPACT_MIN_H) if compact_on(
+            self.registry.instantiate(type_id), self)
+            else (NODE_WIDTH, HEADER_H + ROW_H))
+        spot = QPointF((start + end - wide) / 2,
+                       self.node_items[conn.dst_node].pos().y())
+        shut = [] if self._left_out(conn.dst_node) else [
+            self.frame_items[frame_id].scene_rect()
+            for frame_id in self.flagged_frame_members()
+            if frame_id in self.frame_items
+            and self.on_canvas(self.graph.frames[frame_id])
+            and not self.graph.frames[frame_id].own_canvas]
+        spots = [spot]
+        if any(rect.contains(QRectF(spot, QSizeF(wide, high)).center())
+               for rect in shut):
+            spots = [QPointF(end - wide - 40, spot.y()), *(
+                QPointF(spot.x(), y) for rect in shut
+                for y in (rect.bottom() + 48, rect.top() - high - 48)), spot]
+        for spot in spots:
+            if self.snap_enabled:
+                spot = QPointF(*snap_point(spot.x(), spot.y(),
+                                           self.grid_step))
+            place = QRectF(spot, QSizeF(wide, high))
+            # its name stands above it and its light below
+            room = place.adjusted(-20, -24, 20, 24)
+            for row in (0, 1, -1, 2, -2, 3, -3, 4, 5, 6):
+                down = QPointF(0, row * 2 * COMPACT_MIN_H)
+                if not any(rect.intersects(place.translated(down))
+                           for rect in shut) and not any(
+                        isinstance(item, FrameItem) and item.collapsed
+                        or self._owning_node_item(item) is not None
+                        for item in self.items(room.translated(down))):
+                    return spot + down
+        return spot
 
     def replace_node_with(self, type_id: str, node_id: str) -> bool:
         """Drop-replace: swap the node `node_id` for a new one of `type_id`

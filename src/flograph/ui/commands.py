@@ -341,6 +341,24 @@ class SetEnvPathCommand(QUndoCommand):
         self._graph.set_env_path(self._old)
 
 
+class SetDateOrderCommand(QUndoCommand):
+    """Read this flow's dates "day" or "month" first (`Graph.date_order`).
+    Every result that went by the other order is out of date then."""
+
+    def __init__(self, graph: Graph, order: str,
+                 parent: Optional[QUndoCommand] = None) -> None:
+        super().__init__("change the date order", parent)
+        self._graph = graph
+        self._old = graph.date_order
+        self._new = order
+
+    def redo(self) -> None:
+        self._graph.set_date_order(self._new)
+
+    def undo(self) -> None:
+        self._graph.set_date_order(self._old)
+
+
 class SetAiPrivacyCommand(QUndoCommand):
     """Change what this flow lets the Flo Assistant see: its level and the
     per-column Hidden / Name only / Name and values rules. Saved in the

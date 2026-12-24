@@ -58,13 +58,16 @@ from types import SimpleNamespace
 from typing import IO, Any, Iterable, Optional
 
 from flograph import dated, secrets, sources
-from flograph.core import container
+from flograph.core import container, losses
 from flograph.core.corrections import since
+from flograph.core.drop_output import settled_on_open
 from flograph.core.graph import Graph
 from flograph.core.node import NodeInstance
+from flograph.core.ports import is_flow
 from flograph.core.serialization import FLOGRAPH_VERSION, graph_to_dict
 from flograph.core.varlinks import uses_env
 
+from . import check_steps
 from .cache import CacheEntry, OutputCache, Stored
 from .frames import normalize_strings
 from .runstats import RunHistory, RunRecord
@@ -83,7 +86,8 @@ CACHE_SCHEMA = 3
 # flograph throw away the whole cache of a project this one had saved.
 # "blob_id" (see cache.Stored.stamp) joined it later on the same terms, and
 # so did "searched" (see KeepOut), "made" (see plan_made) and, beside "nodes",
-# "reads" (plan_reads) and a "made" for the nodes that have no entry.
+# "reads" (plan_reads), "lost" (plan_lost) and a "made" for the nodes that
+# have no entry.
 SUPPORTED_SCHEMAS = (1, 2, 3)
 
 # zlib level 1, chosen by measurement over levels 6/9 and lzma: string-heavy
@@ -746,6 +750,11 @@ def _carry_blob_over(source_project: str | None, cache_dir: Path,
 #: saved. Part of the fingerprint, so that a flograph from before this takes
 #: the entry for one that does not match, and runs the node again.
 _BEHIND = "behind:"
+#: The same for one from before an update (`OutputCache.before`), above which
+#: something has run since. It is still that when the file is opened again: a
+#: step that waits to be asked would otherwise hand on, as its last result,
+#: the very figure the update has put right.
+_BEFORE = f"{_BEHIND}before:"
 #: The same for a result that is up to date itself but was made from one that
 #: was not: a total below a step that waits to be asked. Here it comes back as
 #: up to date. A flograph from before this does not have that step's result,
@@ -754,7 +763,17 @@ _FROM_BEHIND = "from-behind:"
 
 
 def _unmarked(fingerprint: object) -> str:
-    return str(fingerprint).removeprefix(_FROM_BEHIND).removeprefix(_BEHIND)
+    said = str(fingerprint)
+    for mark in (_FROM_BEHIND, _BEFORE, _BEHIND):
+        said = said.removeprefix(mark)
+    return said
+
+
+def can_be_compared(fingerprint: str) -> bool:
+    """Whether a result from before an update, with this fingerprint
+    (`OutputCache.before`), still stands next to what it was made from. If
+    not, no check can say what the update makes of it."""
+    return not fingerprint.startswith(_BEHIND)
 
 
 #: One result to save: see plan_cache_save.
@@ -792,7 +811,8 @@ def plan_cache_save(
     while all that is above it is as the file had it. A total next to a newer
     source than it was made from would be taken for the total of that one, by
     that flograph and by the check of what the update changed. So it goes in
-    like any other that is out of date.
+    as out of date, and as from before an update (`_BEFORE`) until its step
+    has run.
     """
     plan: list[BlobPlan] = []
     memo: dict[str, str] = {}
@@ -804,7 +824,7 @@ def plan_cache_save(
         mark = ""
         if not node.frozen:
             if node.dirty:
-                mark = _BEHIND
+                mark = _BEFORE if node_id in cache.before else _BEHIND
             elif not behind.isdisjoint(above):
                 mark = _FROM_BEHIND
         if mark:
@@ -855,14 +875,28 @@ def plan_made(graph: Graph, cache: OutputCache,
 
     Said for each result and not once for the file: a flow opened after an
     update, run in part and saved holds results from both.
+
+    With the `order` its dates were read in, which `plan_reads` says as well:
+    a flograph that knows of no such order hands this on, and drops that. See
+    `_said_reads`.
     """
-    made = {node_id: said for node_id, said in cache.unkept.items()
-            if node_id in graph.nodes
-            and said != _made_here(graph.nodes[node_id])}
+    reads = plan_reads(graph, cache)
+    made = {node_id: _in_order(said, reads.get(node_id)) for node_id, said in (
+        *((n, _made_here(graph.nodes[n])) for n in reads),
+        *cache.unkept.items()) if node_id in graph.nodes}
+    made = {node_id: said for node_id, said in made.items()
+            if said != _made_here(graph.nodes[node_id])}
     for node_id, entry, *_ in plan:
-        made[node_id] = (entry.made if entry.made is not None
-                         else _made_here(graph.nodes[node_id]))
+        made[node_id] = _in_order(
+            entry.made if entry.made is not None
+            else _made_here(graph.nodes[node_id]), reads.get(node_id))
     return made
+
+
+def _in_order(made: dict[str, Any], record: "dict | None") -> dict[str, Any]:
+    order = sources.order_of(record)
+    return {**{key: said for key, said in made.items() if key != "order"},
+            **({"order": order} if order else {})}
 
 
 def plan_behind(graph: Graph, cache: OutputCache) -> list[str]:
@@ -883,9 +917,18 @@ def plan_reads(graph: Graph, cache: OutputCache) -> dict[str, dict]:
 
     Kept apart from the entries because it covers nodes that have none: Drop
     Output saves no value, and a reopened project still has to be able to
-    tell that such a node's file has changed.
+    tell that such a node's file has changed. One of those can be out of date
+    since the project was opened, for want of a reader to vouch for it, while
+    what was made from it is not: its record is still what that was read from.
     """
-    kept = {}
+    kept, vouched = {}, set()
+    if any(n in graph.nodes and graph.nodes[n].dirty and cache.get(n) is None
+           for n in cache.reads):
+        for node_id in reversed(graph.topo_order()):
+            if any(not graph.nodes[n].dirty
+                   or n in vouched and cache.get(n) is None
+                   for n in graph.successors(node_id)):
+                vouched.add(node_id)
     for node_id, record in cache.reads.items():
         node = graph.nodes.get(node_id)
         if node is None:
@@ -894,8 +937,48 @@ def plan_reads(graph: Graph, cache: OutputCache) -> dict[str, dict]:
             continue    # its result isn't saved, and the path may be secret
         entry = cache.get(node_id)
         if (not node.dirty or node.frozen
-                or (entry is not None and not entry.stale)):
+                or (node_id in vouched if entry is None else not entry.stale)):
             kept[node_id] = record
+    return kept
+
+
+def lost_without_cells(graph: Graph, node_id: str,
+                       lines: Iterable[str]) -> list[str]:
+    """What a node says it left out, without the cells it shows if their data
+    is not to be in a file: the node has Drop Output on or reads a secret, or
+    a node has whose value it reads."""
+    node = graph.nodes[node_id]
+    lines = list(lines)
+    if not (uses_env(node) or node.drop_output or any(
+            graph.nodes[wire.src_node].drop_output
+            for wire in graph.in_connections(node_id)
+            if not is_flow(wire.src_port))):
+        return lines
+    if check_steps.is_own_code(node, node.params):
+        return [losses.UNSAID] if lines else []
+    return list(dict.fromkeys(map(losses.no_examples, lines)))
+
+
+def lost_for_a_file(graph: Graph, node_id: str,
+                    keep_out: "KeepOut") -> list[str]:
+    """What a node says its result leaves out (NodeInstance.lost), as it may
+    stand in a file. The line shows cells, so it is searched for keys like a
+    result; and it was cut short, a key in it perhaps with it."""
+    return [secrets.hide_cut(line, keep_out.spelt) for line in
+            lost_without_cells(graph, node_id, graph.nodes[node_id].lost)]
+
+
+def plan_lost(graph: Graph, cache: OutputCache,
+              keep_out: "KeepOut") -> dict[str, list[str]]:
+    """What each node says its result leaves out, for the same nodes as
+    `plan_reads`: an opened flow must not look like a whole one."""
+    kept = {}
+    for node_id, node in graph.nodes.items():
+        entry = cache.get(node_id)
+        if node.lost and not uses_env(node) and (
+                not node.dirty or node.frozen
+                or (entry is not None and not entry.stale)):
+            kept[node_id] = lost_for_a_file(graph, node_id, keep_out)
     return kept
 
 
@@ -905,7 +988,8 @@ def write_cache_plan(project_path: str | Path,
                      compress: bool = True,
                      reads: "dict[str, dict] | None" = None,
                      behind: "Iterable[str]" = (),
-                     made: "dict[str, dict] | None" = None) -> int:
+                     made: "dict[str, dict] | None" = None,
+                     lost: "dict[str, list[str]] | None" = None) -> int:
     """The expensive half: pickle every planned blob out and write the
     manifest. Returns how many entries were recorded.
 
@@ -1053,7 +1137,7 @@ def write_cache_plan(project_path: str | Path,
     manifest_path = cache_dir / "manifest.json"
     tmp_manifest = cache_dir / "manifest.json.tmp"
     tmp_manifest.write_text(
-        json.dumps(_manifest(manifest, reads, behind, made), indent=2))
+        json.dumps(_manifest(manifest, reads, behind, made, lost), indent=2))
     os.replace(tmp_manifest, manifest_path)
     for stale in cache_dir.glob("*.pkl"):
         if stale.name not in keep_files:
@@ -1067,12 +1151,14 @@ def write_cache_plan(project_path: str | Path,
 
 def _manifest(nodes: dict[str, Any], reads: "dict[str, dict] | None",
               behind: "Iterable[str]" = (),
-              made: "dict[str, dict] | None" = None) -> dict:
+              made: "dict[str, dict] | None" = None,
+              lost: "dict[str, list[str]] | None" = None) -> dict:
     """The manifest as written. `reads` is a key of its own, which a version
     from before it simply does not look at. So is `behind`: the nodes that
     were out of date and have no entry here to say so, or a frozen one, whose
     entry an older flograph must still take. `made` goes in with each entry,
-    and for a node without one beside them (plan_made)."""
+    and for a node without one beside them (plan_made). `lost` is beside
+    them for all (plan_lost)."""
     unsaid = [node_id for node_id in behind if not str(
         nodes.get(node_id, {}).get("fingerprint", "")).startswith(_BEHIND)]
     unkept = {node_id: said for node_id, said in (made or {}).items()
@@ -1082,6 +1168,7 @@ def _manifest(nodes: dict[str, Any], reads: "dict[str, dict] | None",
                  for node_id, meta in nodes.items()}
     return {"cache_schema": CACHE_SCHEMA, "nodes": nodes,
             **({"reads": reads} if reads else {}),
+            **({"lost": lost} if lost else {}),
             **({"behind": unsaid} if unsaid else {}),
             **({"made": unkept} if unkept else {})}
 
@@ -1126,18 +1213,45 @@ def save_cache(graph: Graph, cache: OutputCache, project_path: str | Path,
                             progress=progress, compress=compress,
                             reads=plan_reads(graph, cache),
                             behind=plan_behind(graph, cache),
-                            made=plan_made(graph, cache, plan))
+                            made=plan_made(graph, cache, plan),
+                            lost=plan_lost(graph, cache, KeepOut.of(graph)))
 
 
 def saved_reads(project_path: str | Path) -> dict[str, dict]:
     """`{node id: what it read}` as saved with a project's results. {} for a
     project without any, or one saved before they were kept. Never raises."""
-    manifest, _damaged = _read_manifest(project_path)
-    reads = (manifest or {}).get("reads")
-    if not isinstance(reads, dict):
-        return {}
-    return {node_id: record for node_id, record in reads.items()
-            if sources.is_record(record)}
+    return _said_reads(_read_manifest(project_path)[0] or {})
+
+
+def _said_reads(manifest: dict) -> dict[str, dict]:
+    reads, nodes = manifest.get("reads"), manifest.get("nodes", {})
+    found = {node_id: record for node_id, record in reads.items()
+             if sources.is_record(record)} if isinstance(reads, dict) else {}
+    # A result that went by an order and has no record has been through a
+    # flograph that knew of none. It dropped the flow's own order as well, so
+    # this one is no flow's: the result opens out of date.
+    unkept = manifest.get("made")
+    for node_id, made in (
+            *(unkept.items() if isinstance(unkept, dict) else ()),
+            *((n, meta.get("made")) for n, meta in nodes.items()
+              if isinstance(meta, dict))):
+        if (isinstance(made, dict) and "order" in made
+                and node_id not in found):
+            found[node_id] = sources.with_order(None, "lost", 0.0)
+    return found
+
+
+def saved_lost(project_path: str | Path) -> dict[str, tuple[str, ...]]:
+    """`{node id: what its result leaves out, a line each}` as saved with a
+    project's results. Never raises."""
+    return _said_lost(_read_manifest(project_path)[0] or {})
+
+
+def _said_lost(manifest: dict) -> dict[str, tuple[str, ...]]:
+    lost = manifest.get("lost")
+    return {node_id: tuple(lines) for node_id, lines in lost.items()
+            if isinstance(lines, list) and all(map(_is_text, lines))
+            } if isinstance(lost, dict) else {}
 
 
 def _saved_by(project_path: str | Path,
@@ -1222,21 +1336,24 @@ def _results(manifest: dict, made: dict) -> dict[str, dict[str, Any]]:
             if isinstance(meta, dict)}
 
 
-def reads_behind(graph: Graph, reads: dict[str, dict],
-                 node_id: str) -> tuple[dict, bool]:
+def reads_behind(graph: Graph, reads: dict[str, dict], node_id: str,
+                 order: bool = False) -> tuple[dict, bool]:
     """`(everything this node's value was read from, whether that is all)`.
 
     The node's own reads and those of every node above it, in one record,
     dated by the oldest. The second half is False when a node up there names
     a file, or goes by today's date, and left no record of it, as one saved by
     an older flograph has: "unchanged" is then not something this can say.
+
+    The `order` dates were read in is no source, and whoever asks may be
+    another flow with its own: it is in there only if asked for.
     """
     merged: list[dict] = []
     when = []
     complete = True
     for nid in sorted({node_id, *graph.upstream(node_id)}):
         node = graph.nodes[nid]
-        record = reads.get(nid)
+        record = None if node.bypassed else reads.get(nid)
         if record is None:
             if node.frozen or node.bypassed:
                 continue        # neither reads anything
@@ -1248,7 +1365,9 @@ def reads_behind(graph: Graph, reads: dict[str, dict],
                 complete = False
             continue
         when.append(record.get("when") or 0.0)
-        merged.extend(read for read in record["reads"] if read not in merged)
+        merged.extend(read for read in (
+            record["reads"] if order else sources.outside(record))
+            if read not in merged)
     return {"when": min(when, default=0.0), "reads": merged}, complete
 
 
@@ -1262,7 +1381,8 @@ def resolve_entries(
 
     `meta["behind"]` is true for a result that was out of date when it was
     saved. It is worth showing, and a node waiting to be asked goes on serving
-    it, but it is not what the node would give now."""
+    it, but it is not what the node would give now. One from before an update
+    is not among them, however often the file has been saved since."""
     manifest, _damaged = _read_manifest(project_path)
     if (manifest is None
             or manifest.get("cache_schema") not in SUPPORTED_SCHEMAS):
@@ -1283,7 +1403,7 @@ def _current(graph: Graph, found: dict[str, Any],
         except Exception:
             continue
         saved = str(meta.get("fingerprint"))
-        if fp != _unmarked(saved):
+        if fp != _unmarked(saved) or saved.startswith(_BEFORE):
             continue
         entries.append((node_id, {**meta, "behind": True}
                         if saved.startswith(_BEHIND) else meta))
@@ -1294,7 +1414,8 @@ def _from_before_update(graph: Graph, saved: dict[str, dict[str, Any]],
                         current: "Iterable[str]") -> dict[str, str]:
     """`{node id: the fingerprint in the file}` for the results an update
     left behind (`OutputCache.before`): not among the `current` ones, and made
-    by another flograph or by another edition of the step.
+    by another flograph or by another edition of the step. Or that one has
+    left behind already, and the file says so.
 
     What hangs below one of those is one as well, whoever made it: a new
     version of a node pack raises only its own steps. Not a result that was
@@ -1312,9 +1433,10 @@ def _from_before_update(graph: Graph, saved: dict[str, dict[str, Any]],
         if meta is not None:
             fingerprint = str(meta.get("fingerprint"))
             made, here = meta["made"], _made_here(graph.nodes[node_id])
-            if fingerprint.startswith(_BEHIND) or not (
+            if not fingerprint.startswith(_BEFORE) and (
+                    fingerprint.startswith(_BEHIND) or not (
                     below or made.get("flograph") != here["flograph"]
-                    or made.get("step", here.get("step")) != here.get("step")):
+                    or made.get("step", here.get("step")) != here.get("step"))):
                 continue
             before[node_id] = fingerprint
         elif not below:
@@ -1724,7 +1846,8 @@ def register_cache(graph: Graph, cache: OutputCache,
     # not come back. That it was is still to be said by the next save.
     cache.behind.update(
         n for n, meta in saved.items() if n in graph.nodes and n not in current
-        and str(meta.get("fingerprint")).startswith(_BEHIND))
+        and str(meta.get("fingerprint")).startswith(_BEHIND)
+        and n not in before)
     cache.behind |= _said_behind(manifest) & graph.nodes.keys()
     cache.unkept.update((n, made[n]) for n in graph.nodes
                         if n in made and n not in registered_ids)
@@ -1732,11 +1855,38 @@ def register_cache(graph: Graph, cache: OutputCache,
     # Output on comes back as clean on its readers' word (settled_on_open).
     # A record for a node that comes back dirty does nothing; its next run
     # replaces it.
-    for node_id, record in saved_reads(project_path).items():
+    for node_id, record in _said_reads(manifest).items():
         if node_id in graph.nodes and (only is None
                                        or node_id in registered_ids):
             cache.reads[node_id] = record
+    cache.behind |= _read_the_other_way(graph, cache)
+    # Only with a result, or the word of its readers that there was one: a
+    # step that shows nothing has nothing missing from it.
+    if lost := _said_lost(manifest):
+        old = cache.behind | cache.before.keys()
+        for node_id in registered_ids.union(settled_on_open(
+                graph, registered_ids - old, old)) & lost.keys():
+            graph.set_lost(node_id, lost[node_id])
     return registered
+
+
+def _read_the_other_way(graph: Graph, cache: OutputCache) -> set[str]:
+    """The nodes whose results come from dates read in another order than
+    this flow has, with those made from them. As in the engine, one that goes
+    on serving what it has says so itself, and is as far as it goes. A
+    bypassed one has read nothing, whatever its record is from."""
+    other = {node_id for node_id, record in cache.reads.items()
+             if node_id in graph.nodes and not graph.nodes[node_id].bypassed
+             and sources.other_order(record, graph.date_order)}
+    handed_on = set()
+    for node_id in graph.topo_order() if other else ():
+        node = graph.nodes[node_id]
+        if (node_id in other
+                or not handed_on.isdisjoint(graph.predecessors(node_id))):
+            other.add(node_id)
+            if not (node.frozen or node.manual):
+                handed_on.add(node_id)
+    return other
 
 
 def _known_size(meta: dict, source: "Any", node_id: str) -> int:
@@ -1809,6 +1959,7 @@ class ProjectSavePlan:
     reads: dict = field(default_factory=dict)
     behind: list = field(default_factory=list)
     made: dict = field(default_factory=dict)
+    lost: dict = field(default_factory=dict)
     keep_out: "KeepOut" = field(default_factory=lambda: KeepOut(), repr=False)
 
 
@@ -1836,7 +1987,8 @@ def plan_project_save(graph: Graph, cache: OutputCache,
     return ProjectSavePlan(graph_to_dict(graph), blobs, runs,
                            copy.deepcopy(plan_reads(graph, cache)),
                            plan_behind(graph, cache),
-                           plan_made(graph, cache, blobs), keep_out)
+                           plan_made(graph, cache, blobs),
+                           plan_lost(graph, cache, keep_out), keep_out)
 
 
 def write_project(project_path: str | Path, plan: ProjectSavePlan, *,
@@ -1890,7 +2042,8 @@ def write_project(project_path: str | Path, plan: ProjectSavePlan, *,
                 writer, plan.blobs, files, compress, tick, skipped,
                 plan.keep_out, rescued)
             writer.write_manifest(
-                _manifest(manifest, plan.reads, plan.behind, plan.made))
+                _manifest(manifest, plan.reads, plan.behind, plan.made,
+                          plan.lost))
             writer.write_runs(plan.runs)
             # Close what was copied from *before* BundleWriter.__exit__ does
             # its os.replace: on Windows, replacing a file another handle still
@@ -1999,6 +2152,10 @@ class KeepOut:
     @cached_property
     def needles(self) -> tuple[bytes, ...]:
         return secrets.needles(self.values)
+
+    @cached_property
+    def spelt(self) -> frozenset:
+        return secrets.spelt(self.values)
 
     @cached_property
     def _beginnings(self) -> frozenset:

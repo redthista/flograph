@@ -11,7 +11,7 @@ from __future__ import annotations
 import math
 
 from .values import (ERR_DIV0, ERR_NAME, ERR_NUM, ERR_VALUE, FormulaError,
-                     to_bool, to_number, to_text)
+                     read_number, to_bool, to_number, to_text)
 
 
 def _flat(args):
@@ -37,12 +37,11 @@ def _numbers(args) -> list[float]:
         if isinstance(value, bool):
             out.append(1.0 if value else 0.0)
         elif isinstance(value, (int, float)):
-            out.append(float(value))
+            out.append(value)
         elif isinstance(value, str):
-            try:
-                out.append(float(value.strip()))
-            except ValueError:
-                pass   # plain text is skipped, like Excel ranges
+            number = read_number(value)
+            if number is not None:      # plain text is skipped, like Excel
+                out.append(number)
     return out
 
 
@@ -76,16 +75,6 @@ def _fn_average(args):
     if not numbers:
         return FormulaError(ERR_DIV0, "AVERAGE of no numbers")
     return sum(numbers) / len(numbers)
-
-
-def _fn_min(args):
-    numbers = _numbers(args)
-    return min(numbers) if numbers else 0.0
-
-
-def _fn_max(args):
-    numbers = _numbers(args)
-    return max(numbers) if numbers else 0.0
 
 
 def _fn_count(args):
@@ -282,8 +271,6 @@ FUNCTIONS = {
     "SUM": (_fn_sum, 1, None),
     "AVERAGE": (_fn_average, 1, None),
     "AVG": (_fn_average, 1, None),
-    "MIN": (_fn_min, 1, None),
-    "MAX": (_fn_max, 1, None),
     "COUNT": (_fn_count, 1, None),
     "COUNTA": (_fn_counta, 1, None),
     "ROUND": (_fn_round, 1, 2),
@@ -313,8 +300,8 @@ FUNCTION_NAMES = tuple(sorted([*FUNCTIONS, "IF"]))   # IF lives in the evaluator
 FUNCTION_HELP = (
     ("SUM", "SUM(values…)", "Adds numbers; text and blanks in ranges are skipped.", "=SUM(A1:A10)"),
     ("AVERAGE", "AVERAGE(values…)", "Mean of the numbers (AVG works too).", "=AVERAGE(B1:B5)"),
-    ("MIN", "MIN(values…)", "Smallest number.", "=MIN(A1:A10)"),
-    ("MAX", "MAX(values…)", "Largest number.", "=MAX(A1:A10)"),
+    ("MIN", "MIN(values…)", "Smallest number, or the earliest date where there are no numbers.", "=MIN(A1:A10)"),
+    ("MAX", "MAX(values…)", "Largest number, or the latest date where there are no numbers.", "=MAX(A1:A10)"),
     ("COUNT", "COUNT(values…)", "How many values are numbers.", "=COUNT(A1:A10)"),
     ("COUNTA", "COUNTA(values…)", "How many cells aren't blank.", "=COUNTA(A1:A10)"),
     ("IF", "IF(condition, then, [else])", "Picks a value by condition; only the taken branch is evaluated.", '=IF(A1>10, "big", "small")'),

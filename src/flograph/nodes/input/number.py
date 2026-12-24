@@ -16,7 +16,7 @@ reduced to its lowest value for "minimum" and its highest for "maximum".
 NODE = {
     "label": "Number",
     "category": "Input",
-    "version": "1.1",
+    "version": "1.2",
     "card": "control",
     "control": "number",
     "inputs": [("minimum", "any", {"optional": True}),
@@ -51,9 +51,9 @@ def run(ctx, minimum=None, maximum=None):
     from flograph.core.controls import as_number, clamp, reduce_bound
 
     decimals = int(ctx.params.get("decimals", 0) or 0)
-    low = as_number(reduce_bound(minimum, high=False),
+    low = as_number(reduce_bound(minimum, high=False, ctx=ctx),
                     as_number(ctx.params.get("minimum"), -1000000.0))
-    high = as_number(reduce_bound(maximum, high=True),
+    high = as_number(reduce_bound(maximum, high=True, ctx=ctx),
                      as_number(ctx.params.get("maximum"), 1000000.0))
     value = clamp(as_number(ctx.params.get("value"), low), low, high)
     return {"value": round(value, decimals) if decimals else int(round(value))}

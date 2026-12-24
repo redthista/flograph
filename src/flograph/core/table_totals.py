@@ -25,6 +25,9 @@ naming a column winning — the same bargain every other rule strikes::
     region    total "All regions" # a column that says something instead
     id        total none          # and one left blank
 
+Amounts held as text get no total: added up, 320 and 95 would be 32095. The
+table shows all the same, and `say_blanks` says which totals are missing.
+
 A **grouped** table gathers rows that share a value into a group with a
 header row you can fold away. Groups come in the order they first appear
 in the (sorted) table — so sorting by a number puts the group holding the
@@ -43,6 +46,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field
+from types import SimpleNamespace
 from typing import Any, Optional
 
 # ------------------------------------------------------------ aggregations
@@ -157,7 +161,9 @@ def open_word(word: Any) -> Optional[str]:
 
 
 def _kind_of(series) -> str:
-    """"number", "bool", "date" or "text" — what an aggregation may ask."""
+    """"number", "bool", "date" or "text" — what an aggregation may ask.
+    An object column with nothing but numbers in it, such as Decimals, is one
+    of numbers, and one with nothing but true and false is "bool"."""
     from pandas.api.types import (is_bool_dtype, is_datetime64_any_dtype,
                                   is_numeric_dtype, is_timedelta64_dtype)
     dtype = series.dtype
@@ -167,19 +173,81 @@ def _kind_of(series) -> str:
         return "number"
     if is_datetime64_any_dtype(dtype) or is_timedelta64_dtype(dtype):
         return "date"
+    if dtype == object and not any(isinstance(v, str) and v.strip()
+                                   for v in series.iloc[:1000]):
+        from .amounts import is_number, is_truth
+        return "bool" if is_truth(series) else \
+            "number" if is_number(series) else "text"
     return "text"
 
 
 def _allowed(kind: str, how: str) -> bool:
     if how not in _NUMBER_AGGS:
         return True
-    if kind == "number":
-        return True
     if kind == "bool":
         return how in ("sum", "average")      # how many true, what share
     if kind == "date":
         return how in ("average", "median", "range")
-    return False
+    return kind == "number"
+
+
+def _fit(series, how: str, column: str = "") -> tuple:
+    """(`series` as `how` can work on it, "") or (None, why there is no such
+    total), "" being the sum of a column of names, which nobody misses. Text
+    dates come out in the order of time, with what to say of those that are
+    none. Numbers held as text that the alphabet has in another order come
+    out as `amounts.ByAlphabet`, with why: some of the totals are right."""
+    from .amounts import BLANK_WORDS, amounts, look
+
+    if how not in _NUMBER_AGGS and how not in ("min", "max"):
+        return series, ""
+    kind = _kind_of(series)
+    if kind in ("bool", "date"):
+        if kind == "bool" and how in ("sum", "average"):
+            series = series.astype("Int64")
+        return (series if _allowed(kind, how) else None), ""
+    try:
+        words = False
+        if kind == "text":
+            if series.dtype == "category" and not series.dtype.ordered:
+                series = series.astype(object)
+            # A table of names is known by its first ones, and the card asks
+            # this while it is drawn.
+            k = look(series.iloc[:1000])
+            words = k.kind == "words" and not k.read and any(
+                text.lower() not in BLANK_WORDS for text, _ in k.left)
+        if words and how in _NUMBER_AGGS:
+            return None, ""
+        if not words:
+            series = amounts(series, column, how)
+        if kind == "text":
+            from .dates import as_time
+            from .matrix import _by_time
+
+            if not series.notna().any():
+                return None, ""
+            said: list = []
+            time = as_time(series, column, SimpleNamespace(lost=said.append))
+            if time is not None:
+                return _by_time(series.where(time.notna()), time), \
+                    " ".join(said)
+        return series, ""
+    except Exception as why:        # asked while drawing, so it never raises
+        if not getattr(why, "plain", False) or getattr(
+                getattr(why, "look", None), "kind", "") == "words":
+            return None, ""
+        why.fix = None              # there is no button beside a total
+        return getattr(why, "compared", None), str(why)
+
+
+def _picked(how: str, index, keys=()):
+    """For `ByAlphabet.answers`: the smallest or largest of a column, or of
+    each group of it by `keys`, as `_grouped` takes them."""
+    import pandas as pd
+
+    grouper = [pd.Series(k, index=index) for k in keys]
+    return lambda cells: getattr(
+        cells.groupby(grouper, sort=False) if grouper else cells, how)()
 
 
 def _scalar(value: Any) -> Any:
@@ -202,18 +270,27 @@ def _scalar(value: Any) -> Any:
 
 def aggregate(series, how: str) -> Any:
     """`series` reduced by `how` — one of AGGREGATIONS — or None where the
-    question has no answer (a sum of text, the mean of nothing).
+    question has no answer (a sum of text, the mean of nothing). `_fit` can
+    say why.
 
     Blanks are skipped, as a spreadsheet skips them, except by `rows`,
     which is the one that exists to count them."""
     how = canonical_agg(how)
     if how is None:
         return None
+    series, _ = _fit(series, how)
+    return None if series is None else _reduced(series, how)
+
+
+def _reduced(series, how: str) -> Any:
+    """`aggregate` of a column that `_fit` has been over."""
+    from .amounts import ByAlphabet
+
+    if isinstance(series, ByAlphabet):
+        cells, right = series.answers(_picked(how, None))
+        return _scalar(cells.iloc[0]) if right.all() else None
     if how == "rows":
         return int(len(series))
-    kind = _kind_of(series)
-    if not _allowed(kind, how):
-        return None
     values = series.dropna()
     if how == "count":
         return int(len(values))
@@ -222,8 +299,6 @@ def aggregate(series, how: str) -> Any:
     if not len(values):
         return None
     try:
-        if kind == "bool" and how in ("sum", "average"):
-            values = values.astype(int)
         if how == "first":
             return _scalar(values.iloc[0])
         if how == "last":
@@ -244,24 +319,26 @@ def column_of(frame, name):
     return frame.iloc[:, names.index(str(name))]
 
 
-def _grouped(frame, keys, column, how) -> dict:
-    """{group key: `how` of `column`} over one grouping, in one pass.
+def _grouped(frame, keys, series, how) -> dict:
+    """{group key: `how` of `series`} over one grouping, in one pass. The
+    series has been through `_fit`: None has no total in any group.
 
     `keys` are integer code arrays, so a group key is a tuple of ints and
     a NaN group value (a code of its own) groups like any other."""
     import pandas as pd
 
-    series = column_of(frame, column) if column is not None else None
+    from .amounts import ByAlphabet
+
     grouper = [pd.Series(k, index=frame.index) for k in keys]
     out: dict = {}
     if how == "rows":
         sizes = frame.groupby(grouper, sort=False).size()
         return {_key(k): int(v) for k, v in sizes.items()}
-    kind = _kind_of(series)
-    if not _allowed(kind, how):
+    if series is None:
         return {}
-    if kind == "bool" and how in ("sum", "average"):
-        series = series.astype("Int64")
+    if isinstance(series, ByAlphabet):
+        cells, right = series.answers(_picked(how, frame.index, keys))
+        return {_key(k): _scalar(v) for k, v in cells[right].items()}
     grouped = series.groupby(grouper, sort=False)
     try:
         if how == "range":
@@ -276,7 +353,7 @@ def _grouped(frame, keys, column, how) -> dict:
         # one group that cannot be reduced (mixed types in an object
         # column) and the column is reduced a group at a time instead
         for key, part in grouped:
-            out[_key(key)] = aggregate(part, how)
+            out[_key(key)] = _reduced(part, how)
         return out
     for key, value in result.items():
         out[_key(key)] = (int(value) if how in ("count", "distinct")
@@ -311,6 +388,40 @@ class Plan:
     #: on it as `Special.feeds`, and never printed — a spark's months need
     #: numbers on a group's row whether or not the months show a subtotal
     feeds: dict = field(default_factory=dict)
+    #: the columns that a line for every number column passed over
+    passed: list = field(default_factory=list)
+    #: the frame last asked about, and what `_fit` made of its columns, so
+    #: that folding a group doesn't read them all again
+    _asked: tuple = field(default=(None, None), repr=False, compare=False)
+    #: None, or the columns of text that `fit` came by and hasn't read, for
+    #: a table too long to read while a window waits: they have no total
+    #: until somebody hands `take` what `read` made of them elsewhere
+    later: Optional[set] = field(default=None, repr=False, compare=False)
+
+    def fit(self, frame, column, how) -> tuple:
+        """`_fit` for a column of `frame`, worked out once."""
+        if self._asked[0] is not frame:
+            self._asked = frame, {}
+        known = self._asked[1]
+        if (column, how) not in known:
+            series = column_of(frame, column)
+            if self.later is not None and _kind_of(series) == "text" and (
+                    how in _NUMBER_AGGS or how in ("min", "max")):
+                self.later.add(column)
+                return None, ""
+            known[column, how] = _fit(series, how, column)
+        return known[column, how]
+
+    def read(self, frame) -> dict:
+        """What `fit` is asked for by a layout of `frame`, for `take`."""
+        asked = [(c, how) for c, (kind, how) in self.per_column.items()
+                 if kind == "agg"] + list(self.feeds.items())
+        return {(c, how): _fit(column_of(frame, c), how, c)
+                for c, how in asked}
+
+    def take(self, frame, read: dict) -> None:
+        """Go by `read` for `frame`, or read afresh by None and {}."""
+        self._asked = frame, read
 
     @property
     def has_total(self) -> bool:
@@ -371,6 +482,8 @@ def plan_from_rules(rules, frame) -> Plan:
             elif rule.total_agg or rule.total_text is not None:
                 targets = [c for c in names
                            if _kind_of(column_of(frame, c)) == "number"]
+                plan.passed = [c for c in names if c not in targets
+                               and rule.total_agg not in (None, "none")]
                 if not targets:
                     plan.notes.append(
                         f"“total {rule.total_agg}” found no number column "
@@ -383,8 +496,10 @@ def plan_from_rules(rules, frame) -> Plan:
                     plan.per_column[column] = ("text", rule.total_text)
                 elif rule.total_agg == "none":
                     plan.per_column.pop(column, None)
+                    plan.passed = [c for c in plan.passed if c != column]
                 elif rule.total_agg:
-                    plan.per_column[column] = ("agg", rule.total_agg)
+                    plan.per_column[column] = (
+                        "agg", canonical_agg(rule.total_agg))
     plan.group_by = grouped_by
     # a grouping column is written in the group's header; totalling it too
     # would put a number where its name goes
@@ -409,6 +524,46 @@ def plan_from_rules(rules, frame) -> Plan:
                     and _kind_of(column_of(frame, column)) == "number":
                 plan.feeds[column] = "sum"
     return plan
+
+
+def say_blanks(plan: Plan, frame, ctx, grand=None) -> None:
+    """Say which totals are blank because the amounts are text, and which are
+    of the dates in a column only, for a step to do once: the card and the
+    page only draw them."""
+    import pandas as pd
+
+    from .amounts import ByAlphabet, value_columns
+
+    groups = [pd.factorize(column_of(frame, c), use_na_sentinel=False)[0]
+              for c in plan.group_by] if plan.subtotal_place != "none" else []
+    #: the groupings that a total is shown for, () being the grand total
+    shown = [()] * plan.has_total + [
+        groups[:depth + 1] for depth in range(len(groups))]
+
+    known = grand or {}
+    for column, (kind, how) in plan.per_column.items():
+        if kind != "agg" or (how == known.get("agg")
+                             and column in (known.get("values") or {})):
+            continue
+        series, why = plan.fit(frame, column, how)
+        if isinstance(series, ByAlphabet):
+            right = [ok for keys in shown for ok in
+                     series.answers(_picked(how, frame.index, keys))[1]]
+            none = f"No total for '{column}'"
+            if any(right):
+                none = f"Not every total for '{column}' is shown"
+            why = "" if all(right) else f"{none}. {why}"
+        elif series is None and why:
+            why = f"No total for '{column}'. {why}"
+        if why:
+            ctx.lost(why)
+    passed = [c for c in plan.passed
+              if c not in plan.per_column and c not in plan.group_by]
+    if passed:
+        value_columns(frame.iloc[:, [at for at, c in enumerate(frame.columns)
+                                     if str(c) in passed]],
+                      ctx=SimpleNamespace(
+                          log=lambda line: ctx.log(f"totals — {line}")))
 
 
 # ---------------------------------------------------------------- layout
@@ -479,7 +634,8 @@ def _total_values(frame, plan: Plan, positions=None, grand=None) -> dict:
         elif kind == "text":
             out[column] = what
         else:
-            out[column] = aggregate(column_of(part, column), what)
+            series, _ = plan.fit(part, column, what)
+            out[column] = None if series is None else _reduced(series, what)
     return out
 
 
@@ -507,7 +663,7 @@ def build_layout(frame, plan: Plan, toggled=None, grand=None,
     bottom: list = []
     if plan.has_total:
         values = _total_values(frame, plan, grand=grand)
-        feeds = {column: aggregate(column_of(frame, column), how)
+        feeds = {column: _reduced(plan.fit(frame, column, how)[0], how)
                  for column, how in plan.feeds.items()}
         if plan.place in ("top", "both"):
             top.append(special(Special("total", label=plan.label,
@@ -552,13 +708,15 @@ def _grouped_entries(frame, plan, toggled, expand_all, special):
         if not subtotals:
             spark_reads.update({c: what for c, (kind, what)
                                 in plan.per_column.items() if kind == "agg"})
-        fed.append({column: _grouped(frame, keys, column, how)
+        fed.append({column: _grouped(frame, keys,
+                                     plan.fit(frame, column, how)[0], how)
                     for column, how in spark_reads.items()})
         if subtotals:
             for column, (kind, what) in plan.per_column.items():
                 per[column] = (("text", what) if kind == "text"
-                               else ("agg", _grouped(frame, keys, column,
-                                                     what)))
+                               else ("agg", _grouped(
+                                   frame, keys,
+                                   plan.fit(frame, column, what)[0], what)))
         sums.append(per)
 
     out: list = []

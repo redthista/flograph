@@ -25,8 +25,10 @@ from __future__ import annotations
 import math
 import re
 from datetime import datetime
-from decimal import ROUND_HALF_UP, Decimal
+from decimal import ROUND_HALF_UP, Context, Decimal
 from typing import Optional
+
+from .values import read_number
 
 KINDS = ("general", "number", "currency", "percent", "scientific", "date")
 NEGATIVES = ("minus", "red", "parens", "red_parens")
@@ -103,13 +105,11 @@ def _number(value) -> Optional[float]:
     if isinstance(value, bool) or value is None:
         return None
     if isinstance(value, (int, float)):
-        return float(value) if math.isfinite(value) else None
+        return value if math.isfinite(value) else None
     if isinstance(value, str):
-        try:
-            number = float(value.strip())
-        except ValueError:
-            return None
-        return number if math.isfinite(number) else None
+        number = read_number(value)
+        return (number if number is not None and math.isfinite(number)
+                else None)
     return None
 
 
@@ -118,7 +118,8 @@ def _rounded(number: float, decimals: int) -> Decimal:
     Python's own formatting rounds halves to even, so 1234.5 would read
     1234 at no decimals where Excel shows 1235."""
     quantum = Decimal(1).scaleb(-decimals)
-    return Decimal(repr(number)).quantize(quantum, rounding=ROUND_HALF_UP)
+    return Decimal(repr(number)).quantize(quantum, rounding=ROUND_HALF_UP,
+                                          context=Context(prec=400))
 
 
 def format_value_as(value, fmt) -> Optional[tuple[str, bool]]:
@@ -181,17 +182,14 @@ def parse_typed(text: str, fmt) -> str:
         elif raw.startswith(symbol):
             raw = raw[len(symbol):]
     raw = _SEPARATORS.sub("", raw)
-    try:
-        number = float(raw)
-    except ValueError:
-        return text
-    if not math.isfinite(number):
+    number = read_number(raw)
+    if number is None or not math.isfinite(number):
         return text
     if negative:
         number = -number
     if percent or (fmt["kind"] == "percent" and "%" in text):
         number /= 100
-    if number.is_integer() and "." not in raw and not percent:
+    if number % 1 == 0 and "." not in raw and not percent:
         return str(int(number))
     return repr(number)
 

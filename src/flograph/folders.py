@@ -85,6 +85,13 @@ def _file_matches(rel: str, name: str, pats: Sequence[str]) -> bool:
     return any(fnmatch.fnmatch(rel if "/" in pat else name, pat) for pat in pats)
 
 
+def _refused(error: OSError) -> None:
+    raise ValueError(
+        f"can't open the folder {error.filename!r}, so its files would be "
+        f"missing. Get access to it, or leave it out with 'Exclude folders'"
+    ) from error
+
+
 def _walk(folder: str, recursive: bool, skip_prefixes: tuple[str, ...],
           drop_dirs: Sequence[str]) -> Iterator[tuple[str, list[str]]]:
     """Yield `(folder relative to the root, file names in it)`.
@@ -96,7 +103,7 @@ def _walk(folder: str, recursive: bool, skip_prefixes: tuple[str, ...],
     if not recursive:
         yield ".", os.listdir(folder)
         return
-    for root, dirnames, filenames in os.walk(folder):
+    for root, dirnames, filenames in os.walk(folder, onerror=_refused):
         rel = os.path.relpath(root, folder).replace(os.sep, "/")
         dirnames[:] = sorted(
             name for name in dirnames
@@ -181,6 +188,29 @@ def relative_folder(path: str, folder: str) -> str:
         os.path.abspath(folder)).replace(os.sep, "/")
 
 
+def names(files: Sequence[str]) -> list[str]:
+    """What to call each file: its name, or its path below the folder they
+    all are in where two have the same name."""
+    short = [os.path.basename(path) for path in files]
+    if len(set(short)) == len(short):
+        return short
+    top = os.path.commonpath([os.path.dirname(path) for path in files])
+    return [os.path.relpath(path, top).replace(os.sep, "/") for path in files]
+
+
+def origins(files: Sequence[str], folder: str, add_folder: bool,
+            add_file: bool) -> dict[str, list[str]]:
+    """The columns that say where a row came from, one value for each file,
+    for `readers.stack` to put in front."""
+    out = {}
+    if add_folder:
+        out["source_folder"] = [relative_folder(path, folder)
+                                for path in files]
+    if add_file:
+        out["source_file"] = [os.path.basename(path) for path in files]
+    return out
+
+
 def require_files(files: Sequence[str], folder: str, extensions: Sequence[str],
                   filtered: bool, recursive: bool = False) -> None:
     """Fail with a message that says which of the two things went wrong."""
@@ -216,17 +246,34 @@ def read_files(ctx, files: Sequence[str], read_one: Callable[[str], Any],
     """
     from concurrent.futures import ThreadPoolExecutor
 
+    from .core import dates
+
+    def read(path):
+        try:
+            return read_one(path)
+        except (ImportError, MemoryError, RuntimeError):
+            raise               # about this computer, not about the file
+        except Exception as exc:
+            # "No columns to parse from file" doesn't say which of fifty.
+            said = f"{os.path.basename(path)}: {exc}"
+            exc.args = (said,)
+            if str(exc) == said:
+                raise
+            raise ValueError(said) from exc
+
     total = len(files)
     if workers <= 1:
         for index, path in enumerate(files):
             ctx.check_cancelled()
             ctx.progress(index / total)
             ctx.log(f"  {os.path.basename(path)} ({index + 1}/{total})")
-            yield path, read_one(path)
+            yield path, read(path)
         return
 
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        futures = [pool.submit(read_one, path) for path in files]
+    # Each thread reads dates in the order that this step does.
+    with ThreadPoolExecutor(max_workers=workers,
+                            initializer=dates.carry()) as pool:
+        futures = [pool.submit(read, path) for path in files]
         try:
             for index, (path, future) in enumerate(zip(files, futures)):
                 ctx.check_cancelled()
@@ -259,16 +306,16 @@ def cap_rows(frame, nrows: int):
 
 
 def stack(ctx, frames: list, files: Sequence[str]):
-    """Concatenate the per-file frames.
-
-    No row cap here — see cap_rows, which the callers apply per file as each
-    one arrives.
-    """
-    import pandas as pd
+    """The per-file frames on top of each other, lined up by heading. The
+    steps that read folders call `readers.stack`, which has more settings;
+    this is what a step made from one of them before that calls."""
+    from . import readers
 
     if not frames:
         raise ValueError(
             f"no rows read from the {len(files)} file(s) found")
-    table = pd.concat(frames, ignore_index=True)
+    called = (names(files) if len(files) == len(frames)
+              else [f"table {n}" for n in range(1, len(frames) + 1)])
+    table = readers.stack(ctx, frames, called)
     ctx.progress(1.0)
     return table

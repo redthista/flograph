@@ -29,11 +29,15 @@ into a report, and in a browser with the app closed.
 **Click a square** to filter — that place goes to **selected**, and
 **table** is your rows cut down to it. Colours and type come from a
 **Visual Style** node on the `style` input.
+
+A **Value** held as text is read if it is plain digits; one written £1,250
+or 12% needs Convert Types in front. A row with a value but no place is
+left out, and the step says so.
 """
 NODE = {
     "label": "Tile Map",
     "category": "Viz",
-    "version": "1.0",
+    "version": "1.1",
     "card": "webview",
     "interactive": True,
     "inputs": [("table", "dataframe"),
@@ -122,65 +126,111 @@ def _ramp_stops(name, tok):
     return ["#1e293b", "#64748b", "#e2e8f0"]
 
 
-def _totals(rows, place, value):
-    """Place totals in first-seen order, adding duplicate rows together."""
-    from flograph.core.svgplot import text_of, to_number
+def _named(ctx, table, *settings):
+    """The columns these settings name, "" for one left empty."""
+    from flograph.core.headings import find
 
+    names = [str(ctx.params.get(setting, "") or "") for setting in settings]
+    return [str(find(table, name)) if name.strip() else "" for name in names]
+
+
+def _texts(table, column):
+    """A column as the names drawn, "" where there is none."""
+    from flograph.core.conditions import shown_text
+    from flograph.core.headings import find
+    from flograph.core.svgplot import text_of
+
+    return shown_text(table[find(table, column)]).map(text_of)
+
+
+def _figures(ctx, table, column):
+    """A column as numbers, None where a cell is blank."""
+    from flograph.core.amounts import amounts, is_number, read
+    from flograph.core.headings import find
+    from flograph.core.svgplot import to_number
+
+    cells = amounts(table[find(table, column)], column, "chart", ctx,
+                    plain=True)
+    return [to_number(cell) for cell in
+            (read(cells) if is_number(cells) else cells)]
+
+
+def _totals(ctx, names, figures, place, value):
+    """Place totals in first-seen order, adding duplicate rows together."""
     totals: dict[str, float] = {}
-    for row in rows:
-        name = text_of(row.get(place))
-        if not name:
-            continue
-        if value:
-            number = to_number(row.get(value))
-            if number is None:
-                continue
-        else:
-            number = 1.0
-        totals[name] = totals.get(name, 0.0) + number
+    nameless = [number for name, number in zip(names, figures)
+                if number and not name]
+    if nameless:
+        ctx.lost(f"{len(nameless):,} of {len(names):,} rows have nothing in "
+                 f"'{place}' and are not drawn"
+                 + (f" ({sum(nameless):,g} of '{value}')" if value else "")
+                 + ". Missing Values can give them a name.")
+    for name, number in zip(names, figures):
+        if name and number is not None:
+            totals[name] = totals.get(name, 0.0) + number
     return totals
 
 
-def _pick_columns(rows, params):
+def _first_number(ctx, table, rows, taken):
+    """The first other column with a number in it, for a setting left empty.
+    The log names the ones that hold amounts as text."""
+    from flograph.core.amounts import value_columns
     from flograph.core.svgplot import to_number
 
-    columns = list(rows[0].keys()) if rows else []
-    place = str(params.get("region_column", "") or "").strip()
-    value = str(params.get("value_column", "") or "").strip()
-    for name, what in ((place, "Place"), (value, "Value")):
-        if name and name not in columns:
-            raise ValueError(f"no column called {name!r} for {what} — the "
-                             "table has: " + ", ".join(map(str, columns)))
+    others = table.loc[:, [str(c) not in taken for c in table.columns]]
+    found = next((c for c in map(str, others.columns)
+                  if any(to_number(row.get(c)) is not None for row in rows)),
+                 "")
+    value_columns(others.loc[:, [str(c) != found for c in others.columns]],
+                  ctx=ctx)
+    return found
+
+
+def _pick_columns(ctx, table, rows):
+    from flograph.core.svgplot import to_number
+
+    columns = list(dict.fromkeys(map(str, table.columns)))
+    place, value = _named(ctx, table, "region_column", "value_column")
+    if not rows:
+        return place, value
     if not place:
         place = next((c for c in columns
                       if any(to_number(row.get(c)) is None
                              and row.get(c) is not None for row in rows)),
                      columns[0] if columns else "")
-    if not value:
-        value = next((c for c in columns if c != place
-                      and any(to_number(row.get(c)) is not None
-                              for row in rows)), "")
     if not place:
         raise ValueError("a tile map needs a Place column — what each square "
                          "stands for")
-    return place, value
+    return place, value or _first_number(ctx, table, rows, {place})
 
 
 def run(ctx, table, style=None):
-    import pandas as pd
-
     from flograph.core import infographic, svgplot, tilegrid, visual_style
     from flograph.core.controls import selected_values
 
     params = ctx.params
     rows = infographic.rows_from_frame(table)
-    if not rows:
-        raise ValueError("nothing to draw — the table is empty")
-    place, value = _pick_columns(rows, params)
-
+    place, value = _pick_columns(ctx, table, rows)
     grid_name = str(params.get("grid", "UK regions") or "UK regions")
     cells = tilegrid.grid(grid_name, str(params.get("custom_grid", "") or ""))
-    totals = _totals(rows, place, value)
+    merged_style = visual_style.merge_styles(
+        style if visual_style.is_style(style) else None, None)
+    tok = visual_style.tokens(merged_style)
+    headings = {name: str(params.get(name, "") or "")
+                for name in ("title", "subtitle")}
+    if not rows:
+        ctx.log("no rows to draw")
+        return {"html": svgplot.chart_page(
+                    "<div class='note'>No rows to draw</div>", tok,
+                    **headings),
+                "table": table, "selected": [], "style": merged_style}
+
+    places = _texts(table, place)
+    # With no number to go by, every row that has something in it counts one.
+    figures = (_figures(ctx, table, value) if value else
+               [1.0 if filled else None
+                for filled in table.notna().any(axis=1)])
+    totals = _totals(ctx, places, figures, place, value)
 
     # Every name in the data placed on a square, and anything that could not
     # be placed said out loud. A silently missing region is the failure mode
@@ -197,15 +247,14 @@ def run(ctx, table, style=None):
         names.setdefault(code, name)
 
     if not onto:
-        raise ValueError(
+        from flograph.core.losses import mark, showing
+
+        raise showing(
             f"none of the places in {place!r} is on the {grid_name!r} grid — "
             + (f"nothing matched (first few: "
-               f"{', '.join(sorted(totals)[:4])})" if totals
+               f"{mark(', '.join(sorted(totals)[:4]))})" if totals
                else "there are no places in that column"))
 
-    merged_style = visual_style.merge_styles(
-        style if visual_style.is_style(style) else None, None)
-    tok = visual_style.tokens(merged_style)
     stops = _ramp_stops(str(params.get("ramp", "accent") or "accent"), tok)
     if params.get("reverse", False):
         stops = list(reversed(stops))
@@ -214,7 +263,7 @@ def run(ctx, table, style=None):
     mode = str(params.get("on_click", "select one") or "nothing")
     if mode == "nothing":
         picked = []
-    picked = [name for name in picked if name in totals]
+    picked = infographic.still_drawn(ctx, picked, totals)
     chosen = {tilegrid.lookup(name, cells, grid_name) for name in picked}
 
     low, high = svgplot.extent(onto.values())
@@ -284,7 +333,7 @@ def run(ctx, table, style=None):
         legend_html = svgplot.ramp_legend(
             stops, infographic.format_value(low, spec),
             infographic.format_value(high, spec),
-            value or "rows")
+            value.strip() or "rows")
 
     note = ""
     if stranded:
@@ -296,9 +345,7 @@ def run(ctx, table, style=None):
         note += (" — " if note else "") + f"{blank} square(s) with no data"
 
     html = svgplot.chart_page(
-        "".join(out), tok,
-        title=str(params.get("title", "") or ""),
-        subtitle=str(params.get("subtitle", "") or ""),
+        "".join(out), tok, **headings,
         legend_html=legend_html, note=note, mode=mode, picked=picked)
 
     ctx.log(f"{len(onto)} of {len(cells)} squares on the {grid_name} grid"
@@ -308,13 +355,10 @@ def run(ctx, table, style=None):
         ctx.log("not on the grid: " + ", ".join(sorted(stranded)))
 
     filtered = table
-    if picked and place in table.columns:
-        keep = table[place].astype(str).str.strip().isin(set(picked))
-        filtered = table[keep]
+    if picked:
+        filtered = table[places.isin(picked)]
         ctx.log(f"clicked {', '.join(picked)}: kept {len(filtered)} of "
                 f"{len(table)} rows")
-    elif picked:
-        filtered = pd.DataFrame(columns=table.columns)
 
     return {"html": html, "table": filtered, "selected": picked,
             "style": merged_style}

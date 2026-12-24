@@ -3,7 +3,7 @@ node batch. Happy path plus an error path for each, per the node contract."""
 import pandas as pd
 import pytest
 
-from flograph.core import compile_run
+from flograph.core import Graph, compile_run, serialization
 from tests.conftest import FakeContext
 
 
@@ -50,7 +50,7 @@ class TestDataQualityGate:
             }, table=self._t())
 
     def test_unknown_column(self, registry):
-        with pytest.raises(ValueError, match="not in the table"):
+        with pytest.raises(ValueError, match="No column called 'nope'"):
             run_node(registry, "flograph.transform.data_quality_gate",
                      {"rules": "nope not_null"}, table=self._t())
 
@@ -1572,3 +1572,29 @@ class TestDataikuAction:
         with pytest.raises(ValueError, match="no value"):
             run_node(registry, "flograph.connect.dataiku_action",
                      {**_CONN, "operation": "set variables", "var_key": "x"})
+
+
+# --------------------------------------------------------------------------
+# Run Flow
+# --------------------------------------------------------------------------
+def test_run_flow_says_what_a_step_in_the_child_left_out(registry, tmp_path):
+    graph = Graph()
+    step = graph.add_node(registry.instantiate("flograph.scripting.python_script"))
+    graph.set_code(step.id, '''
+NODE = {"label": "Read sales", "category": "Scripting", "version": "1.0",
+        "inputs": [], "outputs": [("result", "number")]}
+def run(ctx):
+    ctx.lost("1 of 3 rows was left out")
+    return {"result": 7}
+''')
+    output = graph.add_node(registry.instantiate("flograph.scripting.flow_output"))
+    graph.set_param(output.id, "name", "answer")
+    graph.connect(step.id, "result", output.id, "value")
+    serialization.save(graph, tmp_path / "child.flograph")
+    spec = registry.get("flograph.scripting.run_flow")
+    ctx = FakeContext(params={**spec.default_params(), "output": "answer",
+                              "project": str(tmp_path / "child.flograph")})
+    assert compile_run(spec.source, "run-flow")(ctx) == {"value": 7}
+    [line] = ctx.losses
+    assert line.startswith("In child.flograph, ")
+    assert line.endswith(": 1 of 3 rows was left out")

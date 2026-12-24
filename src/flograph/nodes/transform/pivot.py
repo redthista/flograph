@@ -14,8 +14,16 @@ better across months; *values only* drops the value name
 Power-Query-style (`Jan`) and dedupes collisions with ` (2)`, ` (3)`.
 **Name separator** joins the parts, so ` / ` gives `revenue / Jan`.
 
+Only the combinations that occur in the table make a row or a column, and
+rows with a blank label keep a row or a column of their own.
+
 **Empty cells** have no rows behind them and come back blank; put `0`
 there to fill them, which is what a sum or count usually wants.
+
+Amounts held as text are not added up. The step stops, and offers to put
+Convert Types in front. With **Value columns** empty they are left out, and
+the log names them. A table with one row to each cell and no totals takes
+text as it is.
 
 **Grand totals** adds a total row and/or column under **Total label**,
 aggregated from the underlying rows with the same aggregation — a mean
@@ -32,7 +40,7 @@ downstream to put it back, since the pivot is what invented the columns.
 NODE = {
     "label": "Pivot",
     "category": "Transform",
-    "version": "1.3",
+    "version": "1.4",
     "inputs": [("table", "dataframe")],
     "outputs": [("pivoted", "dataframe")],
 }
@@ -81,33 +89,27 @@ def _fill_scalar(raw):
 
 
 def run(ctx, table):
-    def cols(name, required):
-        raw = ctx.params[name].strip()
-        if not raw:
-            if required:
-                raise ValueError(f"no {name} columns listed")
-            return None
-        listed = [c.strip() for c in raw.split(",") if c.strip()]
-        missing = [c for c in listed if c not in table.columns]
-        if missing:
-            raise ValueError(f"columns not in table: {missing}")
-        return listed
-
-    index = cols("index", required=True)
-    columns = cols("columns", required=True)
-    values = cols("values", required=False)
+    from flograph.core.headings import find_all
     from flograph.core.matrix import pivot
+
+    index, columns, values = (find_all(table, ctx.params[name], ctx)
+                              for name in ("index", "columns", "values"))
+    if not index:
+        raise ValueError("no index columns listed — set 'Group by (rows)'")
+    if not columns:
+        raise ValueError("no pivot columns listed — set 'Pivot column(s)'")
 
     # `.get`, not `[]`: a project saved before the node grew a param keeps
     # working by taking the new default like everything else.
     params = ctx.params
-    pivoted = pivot(table, index, columns, values,
+    pivoted = pivot(table, index, columns, values or None,
                     params.get("agg") or "sum",
                     params.get("order") or "as they appear",
                     headers=params.get("headers") or "value first",
                     separator=params.get("separator", "_"),
                     fill=_fill_scalar(params.get("fill")),
                     totals=params.get("totals") or "off",
-                    total_label=(params.get("total_label") or "Total"))
+                    total_label=(params.get("total_label") or "Total"),
+                    ctx=ctx)
     ctx.log(f"{len(table)} rows -> {len(pivoted)} x {len(pivoted.columns)}")
     return pivoted

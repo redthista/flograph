@@ -16,13 +16,16 @@ from** (0.8 = 80% of the target) and green once the target is reached — or,
 with Higher is better off, green while under budget, amber past Amber from,
 red over.
 
+Plain digits held as text are read. An amount with marks in it, £1,234.50 or
+12%, stops the step: put a **Convert Types** in front to make it a number.
+
 **delta** (value − comparison) and **pct** (the change as a ratio for
 *change*, the share of the target for *progress*) go on downstream.
 """
 NODE = {
     "label": "Goal Card",
     "category": "Viz",
-    "version": "1.1",
+    "version": "1.2",
     "card": "webview",
     "inputs": [("value", "any"),
                ("comparison", "any", {"optional": True}),
@@ -57,16 +60,26 @@ PARAMS = [
 def run(ctx, value, comparison=None, style=None):
     from flograph.core import status_cards as sc
     from flograph.core.infographic import format_value
+    from flograph.core.losses import mark, showing
     from flograph.core.svgplot import escape
 
+    def number_in(port, given):
+        try:
+            return sc.to_float(given)
+        except ValueError as exc:
+            if getattr(exc, "fix", None):   # which of the two inputs
+                exc.fix["port"] = port
+            raise
+
     p = ctx.params
-    number = sc.to_float(value)
+    number = number_in("value", value)
     if number is None:
-        raise ValueError(f"'value' isn't a number: {value!r}")
+        raise showing(f"'value' isn't a number: {mark(repr(value))}")
     if comparison is not None:
-        other = sc.to_float(comparison)
+        other = number_in("comparison", comparison)
         if other is None:
-            raise ValueError(f"'comparison' isn't a number: {comparison!r}")
+            raise showing(f"'comparison' isn't a number: "
+                          f"{mark(repr(comparison))}")
     else:
         other = sc.to_float(p["target"])
     better_up = bool(p["higher_is_better"])

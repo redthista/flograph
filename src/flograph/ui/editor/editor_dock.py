@@ -16,6 +16,7 @@ from PySide6.QtWidgets import (
 
 from flograph.core import Graph, NodeRegistry, NodeScriptError, parse_spec
 from flograph.engine import NodeError
+from flograph.secrets import typed, values
 
 from ..ai_settings_dialog import load_llm_config
 from ..commands import ResetCodeCommand, SetCodeCommand
@@ -408,7 +409,8 @@ class EditorPanel(QWidget):
         self._show_message("Asking the AI…")
         self.ai.request_suggestion(
             self._ai_request_id, self.editor.toPlainText(),
-            instruction, node.type_id, load_llm_config())
+            instruction, node.type_id, load_llm_config(),
+            values(self._graph) | typed(self._graph))
 
     def _on_ai_succeeded(self, request_id: int, code: str) -> None:
         self._ask_ai_btn.setEnabled(True)

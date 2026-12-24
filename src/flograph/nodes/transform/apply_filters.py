@@ -6,7 +6,8 @@ into "filters": every filter the panel applied — Region is North, Price
 between 20 and 70, Ordered in the last 30 days — is applied here too. From
 a Slicer it is exactly the slicer's ticks: the same values, the same tree
 of columns (ticking a region keeps all its stores), "(blank)" for an empty
-cell. Nothing ticked filters nothing.
+cell. Nothing ticked filters nothing. In a column of numbers or dates a tick
+is matched by value, so the 2026 of one table finds the 2026.0 of another.
 
 Columns are matched by name. Where this table calls a column something else,
 say so in "Column names", one per line, panel's (or slicer's) column
@@ -22,7 +23,7 @@ filtering less than the panel did would be wrong.
 NODE = {
     "label": "Apply Filters",
     "category": "Transform",
-    "version": "1.1",
+    "version": "1.2",
     "inputs": [("table", "dataframe"),
                ("filters", "any",
                 {"suggest": ["flograph.input.input_panel",
@@ -35,6 +36,12 @@ PARAMS = [
     {"name": "missing", "type": "choice", "label": "Missing column",
      "options": ["skip", "fail"], "default": "skip"},
 ]
+
+
+def _in(table, name):
+    from flograph.core.headings import reads
+
+    return reads(name) in map(reads, table.columns)
 
 
 def run(ctx, table, filters):
@@ -60,7 +67,7 @@ def run(ctx, table, filters):
     for flt in filters:
         ctx.check_cancelled()
         columns = [mapping.get(c, c) for c in filter_columns(flt)]
-        absent = [c for c in columns if c not in rows.columns]
+        absent = [c for c in columns if not _in(table, c)]
         if absent:
             message = (f"no column {absent[0]!r} for the {flt['field']!r} "
                        f"filter")
@@ -68,7 +75,12 @@ def run(ctx, table, filters):
                 raise KeyError(message)
             ctx.log(f"skipped: {message}")
             continue
-        rows = apply_filter(rows, flt, columns[0], columns)
+        try:
+            rows = apply_filter(rows, flt, columns[0], columns, ctx)
+        except ValueError as exc:
+            if getattr(exc, "fix", None):
+                exc.fix["port"] = "table"
+            raise
         ctx.log(f"{' > '.join(columns)} {flt['op']} {flt['value']!r}")
     ctx.log(f"{len(rows):,} of {len(table):,} rows pass")
     return {"filtered": rows}

@@ -953,6 +953,9 @@ def _coerce(text: str) -> Any:
     low = t.lower()
     if low in ("true", "false"):
         return low == "true"
+    # 007 is a code, and nan and inf are words
+    if re.match(r"[+-]?0\d", t) or not any(ch.isdigit() for ch in t):
+        return t
     try:
         return int(t)
     except ValueError:
@@ -961,6 +964,16 @@ def _coerce(text: str) -> Any:
         return float(t)
     except ValueError:
         return t
+
+
+def _typed(text: str) -> Any:
+    """What a cell is compared with. 1.10, 1E5 and +44 stay as they were
+    typed: in a column of codes they aren't 1.1, 100000 and 44."""
+    from .conditions import shown
+
+    value = _coerce(text)
+    return value if isinstance(value, bool) or shown(value) == text.strip() \
+        else text.strip()
 
 
 def _unquote(name: str) -> str:
@@ -1200,16 +1213,41 @@ def parse_op_value(text: str) -> tuple:
             if canon in ("top", "bottom"):
                 return (canon, _rank_count(rest))
             if canon == "between":
-                parts = rest.replace("..", " ").split()
-                if len(parts) != 2:
-                    raise ValueError(f"'between' needs two values, got {rest!r}")
-                return ("between", [_coerce(parts[0]), _coerce(parts[1])])
+                return ("between", _two_ends(rest))
             return (canon, rest)
-    for op in ("!=", ">=", "<=", "=", ">", "<"):
+    for op in ("!=", "<>", ">=", "<=", "==", "=", ">", "<"):
         if raw.startswith(op):
-            return (op, _coerce(raw[len(op):]))
+            return ({"<>": "!=", "==": "="}.get(op, op),
+                    _one_value(op, raw[len(op):]))
     # a bare value means equals
-    return ("=", _coerce(raw))
+    return ("=", _typed(raw))
+
+
+def _two_ends(rest: str) -> list:
+    """The values of `between 10 20`, `between 10..20`, `between 10 and 20`."""
+    parts = [p for p in rest.replace("..", " ").split() if p.lower() != "and"]
+    if len(parts) != 2:
+        raise ValueError(f"'between' needs two values, got {rest!r}")
+    return [_typed(p) for p in parts]
+
+
+#: A second test behind `and` / `or`, as `and < 80`.
+_SECOND_TEST = re.compile(
+    r"\s(?:and|or)\s+(?:[<>=]|!=|(?:contains|starts with|ends with|matches|"
+    r"between|is empty|is not empty)\b)", re.IGNORECASE)
+
+
+def _one_value(op: str, text: str) -> Any:
+    """What a rule compares with. `Tom and Jerry` is a value, `50 and < 80`
+    is a second test, which a rule has no room for."""
+    if not _is_quoted(text) and _SECOND_TEST.search(text):
+        raise ValueError(f"a rule makes one test, and "
+                         f"{(op + ' ' + text.strip())!r} is two. {_USE_IF}")
+    return _typed(text)
+
+
+_USE_IF = ("Put both in a Conditional Column step, then colour by the column "
+           "it makes: amount if big = yes => bg red")
 
 
 #: How "auto colour" may be spelled. Both spellings of the colour, and
@@ -2214,14 +2252,17 @@ def _split_condition(cond: str) -> tuple:
             if canon in ("top", "bottom"):
                 return (canon, _rank_count(rest), column)
             if canon == "between":
-                parts = rest.replace("..", " ").split()
-                return ("between", [_coerce(parts[0]), _coerce(parts[1])]
-                        if len(parts) == 2 else rest, column)
+                return ("between", _two_ends(rest), column)
             return (canon, rest, column)
     for op in ("!=", ">=", "<=", "=", ">", "<"):
         idx = cond.find(op)
         if idx > 0:
-            return (op, _coerce(cond[idx + len(op):]), cond[:idx].strip())
+            column, value = cond[:idx], cond[idx + len(op):]
+            if op == ">" and column.endswith("<"):          # <>
+                op, column = "!=", column[:-1]
+            elif op == "=" and value.startswith("="):       # ==
+                value = value[1:]
+            return (op, _one_value(op, value), column.strip())
     raise ValueError(f"no operator in condition {cond!r}")
 
 
@@ -2899,6 +2940,61 @@ def style_report(style_obj: Any, df=None) -> list[str]:
                        if not any(fnmatch.fnmatchcase(k, p) for k in known))
         if empty:
             messages.append("pattern(s) matched no column: " + ", ".join(empty))
+        messages.extend(_untested(rules, df))
+    return messages
+
+
+def _undrawn(rule, name, cells) -> str:
+    """What a scale, bars or icons find no number in: £1,200 as text."""
+    import pandas as pd
+
+    left = cells[pd.to_numeric(cells, errors="coerce").isna()]
+    if left.empty:
+        return ""
+    some = "" if len(left) == len(cells) else \
+        f"{len(left):,} of {len(cells):,} cells in "
+    return (f"“{rule_summary(rule)}” draws nothing for {some}{name!r}: text, "
+            f"not numbers, such as {str(left.iloc[0])[:40]!r}. Convert Types "
+            f"makes numbers of amounts")
+
+
+def _untested(rules, df) -> list[str]:
+    """What is wrong with the tests of highlight rules, which the table can
+    only show by colouring nothing: `amount > big` on a column of numbers.
+    And which columns a scale, bars or icons can't measure."""
+    from types import SimpleNamespace
+
+    from .headings import find, reads
+
+    messages = []
+    known = set(map(reads, df.columns))
+    for rule in rules:
+        drawn = rule.mode in ("color_scale", "data_bar", "icons")
+        if not drawn and (rule.mode != "highlight" or rule.op in (
+                "empty", "notempty", "top", "bottom")):
+            continue
+        for name in [rule.source] if rule.source else rule.columns:
+            if _is_glob(name) or reads(name) not in known:
+                continue
+            try:
+                cells = df[find(df, name)].dropna().iloc[:50_000]
+                if drawn:
+                    messages += filter(None, [_undrawn(rule, name, cells)])
+                    continue
+                _tester(cells, rule.op, rule.value, name, SimpleNamespace(
+                    log=lambda said: messages.append(
+                        f"“{rule_summary(rule)}”: {said}")))
+            except Exception as exc:
+                messages.append(f"“{rule_summary(rule)}” colours nothing: "
+                                f"{exc}")
+                continue
+            if (rule.op in ("=", "!=") and isinstance(rule.value, str)
+                    and re.search(r"\s(and|or)\s", rule.value)
+                    and not _is_quoted(rule.value)
+                    and not cells.astype(str).eq(rule.value).any()):
+                messages.append(f"“{rule_summary(rule)}”: no cell says "
+                                f"{rule.value!r}. If that is two tests: "
+                                f"{_USE_IF[0].lower()}{_USE_IF[1:]}")
     return messages
 
 
@@ -2972,73 +3068,119 @@ def _is_missing(value: Any) -> bool:
         return False
 
 
-def _condition_mask(series, op: str, value: Any, whole=None):
-    """Which cells of `series` meet `op value`. `whole` is the entire
-    column when `series` is a slice of it — only `top` / `bottom` read it."""
+def _condition_mask(series, op: str, value: Any, whole=None, memo=None):
+    """Which cells of `series` meet `op value`: True or False, never missing.
+    `whole` is the entire column when `series` is a slice of it, so that a
+    slice is read as the whole would be. `memo` is a dict kept for this one
+    test of that column, so that it is worked out once for all its slices.
+    What can't be tested passes nothing, and `style_report` says why."""
     import pandas as pd
 
-    if op == "empty":
-        return series.isna() | (series.astype("string").str.strip() == "")
-    if op == "notempty":
-        return ~(series.isna() | (series.astype("string").str.strip() == ""))
-    if op in ("contains", "starts", "ends", "matches"):
-        text = series.astype("string")
-        if op == "contains":
-            return text.str.contains(str(value), regex=False, na=False)
-        if op == "starts":
-            return text.str.startswith(str(value), na=False)
-        if op == "ends":
-            return text.str.endswith(str(value), na=False)
-        return text.str.match(str(value), na=False)
+    memo = {} if memo is None else memo
+    if "test" not in memo:
+        try:
+            memo["test"] = _tester(series if whole is None else whole, op,
+                                   value)
+        except Exception:
+            memo["test"] = None
+    test = memo["test"]
+    return pd.Series(False, index=series.index) if test is None \
+        else test(series)
 
-    if op == "between" and isinstance(value, (list, tuple)) and len(value) == 2:
-        num = pd.to_numeric(series, errors="coerce")
-        lo, hi = sorted(float(v) for v in value)
-        return num.between(lo, hi)
+
+def _tester(whole, op: str, value: Any, name: str = "", ctx=None):
+    """The test `op value` for cells of the column `whole`, as a function of
+    a slice of it. Raises where the two can't be compared. `ctx` is told
+    where it doesn't go by what the cells stand for."""
+    import numpy as np
+    import pandas as pd
+
+    from .conditions import by_itself, distinct, mask, shown_text
 
     if op in ("top", "bottom"):
-        # A cutoff, not a rank: measured over `whole` — the entire column
-        # when `series` is only the block of rows being painted — so the
-        # best five are the table's best five, and a block compares its own
-        # cells against it. A tie with the fifth is in too, as in Excel.
-        num = pd.to_numeric(series, errors="coerce")
-        ref = pd.to_numeric(series if whole is None else whole,
-                            errors="coerce").dropna()
-        if isinstance(value, str) and value.endswith("%"):
-            count = math.ceil(len(ref) * float(value[:-1]) / 100.0)
-        else:
-            count = int(value)
-        if count <= 0 or ref.empty:
-            return pd.Series(False, index=series.index)
-        if op == "top":
-            return (num >= ref.nlargest(count).iloc[-1]).fillna(False)
-        return (num <= ref.nsmallest(count).iloc[-1]).fillna(False)
+        return _among(whole, op, value)
 
-    target = value
-    if isinstance(target, (int, float)) and not isinstance(target, bool):
-        s = pd.to_numeric(series, errors="coerce")
+    text = str(value)
+    pattern = op in ("=", "!=") and not _is_quoted(text) and _is_glob(text)
+
+    def passes(cells):
+        def test(op, value):
+            quoted = op not in ("contains", "starts", "ends", "matches") \
+                and _is_quoted(value)
+            return mask(cells, {"empty": "is empty",
+                                "notempty": "is not empty"}.get(op, op),
+                        _unquote(value) if quoted else value, quoted=quoted,
+                        case=not isinstance(value, bool), column=name,
+                        ctx=ctx, rules=True)
+        if pattern:         # `status = late*`, with [ab] as well
+            hits = shown_text(cells).str.match(fnmatch.translate(text)) \
+                .fillna(False).astype(bool)
+            return hits if op == "=" else ~hits
+        if op == "between":         # its ends either way round
+            low, high = value
+            return (test(">=", low) & test("<=", high)
+                    | test(">=", high) & test("<=", low))
+        return test(op, value)
+
+    alone = by_itself(op, value)
+    if whole.dtype.kind in "iufbmM" or (
+            isinstance(whole.dtype, pd.StringDtype) and alone):
+        # raises now if it ever does
+        passes(whole.dropna().iloc[:1 if alone and ctx is None else None])
+        return passes
+
+    # The whole column is asked, each different text once.
+    kinds = whole.iloc[np.unique(distinct(whole)[0], return_index=True)[1]]
+    truth = whole.dtype == object and any(
+        isinstance(cell, (bool, np.bool_)) for cell in kinds)
+
+    def keys(cells):                        # TRUE is not the 1 beside it
+        return [(cell, isinstance(cell, (bool, np.bool_)))
+                for cell in cells.tolist()] if truth else cells.tolist()
+
+    try:
+        set(keys(kinds))
+    except TypeError:                       # a list in a cell
+        return passes
+    hits = passes(kinds)
+    missing = bool(hits[kinds.isna()].any())
+    good = set(keys(kinds[hits & kinds.notna()]))
+    return lambda cells: pd.Series(
+        [missing if gone else key in good
+         for key, gone in zip(keys(cells), cells.isna())],
+        index=cells.index, dtype=bool)
+
+
+def _among(whole, op: str, count: Any):
+    """The test for `top N` and `bottom N`. A cutoff, not a rank: measured
+    over the whole column, so the best five are the table's best five and a
+    slice compares its own cells against it. A tie with the fifth is in too,
+    as in Excel."""
+    import pandas as pd
+
+    from .amounts import look, read
+
+    figures = whole.dropna()
+    numbers = pd.to_numeric(figures, errors="coerce")
+    seen = look(figures) if numbers.isna().any() else None
+    if seen is not None and seen.marks is not None and seen.other is None:
+        def number(cells):              # £1,500, if it reads one way only
+            return read(cells, seen.marks)
     else:
-        s = series.astype("string")
-        target = str(value)
-        if op in ("=", "!=") and (_is_quoted(target) or _is_glob(target)):
-            # `status = late*` is a pattern, `status = "10*"` is the text —
-            # the rest of the ops are left alone, because `contains` and
-            # `matches` are their own kinds of partial match already
-            hit = _pattern_mask(s, target)
-            return hit if op == "=" else ~hit
-    return {
-        "=": s == target, "!=": s != target,
-        "<": s < target, "<=": s <= target,
-        ">": s > target, ">=": s >= target,
-    }.get(op, pd.Series(False, index=series.index))
-
-
-def _pattern_mask(text, written: str):
-    """`value_matches` over a whole column of text at once. A cell with
-    nothing in it matches nothing, which is what `empty` is for."""
-    if _is_quoted(written):
-        return (text == _unquote(written)).fillna(False).astype(bool)
-    return text.str.match(fnmatch.translate(written), na=False)
+        def number(cells):
+            return pd.to_numeric(cells, errors="coerce")
+    figures = number(figures).dropna()
+    if isinstance(count, str) and count.endswith("%"):
+        count = math.ceil(len(figures) * float(count[:-1]) / 100.0)
+    count = int(count)
+    if count <= 0 or figures.empty:
+        return lambda cells: pd.Series(False, index=cells.index)
+    if op == "top":
+        cutoff = figures.nlargest(count).iloc[-1]
+        return lambda cells: (number(cells) >= cutoff).fillna(False) \
+            .astype(bool)
+    cutoff = figures.nsmallest(count).iloc[-1]
+    return lambda cells: (number(cells) <= cutoff).fillna(False).astype(bool)
 
 
 def _format_value(value: Any, spec: str) -> Optional[str]:
@@ -3186,19 +3328,25 @@ def evaluate_column(series, rules, stats: ColumnStats, frame=None,
         drawn column, unless a ``by`` / ``if`` clause named another one;
         measured over `rule.pool` together when it names columns."""
         pooled = _measured(rule, "pool", lambda: _pooled_stats(rule, whole))
-        if (rule.source and frame is not None
-                and rule.source in getattr(frame, "columns", [])):
-            other = frame[rule.source]
+        source = _label(frame, rule.source)
+        if source is not None:
+            other = frame[source]
             if pooled is not None:
                 return other, pooled
             return other, _measured(rule, "by", lambda: column_stats(
-                whole[rule.source]
-                if rule.source in getattr(whole, "columns", []) else other))
+                whole[source]
+                if source in getattr(whole, "columns", []) else other))
         return series, pooled or stats
+
+    def _source_cells(rule):
+        """The cells of the other column a rule reads, None without one."""
+        source = _label(frame, rule.source)
+        return None if source is None else list(frame[source])
 
     def _whole_column(source):
         """The whole of the column `values` / `frame[source]` come from."""
-        name = source or getattr(series, "name", None)
+        name = _label(whole, source) if source \
+            else getattr(series, "name", None)
         if name is not None and name in getattr(whole, "columns", []):
             column = whole[name]
             if getattr(column, "ndim", 1) == 1:
@@ -3249,12 +3397,12 @@ def evaluate_column(series, rules, stats: ColumnStats, frame=None,
 
         elif rule.mode == "highlight" and rule.scope == "cell":
             decide, _ = _decide(rule)
-            try:
-                mask = _condition_mask(
-                    decide, rule.op, rule.value,
-                    _whole_of(whole, getattr(decide, "name", None)))
-            except Exception:
-                mask = pd.Series(False, index=decide.index)
+            name = getattr(decide, "name", None)
+            entire = _whole_of(whole, name)
+            mask = _condition_mask(
+                decide, rule.op, rule.value, entire,
+                None if entire is None
+                else memo.setdefault((id(rule), "test", name), {}))
             style = _highlight_style(rule)
             if rule.row_height:
                 style.row_height = rule.row_height
@@ -3292,11 +3440,8 @@ def evaluate_column(series, rules, stats: ColumnStats, frame=None,
                 # no source named = this column decides its own; the only
                 # spelling that means anything under a pattern
                 src = values
-            elif (frame is not None
-                    and rule.source in getattr(frame, "columns", [])):
-                src = list(frame[rule.source])
             else:
-                src = None
+                src = _source_cells(rule)
             mapping = rule.mapping or {}
             if src is not None:
                 for i, v in enumerate(src):
@@ -3349,11 +3494,8 @@ def evaluate_column(series, rules, stats: ColumnStats, frame=None,
             # column's drawn beside this one's like an icon
             if not rule.source:
                 pictures = values
-            elif (frame is not None
-                    and rule.source in getattr(frame, "columns", [])):
-                pictures = list(frame[rule.source])
             else:
-                pictures = None
+                pictures = _source_cells(rule)
             where = _picture_place(rule)
             for i, v in enumerate(pictures or ()):
                 uri = _images.picture_uri(v)
@@ -3374,10 +3516,7 @@ def evaluate_column(series, rules, stats: ColumnStats, frame=None,
         elif rule.mode == "tooltip":
             # the note is a whole other column's value, so there is nothing
             # to compute per cell — read it across and hand it over
-            notes = (list(frame[rule.source])
-                     if (frame is not None and rule.source
-                         and rule.source in getattr(frame, "columns", []))
-                     else None)
+            notes = _source_cells(rule)
             if notes is not None:
                 for i, note in enumerate(notes):
                     if _is_missing(note) or not str(note).strip():
@@ -3432,11 +3571,8 @@ def evaluate_column(series, rules, stats: ColumnStats, frame=None,
             # anything under a pattern
             if not rule.source:
                 src = values
-            elif (frame is not None
-                    and rule.source in getattr(frame, "columns", [])):
-                src = list(frame[rule.source])
             else:
-                src = None
+                src = _source_cells(rule)
             if src is not None:
                 # handed out over the whole column: the wheel is sorted by
                 # value, so a slice would hand the same value another colour
@@ -3655,6 +3791,17 @@ def spark_projection(frame, rules) -> tuple:
     return shown, out, _dedup(hidden)
 
 
+def _label(frame, name):
+    """The column of `frame` that a rule's `name` stands for, or None. As it
+    is spelled, else as it reads: 2025 may be held as a number."""
+    columns = getattr(frame, "columns", ())
+    if not name or name in columns:
+        return name or None
+    from .headings import reads
+
+    return next((c for c in columns if reads(c) == reads(name)), None)
+
+
 def _whole_of(pool_frame, name):
     """Column `name` of the whole table, when there is one to read."""
     if pool_frame is None or name is None:
@@ -3665,12 +3812,12 @@ def _whole_of(pool_frame, name):
     return column if getattr(column, "ndim", 1) == 1 else None
 
 
-def evaluate_rows(df, row_rules, pool_frame=None) -> list:
+def evaluate_rows(df, row_rules, pool_frame=None,
+                  memo: "dict | None" = None) -> list:
     """One ``CellStyle | None`` per row position of `df`. `pool_frame` is
-    the whole table when `df` is only some of its rows, as for
-    `evaluate_column`."""
-    import pandas as pd
-
+    the whole table when `df` is only some of its rows, and `memo` keeps
+    what is measured on it, as for `evaluate_column`."""
+    memo = {} if memo is None else memo
     n = len(df)
     acc: list = [None] * n
     names = list(df.columns)
@@ -3679,17 +3826,20 @@ def evaluate_rows(df, row_rules, pool_frame=None) -> list:
         # otherwise the condition is tested on the rule's own column(s),
         # which may be a glob.
         if rule.source:
-            col = rule.source if rule.source in df.columns else None
+            col = _label(df, rule.source)
         else:
             patterns = rule.columns or names
             col = next((c for c in names if column_matches(patterns, c)), None)
         if col is None:
             continue
-        try:
-            mask = _condition_mask(df[col], rule.op, rule.value,
-                                   _whole_of(pool_frame, col))
-        except Exception:
+        cells = df[col]
+        if getattr(cells, "ndim", 1) != 1:          # a heading on two columns
             continue
+        entire = _whole_of(pool_frame, col)
+        mask = _condition_mask(
+            cells, rule.op, rule.value, entire,
+            None if entire is None
+            else memo.setdefault((id(rule), "test", col), {}))
         style = CellStyle(bg=rule.bg,
                           fg=rule.fg or (readable_fg(rule.bg) if rule.bg else None),
                           bold=rule.bold, hide_value=rule.hide_value,

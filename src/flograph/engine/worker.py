@@ -21,6 +21,7 @@ from typing import Any, Callable, Mapping, Optional
 from PySide6.QtCore import QObject, QRunnable, Signal
 
 from flograph.core.datatypes import validate_value
+from flograph.core.losses import Lost
 from flograph.core.ports import PortSpec
 from flograph.core.script import NodeScriptError, compile_run
 from flograph.sources import Reading
@@ -231,6 +232,7 @@ class NodeRunnable(QRunnable):
         signals: WorkerSignals,
         variables: Optional[Mapping[str, Any]] = None,
         reading: Optional[Reading] = None,
+        lost: Optional[Lost] = None,
     ) -> None:
         super().__init__()
         self.node_id = node_id
@@ -244,6 +246,8 @@ class NodeRunnable(QRunnable):
         # What this run reads from disk, filled in here and picked up by the
         # engine once `finished` lands: the two never touch it at once.
         self.reading = reading if reading is not None else Reading([])
+        # The same for what the step says its result leaves out (ctx.lost).
+        self.lost = lost if lost is not None else Lost()
 
     def run(self) -> None:  # executes on a pool thread
         node_id = self.node_id
@@ -259,6 +263,7 @@ class NodeRunnable(QRunnable):
                 token=self.token,
                 log=self.signals.logged.emit,
                 progress=self.signals.progressed.emit,
+                lost=self.lost,
             )
             guard_tables()
             _load_excel_library(self.source)
@@ -280,7 +285,8 @@ class NodeRunnable(QRunnable):
                 exc_type="NodeScriptError", formatted_tb=str(exc), script_line=None,
             ))
         except BaseException as exc:
-            self.signals.failed.emit(node_id, build_node_error(node_id, self.source, exc))
+            self.signals.failed.emit(node_id, build_node_error(
+                node_id, self.source, exc, self.inputs))
         finally:
             # Order matters: the buffered partial lines are flushed while this
             # thread still owns its sinks, or the last line of a node that did

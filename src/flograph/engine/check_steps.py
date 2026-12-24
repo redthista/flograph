@@ -17,6 +17,8 @@ from __future__ import annotations
 import functools
 import re
 import unicodedata
+from pathlib import PurePath
+from types import MappingProxyType
 from typing import Any, Collection, Mapping, Optional
 
 from flograph import dated, sources
@@ -75,14 +77,17 @@ _WRITES = (_ids("automation", "draft_emails file_operations notify "
 _ASKS = (_ids("ai", "llm_classify llm_enrich llm_extract")
          | _ids("connect", "dataiku_source duckdb_query http_request "
                 "rest_paginate sql_query"))
-# Even one whose file is as it was: that takes knowing that it is, and a
-# query typed into Read SQLite can delete rows.
+#: These only read files, and may read them again if `engine.check` knows
+#: that they are the ones the saved result is from: see `files_of`.
+_READS_AGAIN = _ids("io", "read_csv read_csv_dict read_csv_folder read_excel "
+                    "read_excel_folder read_file read_html read_json "
+                    "read_parquet read_parquet_folder")
+# The others not, even then. A query typed into Read SQLite can delete rows.
 _READS = (_ids("automation", "wait_for_file")
           | _ids("input", "file_pick")
-          | _ids("io", "list_files read_csv read_csv_dict read_csv_folder "
-                 "read_excel read_excel_folder read_file read_html read_json "
-                 "read_parquet read_parquet_folder read_pdf read_pdf_folder "
-                 "read_sqlite upload_managed_file"))
+          | _READS_AGAIN
+          | _ids("io", "list_files read_pdf read_pdf_folder read_sqlite "
+                 "upload_managed_file"))
 _WEB_LIBRARY = _ids("viz", "calendar_heatmap circle_pack mermaid "
                     "network_graph sankey_flow")
 #: The empty ones are there to have code typed into them.
@@ -163,7 +168,7 @@ _SENDS = re.compile(
     """, re.VERBOSE)
 
 
-def _is_own_code(node, params: Mapping[str, Any]) -> bool:
+def is_own_code(node, params: Mapping[str, Any]) -> bool:
     """Whether this step runs code that did not come with flograph, or was
     typed into it."""
     return (node.forked or not node.type_id.startswith("flograph.")
@@ -231,7 +236,7 @@ def left_out(node, params: Mapping[str, Any], wired: Collection[str] = (),
     kind = node.type_id
     if node.spec.broken:
         return "unreadable", "can't be loaded here"
-    if _is_own_code(node, params):
+    if is_own_code(node, params):
         return "own-code", OWN_CODE
     if kind == RUN_FLOW:
         child = str(params.get("project") or "").strip()
@@ -272,6 +277,54 @@ def left_out(node, params: Mapping[str, Any], wired: Collection[str] = (),
     return None
 
 
+#: Why one that reads files is left out if the file is an address.
+WEB = "reads an address on the web"
+
+
+def reads_again(node) -> bool:
+    """Whether this step does nothing but read files, so that it may do so
+    again. What it reads is for `files_of`, once its inputs are there."""
+    return node.type_id in _READS_AGAIN and not node.forked
+
+
+def _named(node, params: Mapping[str, Any],
+           inputs: Mapping[str, Any]) -> list[str]:
+    wired = [value for value in inputs.values() if value is not None]
+    if node.type_id == "flograph.io.read_html":
+        named = wired or [params.get("url")]
+        if any(isinstance(text, str) and "<" in text and ">" in text
+               for text in named):      # as the step tells it
+            return []           # the page itself
+    else:
+        named = [params.get("path"), *wired]
+    return [text for value in named if (text := str(value or "").strip())]
+
+
+def on_the_web(node, params: Mapping[str, Any],
+               inputs: Mapping[str, Any] = MappingProxyType({})) -> bool:
+    """Whether what a step that `reads_again` reads is an address."""
+    return any("://" in text for text in _named(node, params, inputs))
+
+
+def files_of(node, params: Mapping[str, Any],
+             inputs: Mapping[str, Any] = MappingProxyType({}),
+             ) -> Optional[list[str]]:
+    """The files and folders a step that `reads_again` reads, named in its
+    settings or by what is wired to it. An empty list if there are none to
+    read: a page itself is on the wire. None for any other step, and for one
+    of these that reads a database or an address on the web."""
+    if not reads_again(node) or on_the_web(node, params, inputs):
+        return None
+    named = _named(node, params, inputs)
+    if (node.type_id == "flograph.io.read_file"
+            and params.get("format") in (None, "auto", "sqlite")
+            and (params.get("format") == "sqlite" or any(
+                end.lower() in (".db", ".sqlite", ".sqlite3")
+                for text in named for end in PurePath(text).suffixes))):
+        return None
+    return named
+
+
 def hands_on(node) -> bool:
     """Whether this step's answer is its input: see `HANDS_ON`."""
     return node.type_id in HANDS_ON and not node.forked
@@ -282,6 +335,14 @@ def handed_on(node, params: Mapping[str, Any], value: Any) -> Any:
     if params.get("newline_at_end") and isinstance(value, str):
         return value.rstrip("\n") + "\n"
     return value
+
+
+def adds(node, params: Mapping[str, Any]) -> bool:
+    """Whether a step in `HANDS_ON` is set to put its rows behind those that
+    are there already. Writing once more never puts such a file right: it
+    has the rows twice then."""
+    return hands_on(node) and "append" in (params.get("mode"),
+                                           params.get("if_exists"))
 
 
 def acts(node) -> bool:

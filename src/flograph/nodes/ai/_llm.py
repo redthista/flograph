@@ -113,6 +113,8 @@ def connection(ctx, params: dict, config=None) -> dict:
         "api_key": resolve_key(provider, source.get("api_key")),
         "thinking": source.get("thinking") or "default",
         "extra": parse_extra(source.get("extra_json"), where),
+        # set to leave a row blank when it fails, a step has to say it did
+        "lost": ctx.lost if params.get("on_error") == "blank" else None,
     }
     if config is not None:
         # Never the key: this line goes in the run log, which is on screen
@@ -157,10 +159,16 @@ def thinking_fields(provider: str, mode: str, max_tokens: int) -> dict:
 def chat_with(conn: dict, system: str, user: str, max_tokens: int,
               timeout: float) -> str:
     """One completion over a `connection()` mapping. What nodes call."""
-    return chat(conn["provider"], conn["base_url"], conn["api_key"],
-                conn["model"], system, user, max_tokens, timeout,
-                thinking=conn.get("thinking", "default"),
-                extra=conn.get("extra"))
+    try:
+        return chat(conn["provider"], conn["base_url"], conn["api_key"],
+                    conn["model"], system, user, max_tokens, timeout,
+                    thinking=conn.get("thinking", "default"),
+                    extra=conn.get("extra"))
+    except Exception as exc:
+        if conn.get("lost"):
+            conn["lost"](f"The AI service gave no answer for one text, so its "
+                         f"rows were left blank: {exc}")
+        raise
 
 
 def chat(provider: str, base_url: str, api_key: str, model: str,

@@ -12,7 +12,7 @@ How a rule reaches across the pivot: nothing downstream learns anything
 new. The card, the dashboard tile and the printed page draw the matrix
 with the rule engine they already have. Instead, the column a rule reads is
 pivoted *alongside* the values — into hidden helper columns, one per cell,
-in the same `pivot_table` call so they cannot fall out of line — and the
+in the same pass so they cannot fall out of line — and the
 rule is rewritten, one per cell, to read its own cell's helper. Where a
 cell is built from several rows, the helper settles which verdict wins:
 
@@ -36,10 +36,12 @@ import dataclasses
 from dataclasses import dataclass, field
 from typing import Any
 
+from .headings import find, heading_text, twins
 from .table_format import (
     Rule, _column_list, _condition_mask, _is_glob, _is_missing,
-    column_matches, hidden_columns, index_shown, missing_text, rule_summary,
-    rules_from_style, shown_columns, value_matches)
+    _label as _label_for, column_matches, hidden_columns, index_shown,
+    missing_text, rule_summary, rules_from_style, shown_columns,
+    value_matches)
 
 AGGREGATIONS = ("sum", "mean", "median", "min", "max", "count",
                 "distinct count", "std", "first")
@@ -49,24 +51,6 @@ TOTALS = ("off", "rows + columns", "rows only", "columns only")
 
 #: display names the Pivot node offers for pandas aggfuncs under other names
 _AGG_FUNCS = {"distinct count": "nunique"}
-
-
-def heading_text(value) -> str:
-    """A pivot key as a column heading. A date is written as a date:
-    pandas hands the pivot a Timestamp, whose own str() is
-    "2026-01-01 00:00:00" — a column per month should read 2026-01-01.
-    A time of day other than midnight keeps its hours and minutes."""
-    if hasattr(value, "isoformat") and hasattr(value, "hour"):
-        try:
-            if (value.hour, value.minute, value.second,
-                    getattr(value, "microsecond", 0)) == (0, 0, 0, 0):
-                return value.strftime("%Y-%m-%d")
-            if value.second == 0:
-                return value.strftime("%Y-%m-%d %H:%M")
-        except (ValueError, AttributeError):
-            pass
-    return str(value)
-
 #: modes measured against the spread of values — pooled across a matrix
 _MEASURED = ("color_scale", "data_bar", "icons")
 #: rules that shape the table rather than paint a cell
@@ -83,24 +67,124 @@ def column_list(value: Any) -> list[str]:
 
 # ------------------------------------------------------------- the pivot
 
-def flat_names(columns) -> list[str]:
-    """The Pivot node's column names: a top level carrying one label (the
-    value's name, when one value is pivoted) is dropped, and whatever
-    levels are left are joined with "_"."""
-    cols = columns
-    while cols.nlevels > 1 and cols.get_level_values(0).nunique() == 1:
-        cols = cols.droplevel(0)
-    if cols.nlevels > 1:
-        return ["_".join(heading_text(part) for part in col)
-                for col in cols]
-    return [heading_text(c) for c in cols]
+def _axis(table, columns, by_sort: bool, together: bool = True,
+          ctx=None) -> tuple:
+    """One side of a pivot: (a number per row of `table`, the labels each
+    number stands for, one row of them per number).
+
+    Only sets of labels that occur, so two columns down the side are not
+    every pairing of their values. Blank is a label like any other, and one
+    label however it is held: empty text, spaces, or nothing at all. Dates
+    held as text are sorted by time.
+
+    Not sorted, each column's labels stand as they are first seen, those of
+    the first `together`; or else the sets do."""
+    import numpy as np
+    import pandas as pd
+
+    from .dates import as_time
+    from .pairing import blank
+
+    keys = table[columns].reset_index(drop=True)
+    for name in columns:
+        gone = blank(keys[name])
+        if (gone & keys[name].notna()).any() \
+                and keys[name][gone].nunique(dropna=False) > 1:
+            keys[name] = keys[name].mask(gone)
+    by = []
+    for name in columns:
+        time = as_time(keys[name], name, ctx) if by_sort else None
+        if time is not None:
+            by.append(time)
+        cells = keys[name]
+        if by_sort and cells.dtype == object and cells.isna().any():
+            # with a blank among them, True and False are not put in order
+            cells = pd.factorize(cells, sort=True)[0]
+            cells = np.where(cells < 0, len(cells), cells)
+        by.append(cells)
+    if together and not by_sort and len(by) > 1:
+        by_sort = True
+        by = [keys.groupby(one, sort=False, dropna=False,
+                           observed=True).ngroup() for one in by]
+    codes = keys.groupby(by, sort=by_sort, dropna=False,
+                         observed=True).ngroup()
+    first = codes.drop_duplicates().sort_values().index
+    labels = keys.iloc[first].reset_index(drop=True)
+    for name in columns:
+        labels[name] = labels[name].infer_objects()
+    return codes.to_numpy(), labels
 
 
-def _unique_names(names) -> list[str]:
+def _by_time(series, time):
+    """Dates held as text as something pandas can take the largest of:
+    categories, in the order that `time` puts them in."""
+    import pandas as pd
+    each = pd.DataFrame({"text": series, "time": time}).dropna(
+        subset="time").drop_duplicates("text").sort_values(
+        "time", kind="stable")
+    return pd.Series(pd.Categorical(series.where(time.notna()), each["text"],
+                                    ordered=True), index=series.index)
+
+
+def _worked(work, by, funcs: dict):
+    """`work` worked out for each group, dates held as text (see `_by_time`)
+    coming out the way they were written."""
+    out = work.groupby(by).agg(funcs)
+    for key, dtype in work.attrs.get("dates", {}).items():
+        out[key] = out[key].astype(dtype)
+    return out
+
+
+def _cells(work, rows, columns, shape: tuple, funcs: dict):
+    """`work`'s columns worked out for each pair of numbers `_axis` gave: a
+    row per row label, and a column (name, column number) per column of `work`
+    and column label, whether or not anything is in it."""
+    import pandas as pd
+
+    from .pairing import whole_safe
+
+    across = pd.MultiIndex.from_product([list(funcs), range(shape[1])])
+    if not len(work):
+        return pd.DataFrame(index=range(shape[0]), columns=across, dtype=float)
+    long = _worked(work, [rows, columns], funcs)
+    if len(long) < shape[0] * shape[1]:
+        long = whole_safe(long)             # some cells come out blank
+    return long.unstack().reindex(columns=across)
+
+
+def _named(labels) -> list[tuple]:
+    """The rows of a table of labels as text. A blank reads "nan" however it
+    is held, and a year beside one is still 2025, not 2025.0."""
+    from pandas.api.types import is_float_dtype
+
+    parts = []
+    for at in range(labels.shape[1]):
+        cells = labels.iloc[:, at]
+        if cells.dtype == "category":
+            cells = cells.astype(object).infer_objects()
+        whole = is_float_dtype(cells.dtype) and cells.isna().any() \
+            and (cells.dropna() % 1 == 0).all()
+        parts.append(["nan" if gone else heading_text(int(v) if whole else v)
+                      for v, gone in zip(cells.tolist(), cells.isna())])
+    return list(zip(*parts))
+
+
+def _depth(keys) -> int:
+    """How many of the outer levels of these column keys say the same for
+    every column (the value's name, when one value is pivoted), and so are
+    left out of the headings. The last level always stays."""
+    drop = 0
+    while keys and len(keys[0]) - drop > 1 \
+            and len({key[drop] for key in keys}) == 1:
+        drop += 1
+    return drop
+
+
+def _unique_names(names, taken=()) -> list[str]:
     """`names` with later duplicates suffixed ` (2)`, ` (3)` — a pivot must
     hand downstream real columns, and bare pivot values collide as soon as
-    two value columns share them."""
-    taken: set[str] = set()
+    two value columns share them, or one is called what a row column is."""
+    taken = set(map(str, taken))
     out: list[str] = []
     for name in names:
         candidate, n = name, 2
@@ -111,25 +195,103 @@ def _unique_names(names) -> list[str]:
     return out
 
 
-def _missing_key(value):
-    """A dict key for a pivot/index value that survives NaN: NaN never
-    equals itself, so lookups across two groupbys would miss."""
-    return "\x00missing" if _is_missing(value) else value
+def _one_each(rows, columns) -> bool:
+    """Whether every row of the table has a cell of the pivot to itself."""
+    import numpy as np
+    pairs = rows * (int(columns.max(initial=0)) + 1) + columns
+    return len(np.unique(pairs)) == len(pairs)
+
+
+def _picked(agg: str, groupings):
+    """For `amounts.amounts`: the smallest or largest of every cell and total
+    that is shown, each of `groupings` being the numbers to group by."""
+    import pandas as pd
+
+    def work(cells):
+        cells = cells.reset_index(drop=True)
+        return pd.concat([
+            cells.groupby(by).agg(agg) if by else pd.Series([cells.agg(agg)])
+            for by in groupings], ignore_index=True)
+    return work
+
+
+def _fit(columns: dict, agg: str, one_each, ctx=None, work_=None,
+         say=None) -> tuple:
+    """(a table of the value columns ready for `agg`, {key: what to work out})
+    from {key: (heading, column)}.
+
+    Numbers held as text stop here, with `amounts.NotNumbers`, unless `ctx` is
+    given: then what can't be worked out is left out and logged. Where every
+    row has a cell of its own, as `one_each()` says, nothing is added up, and
+    a column that isn't numbers is handed on as it is. Dates held as text are
+    compared by time, so `_worked` has to work the table out."""
+    import pandas as pd
+
+    from . import amounts
+    from .dates import as_time
+
+    func = _AGG_FUNCS.get(agg, agg)
+    work, funcs, refused, alone, dates = {}, {}, [], None, {}
+    for key, (heading, series) in columns.items():
+        funcs[key] = func
+        if agg in ("sum", "min", "max") and not amounts.is_number(series) \
+                and series.notna().any():
+            alone = one_each() if alone is None else alone
+            if alone:
+                funcs[key], work[key] = "first", series
+                continue
+        if isinstance(series.dtype, pd.CategoricalDtype) \
+                and not series.dtype.ordered:
+            series = series.astype(series.cat.categories.dtype)
+        try:
+            series = amounts.amounts(series, heading, agg, work=work_)
+            work[key] = series
+        except amounts.NotNumbers as exc:
+            refused.append((str(heading), exc))
+            continue
+        time = as_time(series, heading, say) if agg in ("min", "max") else None
+        if time is not None:
+            work[key], dates[key] = _by_time(series, time), series.dtype
+    if refused and (ctx is None or not work):
+        raise refused[0][1]
+    if refused:
+        ctx.log(f"Value columns is empty, and these are not numbers, so they "
+                f"were left out: {', '.join(name for name, _ in refused)}. "
+                f"Convert Types turns amounts held as text into numbers.")
+    work = pd.DataFrame({key: series.reset_index(drop=True)
+                         for key, series in work.items()})
+    work.attrs["dates"] = dates
+    return work, {key: funcs[key] for key in work.columns}
+
+
+def _grand(series, func: str):
+    """A whole column worked out, for the corner where the totals meet."""
+    from pandas.api.types import is_numeric_dtype
+
+    if func in ("first", "last") or not is_numeric_dtype(series.dtype):
+        series = series.dropna()        # as a group leaves them out
+    if func in ("first", "last"):
+        return series.iloc[0 if func == "first" else -1] if len(series) \
+            else None
+    return series.agg(func)
 
 
 def pivot(table, index, columns, values=None, agg="sum",
           order="as they appear", headers="value first", separator="_",
-          fill=None, totals="off", total_label="Total"):
+          fill=None, totals="off", total_label="Total", ctx=None):
     """`table` pivoted: a row per `index` group, a column per value of
-    `columns`, each cell `agg` of the rows behind it. Shared by the Pivot
-    node and Matrix mode, so the two cannot come to disagree.
+    `columns`, each cell `agg` of the rows behind it. The Pivot and Crosstab
+    nodes are this function and Matrix mode is made of the same parts, so
+    they cannot come to disagree.
 
-    pandas sorts both axes unless told not to, and `sort=False` is exactly
-    "first seen wins" — for the rows, for the pivot values, and, with more
-    than one value column, within each of them. `dropna=False` keeps a
-    pivot value whose cells are all empty as a blank column rather than
-    dropping it, the way Power Query keeps every pivoted value; `fill`
-    writes a value into those blanks.
+    Only labels that occur make a row or a column. With "as they appear" both
+    stand in the order they are first seen in, where pandas would sort them,
+    and those of a second column within those of the first. A pivot value whose
+    cells are all empty stays as a blank column, the way Power Query keeps
+    every pivoted value; `fill` writes a value into blanks.
+
+    `values` of None means every column not used already that `agg` can work
+    out; `ctx.log` names the others. Text is never added up: see `_fit`.
 
     `headers` decides what the new columns are called: with one value
     column they are always the bare pivot values, with several "value
@@ -144,113 +306,80 @@ def pivot(table, index, columns, values=None, agg="sum",
     import pandas as pd
 
     index, columns = list(index), list(columns)
-    agg = agg if agg in AGGREGATIONS else "sum"
-    func = _AGG_FUNCS.get(agg, agg)
-    order = order if order in ORDERS else ORDERS[0]
+    agg = agg if agg in (*AGGREGATIONS, "last") else "sum"
     headers = headers if headers in HEADERS else HEADERS[0]
     separator = "_" if separator is None else str(separator)
     totals = totals if totals in TOTALS else TOTALS[0]
     total_label = str(total_label).strip() or "Total"
-    if values is None:
-        # pandas' own answer to values=None: every column the pivot does
-        # not consume — resolved here so the totals below aggregate the
-        # same columns the cells were built from.
-        taken = set(index) | set(columns)
-        values = [c for c in table.columns if c not in taken]
-        if not values:
-            raise ValueError("no columns left to pivot — list the Value "
-                             "columns explicitly")
-    values = list(values)
-    multi = len(values) > 1
     by_sort = order == "sorted"
 
-    pivoted = table.pivot_table(index=index, columns=columns, values=values,
-                                aggfunc=func, sort=by_sort, dropna=False)
-    tuples = [t if isinstance(t, tuple) else (t,) for t in pivoted.columns]
-    raw: list[tuple] = []     # (name, value column, pivot key) per column
-    for tup in tuples:
-        # `tup[0]` is the value's own label only when several are pivoted;
-        # with one, the whole tuple after it is the pivot's values.
-        ivo = tup[0] if multi else values[0]
-        disp = str(ivo)
-        parts = ([heading_text(p) for p in tup[1:]] if len(tup) > 1
-                 else [heading_text(tup[0])])
-        across = separator.join(parts)
+    say = ctx
+    rows, row_labels = _axis(table, index, by_sort, ctx=say)
+    cols, col_labels = _axis(table, columns, by_sort, ctx=say)
+    shape = len(row_labels), len(col_labels)
+
+    # by place, as two columns nobody listed may have the same heading
+    if values is None:
+        places = [at for at, c in enumerate(table.columns)
+                  if c not in (*index, *columns)]
+        if not places:
+            raise ValueError("no columns left to pivot — list the Value "
+                             "columns explicitly")
+    else:
+        places, ctx = [table.columns.get_loc(c) for c in values], None
+    multi = len(places) > 1
+    heading = {at: str(table.columns[at]) for at in places}
+    work, funcs = _fit(
+        {at: (table.columns[at], table.iloc[:, at]) for at in places}, agg,
+        lambda: totals == "off" and _one_each(rows, cols), ctx,
+        _picked(agg, [[rows, cols]] + (
+            [] if totals == "off" else [[rows], [cols], []])), say)
+
+    def called(value, across: str) -> str:
         if not multi or headers == "values only":
-            name = across
-        elif headers == "pivot first":
-            name = f"{across}{separator}{disp}" if across else disp
-        else:
-            name = f"{disp}{separator}{across}" if across else disp
-        key = tuple(_missing_key(p) for p in tup[1:]) if len(tup) > 1 \
-            else (_missing_key(tup[0]),)
-        if len(columns) == 1 and isinstance(key, tuple):
-            key = key[0]
-        raw.append((name, ivo, key))
-    names = _unique_names([name for name, _, _ in raw])
-    pivoted.columns = names
-    frame = pivoted.reset_index()
+            return across
+        if not across:
+            return heading[value]
+        pair = heading[value], across
+        return separator.join(pair[::-1] if headers == "pivot first"
+                              else pair)
 
-    want_rows = totals in ("rows + columns", "rows only")
-    want_cols = totals in ("rows + columns", "columns only")
+    shown = sorted(funcs, key=heading.get) if by_sort else funcs
+    wide = _cells(work, rows, cols, shape, {at: funcs[at] for at in shown})
+    keys, sets = list(wide.columns), _named(col_labels)
+    names = _unique_names([called(value, separator.join(sets[at]))
+                           for value, at in keys], index)
+    wide.columns = names
+    frame = pd.concat([row_labels, wide], axis=1)
+
     total_cols: list[str] = []
-    if want_rows:
-        grouped = table.groupby(index, sort=by_sort,
-                                dropna=False)[values].agg(func).reset_index()
-        taken_names = set(frame.columns)
-        rename: dict = {}
-        for value in values:
-            if not multi:
-                base = total_label
-            elif headers == "pivot first":
-                base = f"{total_label}{separator}{value}"
-            else:
-                base = f"{value}{separator}{total_label}"
-            candidate, n = base, 2
-            while candidate in taken_names:
-                candidate, n = f"{base} ({n})", n + 1
-            taken_names.add(candidate)
-            rename[value] = candidate
-            total_cols.append(candidate)
-        frame = frame.merge(grouped.rename(columns=rename), on=index,
-                            how="left")
+    if totals in ("rows + columns", "rows only"):
+        if multi and headers == "values only":
+            headers = "value first"         # or the totals are not told apart
+        total_cols = _unique_names([called(v, total_label) for v in funcs],
+                                   frame.columns)
+        per_row = _worked(work, rows, funcs)
+        for value, name in zip(funcs, total_cols):
+            frame[name] = per_row[value]
 
-    if want_cols:
-        per_pivot = table.groupby(columns, sort=by_sort,
-                                  dropna=False)[values].agg(func)
-        lookup: dict = {}
-        for key, row in zip(per_pivot.index, per_pivot.itertuples(
-                index=False, name=None)):
-            if len(columns) == 1:
-                norm = _missing_key(key)
-            else:
-                norm = tuple(_missing_key(p) for p in key)
-            lookup[norm] = dict(zip(values, row))
-        grand: dict = {}
-        for value in values:
-            series = table[value]
-            if func == "first":
-                # a Series has no "first" reduction; GroupBy.first skips
-                # NaN, so the grand total is the first set value.
-                pos = series.first_valid_index()
-                grand[value] = series.loc[pos] if pos is not None else None
-            else:
-                grand[value] = series.agg(func)
-        col_of = dict(zip(names, raw))
-        row = {name: lookup.get(key, {}).get(value)
-               for name, (_label, value, key) in col_of.items()}
-        for value, total in zip(values, total_cols):
-            row[total] = grand[value]
-        total_row = {c: (total_label if pos == 0 else "")
-                     for pos, c in enumerate(index)}
-        for name in list(names) + total_cols:
-            total_row[name] = row.get(name)
-        frame = pd.concat([frame, pd.DataFrame([total_row])],
-                          ignore_index=True)
+    if totals in ("rows + columns", "columns only") and len(table):
+        # each total of its column's type, or a blank one makes it objects
+        per_pivot = _worked(work, cols, funcs)
+        row = {c: [total_label if at == 0 else ""]
+               for at, c in enumerate(index)}
+        for name, (value, at) in zip(names, keys):
+            row[name] = per_pivot[value].array[[at]]
+        for value, name in zip(funcs, total_cols):
+            row[name] = pd.Series([_grand(work[value], funcs[value])],
+                                  dtype=per_pivot[value].dtype)
+        frame = pd.concat([frame, pd.DataFrame(row)], ignore_index=True)
 
     if fill is not None:
         data = [c for c in frame.columns if c not in index]
-        frame[data] = frame[data].fillna(fill)
+        try:
+            frame[data] = frame[data].fillna(fill)
+        except (TypeError, ValueError):     # a 0 among words, or dates
+            frame[data] = frame[data].astype(object).fillna(fill)
     return frame
 
 
@@ -310,23 +439,14 @@ class Matrix:
     notes: list = field(default_factory=list)   # for the node's log
 
 
-def default_values(table, rows, columns, read=()) -> list[str]:
-    """Every numeric column that is not a row, a column, or read by a rule:
-    the Pivot node's "empty = all remaining numeric", less the checker
-    columns a rule reads rather than shows."""
-    from pandas.api.types import is_numeric_dtype
-    taken = set(rows) | set(columns) | set(read)
-    return [str(c) for c in table.columns
-            if str(c) not in taken and is_numeric_dtype(table[c])]
-
-
 def _matching(patterns, names) -> list[str]:
     return [n for n in names if patterns and column_matches(patterns, n)]
 
 
 def build_matrix(table, rows, columns, values=(), agg="sum",
                  order="as they appear", style=None,
-                 totals: bool = False, headings: bool = True) -> Matrix:
+                 totals: bool = False, headings: bool = True,
+                 ctx=None) -> Matrix:
     """`table` as a matrix, with `style`'s rules carried onto its cells.
 
     `headings` puts the matrix's column levels in column headings
@@ -340,9 +460,15 @@ def build_matrix(table, rows, columns, values=(), agg="sum",
     of the cells would weight a cell of one row like a cell of a thousand.
 
     Raises ValueError, naming the setting to fix, when the rows or columns
-    are missing — the card shows it the way any node shows a failure.
+    are missing — the card shows it the way any node shows a failure. Numbers
+    held as text raise `amounts.NotNumbers` the same way.
     """
+    import types
+
     import pandas as pd
+
+    from . import amounts
+    from .table_totals import _scalar, canonical_agg
 
     rows, columns, values = list(rows), list(columns), list(values or ())
     if not rows:
@@ -351,24 +477,55 @@ def build_matrix(table, rows, columns, values=(), agg="sum",
     if not columns:
         raise ValueError("Matrix: pick the Columns — the column whose values "
                          "run across the top")
+    try:
+        rows, columns, values = (
+            list(dict.fromkeys(str(find(table, c)) for c in listed))
+            for listed in (rows, columns, values))
+        rules = rules_from_style(style)
+        twins(table, [r.source for r in rules if r.source])
+        rules = [dataclasses.replace(r, source=str(label)) if r.source
+                 and (label := _label_for(table, r.source)) is not None else r
+                 for r in rules]
+    except ValueError as exc:
+        raise ValueError(f"Matrix: {exc}") from None
+    # the rules know a column by its name as text, so from here all do
     names = [str(c) for c in table.columns]
-    absent = [c for c in rows + columns + values if c not in names]
-    if absent:
-        raise ValueError("Matrix: not in the table: " + ", ".join(absent))
+    table = table.set_axis(names, axis=1).reset_index(drop=True)
     agg = agg if agg in AGGREGATIONS else "sum"
-    order = order if order in ORDERS else ORDERS[0]
-
-    rules = rules_from_style(style)
-    read = {r.source for r in rules if r.source and r.source not in rows}
-    if not values:
-        values = default_values(table, rows, columns, read)
-    if not values:
-        raise ValueError("Matrix: no numeric column is left to fill the "
-                         "cells — pick the Values")
+    func = _AGG_FUNCS.get(agg, agg)
+    by_sort = order == "sorted"
 
     notes: list[str] = []
-    work = table.copy(deep=False)
-    aggfunc: dict = {v: agg for v in values}
+    read = {r.source for r in rules if r.source and r.source not in rows}
+    if not values:
+        # every column of numbers, less the checker columns a rule reads
+        # rather than shows
+        values = amounts.value_columns(table, {*rows, *columns, *read},
+                                       types.SimpleNamespace(log=notes.append),
+                                       flags=True)
+        values = [v for v in values if table[v].dtype.kind != "m"]
+    if not values:
+        raise ValueError(" ".join(["Matrix: no numeric column is left to "
+                                   "fill the cells — pick the Values.",
+                                   *notes]))
+
+    twins(table, values)
+    row_of, row_labels = _axis(table, rows, by_sort, ctx=ctx)
+    column_of, column_labels = _axis(table, columns, by_sort, together=False,
+                                     ctx=ctx)
+    shape = len(row_labels), len(column_labels)
+
+    if by_sort:
+        values = sorted(values)
+    shown = [[row_of, column_of], [column_of]]      # each cell and its total
+    if headings:                                    # and each heading's, folded
+        for depth in range(len(columns)):
+            up = [_axis(table, columns[:depth], False)[0]] if depth else []
+            shown += [[row_of, *up], up]
+    work, aggfunc = _fit({v: (v, table[v]) for v in values}, agg,
+                         lambda: _one_each(row_of, column_of),
+                         work_=_picked(agg, shown), say=ctx)
+    cells_of, cell_funcs = work.copy(deep=False), dict(aggfunc)
     #: rule index -> how it is rewritten once the pivot has been made:
     #: ("keep",) | ("move", value) | ("carry", value, helper, label)
     #: | ("row_carry", helper, label) | ("row_cells", value) | ("drop",)
@@ -447,7 +604,14 @@ def build_matrix(table, rows, columns, values=(), agg="sum",
             plans.append(("carry", value,
                           helper(table[source], _joined, source), source))
         elif rule.mode in _MEASURED:
-            plans.append(("carry", value, helper(table[source], agg, source),
+            try:
+                measured = amounts.amounts(table[source], source, agg)
+            except amounts.NotNumbers as exc:
+                exc.fix = None              # there is no button in the log
+                notes.append(f"“{rule_summary(rule)}” was left out: {exc}")
+                plans.append(("drop",))
+                continue
+            plans.append(("carry", value, helper(measured, func, source),
                           source))
         else:
             notes.append(f"“{rule_summary(rule)}” was left out: its colours "
@@ -455,13 +619,14 @@ def build_matrix(table, rows, columns, values=(), agg="sum",
                          f"across a matrix")
             plans.append(("drop",))
 
-    helpers = [k for k in aggfunc if k not in values]
-    pivoted = work.pivot_table(index=rows, columns=columns,
-                               values=values + helpers, aggfunc=aggfunc,
-                               sort=order == "sorted")
-
+    # A column of `pivoted` is (a value or a helper, which column label).
+    pivoted = _cells(work, row_of, column_of, shape, aggfunc)
     value_keys = [c for c in pivoted.columns if c[0] in values]
-    cell_names = flat_names(pd.MultiIndex.from_tuples(value_keys))
+    sets = _named(column_labels)
+    parts_of = {key: (key[0], *sets[key[1]]) for key in value_keys}
+    drop = _depth(list(parts_of.values()))
+    cell_names = _unique_names(
+        ["_".join(parts_of[key][drop:]) for key in value_keys], rows)
     name_of = dict(zip(value_keys, cell_names))
     cells = {v: [name_of[k] for k in value_keys if k[0] == v] for v in values}
     frame = pivoted[value_keys].copy()
@@ -487,8 +652,8 @@ def build_matrix(table, rows, columns, values=(), agg="sum",
             for vk in value_keys:
                 if vk[0] != value:
                     continue
-                hk = (key, *vk[1:])
-                if hk in pivoted.columns:
+                hk = (key, vk[1])
+                if pivoted[hk].notna().any():
                     column = unique(f"{label} · {name_of[vk]}")
                     frame[column] = pivoted[hk]
                     placed[name_of[vk]] = column
@@ -547,13 +712,13 @@ def build_matrix(table, rows, columns, values=(), agg="sum",
     faces: dict = {}
     if headings:
         heading_rules, face_grand, faces = _heading_rules(
-            table, pivoted, rows, columns, values, agg, value_keys, name_of,
-            unique, sort=order == "sorted")
+            cells_of, cell_funcs, agg, table[columns], (row_of, column_of),
+            len(row_labels), parts_of, drop, name_of, unique)
     # before the reader's own lines, so a `heading "2024" sum` of theirs
     # still has the last word
     new_rules = heading_rules + new_rules
 
-    frame = frame.reset_index()
+    frame = pd.concat([row_labels, frame], axis=1)
     present = {str(c) for c in frame.columns}
 
     def spread(listed) -> list[str]:
@@ -581,11 +746,11 @@ def build_matrix(table, rows, columns, values=(), agg="sum",
     if missing_text(style) is not None:
         payload["missing"] = missing_text(style)
     if totals:
-        grand = _grand_totals(table, columns, values, agg, value_keys,
-                              name_of)
+        per = _worked(cells_of, column_of, cell_funcs)
+        grand = {name_of[v, at]: _scalar(per[v].iloc[at])
+                 for v, at in value_keys if cell_funcs[v] == func}
         grand.update(face_grand)
         if grand:
-            from .table_totals import canonical_agg
             payload["grand"] = {"agg": canonical_agg(
                 "distinct" if agg == "distinct count" else agg),
                 "values": grand}
@@ -597,122 +762,72 @@ def build_matrix(table, rows, columns, values=(), agg="sum",
     return Matrix(frame=frame, style=payload, notes=notes)
 
 
-def _heading_rules(table, pivoted, rows, columns, values, agg, value_keys,
-                   name_of, unique, sort: bool) -> tuple:
+def _heading_rules(work, funcs, agg, across, numbers, height, parts_of,
+                   drop, name_of, unique) -> tuple:
     """(rules, grand totals, faces) giving a matrix its column headings.
 
-    The levels `flat_names` would have joined into one name become the
-    headings, outermost first, and each cell is headed by its last part
-    alone. A folded heading shows a column worked out the way the matrix
-    was — the aggregation over the *rows* beneath it, pivoted one level
-    coarser — which is the only honest answer for anything but a sum: the
-    mean of three monthly means is not the quarter's mean. Those columns
+    The parts that would be joined into one name (`parts_of`, less the first
+    `drop`) become the headings, outermost first, and each cell is headed by
+    its last part alone. A folded heading shows a column worked out the way
+    the matrix was — the aggregation over the *rows* beneath it, pivoted one
+    level coarser — which is the only honest answer for anything but a sum:
+    the mean of three monthly means is not the quarter's mean. Those columns
     are hidden until a heading is folded (`keep`), and travel as `faces`
     — {column: a value per matrix row} — on the style.
     """
-    import pandas as pd
+    import numpy as np
 
     from .table_bands import MODE, KEEP, path_text
     from .table_totals import _scalar, canonical_agg
 
-    if not value_keys:
-        return [], {}, {}
-    levels = len(value_keys[0])
-    drop = 0
-    while (levels - drop > 1
-           and len({vk[drop] for vk in value_keys}) == 1):
-        drop += 1
-    if levels - drop < 2:
+    if not parts_of or len(next(iter(parts_of.values()))) - drop < 2:
         return [], {}, {}             # one level: nothing to head
-    func = _AGG_FUNCS.get(agg, agg)
     word = canonical_agg("distinct" if agg == "distinct count" else agg) \
         or agg
+    row_of, column_of = numbers
 
     leaf_of: dict = {}                # heading path -> [cell names]
     labels: dict = {}                 # cell's own label -> [cell names]
-    prefixes: dict = {}               # heading path -> original key prefix
-    for vk in value_keys:
-        kept = [heading_text(p) for p in vk[drop:]]
-        path = tuple(kept[:-1])
-        leaf_of.setdefault(path, []).append(name_of[vk])
-        labels.setdefault(kept[-1], []).append(name_of[vk])
+    prefixes: dict = {}               # heading path -> (value, column, depth)
+    for (value, at), parts in parts_of.items():
+        kept = parts[drop:]
+        leaf_of.setdefault(kept[:-1], []).append(name_of[value, at])
+        labels.setdefault(kept[-1], []).append(name_of[value, at])
         for j in range(1, len(kept)):
-            prefixes.setdefault(tuple(kept[:j]), vk[:drop + j])
+            prefixes.setdefault(kept[:j], (value, at, drop + j - 1))
 
-    coarse: dict = {}                 # pivot columns used -> frame
+    coarse: dict = {}                 # pivot columns used -> what they give
 
-    def coarse_values(key):
-        """The rows' `agg` for one heading, per matrix row."""
-        value, parts = key[0], tuple(key[1:])
-        m = len(parts)
-        if m not in coarse:
-            if m == 0:
-                coarse[m] = table.groupby(rows, sort=sort, dropna=False)[
-                    values].agg(func)
-            else:
-                coarse[m] = table.pivot_table(
-                    index=rows, columns=columns[:m], values=values,
-                    aggfunc=func, sort=sort)
-        got = coarse[m]
-        column = value if m == 0 else (value, *parts)
-        if m == 1 and column not in got.columns:
-            column = (value, parts[0])
-        return got[column].reindex(pivoted.index)
-
-    def coarse_grand(key):
-        value, parts = key[0], tuple(key[1:])
-        if not parts:
-            series = table[value]
-        else:
-            mask = pd.Series(True, index=table.index)
-            for column, part in zip(columns, parts):
-                mask &= table[column] == part
-            series = table.loc[mask, value]
-        if func == "first":
-            pos = series.first_valid_index()
-            return _scalar(series.loc[pos]) if pos is not None else None
-        try:
-            return _scalar(series.agg(func))
-        except Exception:
-            return None
+    def coarser(depth):
+        """The matrix over its first `depth` pivot columns: the number there
+        of each full label, the cells, and each column worked out whole."""
+        if depth not in coarse:
+            up = (_axis(across, list(across.columns[:depth]), False)[0]
+                  if depth else np.zeros(len(work), dtype=int))
+            first = np.unique(column_of, return_index=True)[1]
+            coarse[depth] = (
+                up[first],
+                _cells(work, row_of, up, (height, up.max() + 1), funcs),
+                _worked(work, up, funcs))
+        return coarse[depth]
 
     rules: list[Rule] = []
     grand: dict = {}
     faces: dict = {}
-    for path, key in prefixes.items():
+    for path, (value, at, depth) in prefixes.items():
         text = path_text(path)
-        try:
-            face = unique(f"{text} · {word}")
-            faces[face] = [_scalar(v) for v in coarse_values(key).tolist()]
-        except Exception:
-            continue                  # folds to a stub, which is still true
-        grand[face] = coarse_grand(key)
+        if funcs[value] != _AGG_FUNCS.get(agg, agg):
+            # words, one to a cell: nothing to show for several of them
+            rules.append(Rule(MODE, list(leaf_of.get(path, [])), label=text))
+            continue
+        up, cells, whole = coarser(depth)
+        face = unique(f"{text} · {word}")
+        faces[face] = [_scalar(v) for v in cells[value, up[at]].tolist()]
+        grand[face] = _scalar(whole[value].iloc[up[at]])
         rules.append(Rule(MODE, list(leaf_of.get(path, [])), label=text,
                           total_agg=KEEP, source=face))
-    for path, cells in leaf_of.items():
-        if path not in prefixes:
-            rules.append(Rule(MODE, list(cells), label=path_text(path)))
     for label, cells in labels.items():
         rules.append(Rule("header_label", list(cells), label=label))
     if faces:
         rules.append(Rule("header_label", list(faces), label=word))
     return rules, grand, faces
-
-
-def _grand_totals(table, columns, values, agg, value_keys, name_of) -> dict:
-    """{cell column: `agg` of the rows that built that column}."""
-    from .table_totals import _scalar
-    try:
-        per = table.groupby(columns, sort=False, dropna=False)[values].agg(
-            _AGG_FUNCS.get(agg, agg))
-    except Exception:
-        return {}
-    out: dict = {}
-    for vk in value_keys:
-        key = vk[1:]
-        k = key[0] if len(columns) == 1 else tuple(key)
-        try:
-            out[name_of[vk]] = _scalar(per.loc[k, vk[0]])
-        except Exception:
-            continue
-    return out

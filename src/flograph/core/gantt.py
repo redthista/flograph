@@ -14,8 +14,10 @@ dropped, because "three working days" has no meaning at 14:30.
 from __future__ import annotations
 
 from collections import deque
+from types import SimpleNamespace
 
-from . import clock
+from . import clock, dates
+from .losses import mark, showing
 
 UNITS = ("days", "hours", "weeks")
 CALENDAR_DAYS = "calendar days"
@@ -33,14 +35,17 @@ SCHEDULE_COLUMNS = ["id", "task", "group", "start", "finish", "duration",
 def schedule(table, *, task, id=None, start=None, finish=None, duration=None,
              depends_on=None, progress=None, group=None,
              baseline_start=None, baseline_finish=None,
-             unit="days", calendar=CALENDAR_DAYS, project_start=None):
+             unit="days", calendar=CALENDAR_DAYS, project_start=None,
+             ctx=None):
     """Resolve every task's start and finish, returning a new DataFrame with
     one row per input row, in input order.
 
     Every keyword bar `task` names a column that may be absent — pass "" or
-    None and that feature is simply not in play. `project_start` is an ISO
-    date string (or anything pandas can read as a date), and only decides
-    where tasks with neither a pinned start nor a predecessor begin.
+    None and that feature is simply not in play. Text dates are read a
+    column at a time in the flow's order (core/dates.py). A shift from 9:30
+    to 17:00 is on 1 January 2000, which `ctx.log` says. `project_start`
+    only decides where tasks with neither a pinned start nor a predecessor
+    begin.
     """
     import pandas as pd
 
@@ -62,8 +67,25 @@ def schedule(table, *, task, id=None, start=None, finish=None, duration=None,
     rows = len(tasks)
 
     durations = _numbers(_column(table, duration, "Duration"), "Duration")
-    starts = _dates(_column(table, start, "Start"), "Start")
-    finishes = _dates(_column(table, finish, "Finish"), "Finish")
+    timed, dated = [], []
+    starts, finishes, base_start, base_finish = (
+        _dates(table, name, label, timed, dated, ctx) for name, label in (
+            (start, "Start"), (finish, "Finish"),
+            (baseline_start, "Baseline start"),
+            (baseline_finish, "Baseline finish")))
+    if timed and dated:
+        raise ValueError(f"{timed[0]!r} holds times without a date, and "
+                         f"{dated[0]!r} holds dates. Write the date with the "
+                         f"times, as in 2026-04-25 09:30")
+    if timed and working:
+        raise ValueError(
+            f"the {WORKING_DAYS} calendar counts whole days, and "
+            f"{timed[0]!r} holds times without a date — use "
+            f"{CALENDAR_DAYS!r}")
+    if working:         # whole days, by the clock of the dates' own zone
+        starts, finishes = (
+            days and [day and day.tz_localize(None) for day in days]
+            for days in (starts, finishes))
     if durations is None and finishes is None:
         raise ValueError("a Gantt chart needs a Duration column or a Finish "
                          "column, so it can tell how long each task runs")
@@ -72,6 +94,12 @@ def schedule(table, *, task, id=None, start=None, finish=None, duration=None,
     preds = _dependencies(_column(table, depends_on, "Depends on"), ids, tasks)
     order = _topological(ids, preds, tasks)
 
+    if timed and not _blank(project_start) and any(
+            not preds[i] and (starts is None or starts[i] is None)
+            for i in range(rows)):
+        raise ValueError(f"{timed[0]!r} holds times without a date, and "
+                         f"Project start is a date. Clear Project start, or "
+                         f"write the date with the times")
     origin = _origin(project_start, starts, pd)
     if working:
         origin = _roll(origin, pd)
@@ -95,15 +123,16 @@ def schedule(table, *, task, id=None, start=None, finish=None, duration=None,
         if length is None and pinned_finish is not None:
             end = pinned_finish
             if end < begin:
-                raise ValueError(
-                    f"{tasks[i]!r} finishes {end:%Y-%m-%d} but cannot start "
-                    f"until {begin:%Y-%m-%d} — check its dependencies")
+                raise showing(
+                    f"{mark(repr(tasks[i]))} finishes "
+                    f"{mark(f'{end:%Y-%m-%d}')} but cannot start until "
+                    f"{mark(f'{begin:%Y-%m-%d}')} — check its dependencies")
             length = _span(begin, end, unit, working, pd)
         else:
             length = 0.0 if length is None else float(length)
             if length < 0:
-                raise ValueError(
-                    f"{tasks[i]!r} has a negative duration ({length:g})")
+                raise showing(f"{mark(repr(tasks[i]))} has a negative "
+                              f"duration ({mark(f'{length:g}')})")
             end = _advance(begin, length, unit, working, pd)
         resolved_start[i] = begin
         resolved_finish[i] = end
@@ -122,10 +151,6 @@ def schedule(table, *, task, id=None, start=None, finish=None, duration=None,
                        for i in range(rows)],
         "is_milestone": [resolved_length[i] == 0 for i in range(rows)],
     }
-    base_start = _dates(_column(table, baseline_start, "Baseline start"),
-                        "Baseline start")
-    base_finish = _dates(_column(table, baseline_finish, "Baseline finish"),
-                         "Baseline finish")
     if base_start is not None or base_finish is not None:
         out["baseline_start"] = base_start or [None] * rows
         out["baseline_finish"] = base_finish or [None] * rows
@@ -174,21 +199,34 @@ def _key(value):
     return str(value).strip()
 
 
-def _dates(values, label):
-    if values is None:
+def _dates(table, name, label, timed, dated, ctx=None):
+    """The named column's dates, None for a blank cell — or None for the
+    lot when no name was given. The name goes in `timed` where they are times
+    without a date, in `dated` where they are dates."""
+    cells = _column(table, name, label)
+    if cells is None:
         return None
-    import pandas as pd
-
+    name = name.strip()
+    say = SimpleNamespace(log=ctx.log) if ctx else None
+    kind, days = dates.without_year(table[name]) or ("", None)
+    if kind != "time":
+        days = dates.to_dates(table[name], name, say)
     out = []
-    for value in values:
+    for value, day in zip(cells, days):
         if _blank(value):
-            out.append(None)
-            continue
-        try:
-            out.append(pd.Timestamp(value))
-        except (ValueError, TypeError):
-            raise ValueError(
-                f"{label} is not a date: {value!r}") from None
+            day = None
+        elif _blank(day):
+            value = mark(repr(value))
+            raise showing(
+                f"{label} is not a time: {value}" if kind == "time" else
+                f"{label} is not a date: {value}"
+                f"{kind and '. It needs its year, as in 3 April 2026'}")
+        out.append(day)
+    if any(day is not None for day in out):
+        (timed if kind == "time" else dated).append(name)
+    if say and kind == "time":
+        say.log(f"{name!r} holds times without a date, so they go on 1 "
+                f"January 2000")
     return out
 
 
@@ -203,8 +241,8 @@ def _numbers(values, label):
         try:
             out.append(float(value))
         except (ValueError, TypeError):
-            raise ValueError(
-                f"{label} is not a number: {value!r}") from None
+            raise showing(f"{label} is not a number: "
+                          f"{mark(repr(value))}") from None
     return out
 
 
@@ -225,12 +263,13 @@ def _ids(values, tasks):
     seen = {}
     for i, tid in enumerate(ids):
         if not tid:
-            raise ValueError(f"{tasks[i]!r} has no task id — a blank id "
-                             f"cannot be depended on")
+            raise showing(f"{mark(repr(tasks[i]))} has no task id — a blank "
+                          f"id cannot be depended on")
         if tid in seen:
-            raise ValueError(
-                f"two tasks share the id {tid!r} ({tasks[seen[tid]]!r} and "
-                f"{tasks[i]!r}) — dependencies could not tell them apart")
+            raise showing(
+                f"two tasks share the id {mark(repr(tid))} "
+                f"({mark(repr(tasks[seen[tid]]))} and {mark(repr(tasks[i]))}) "
+                f"— dependencies could not tell them apart")
         seen[tid] = i
     return ids
 
@@ -249,9 +288,9 @@ def _dependencies(values, ids, tasks):
         seen = []
         for key in (_key(part) for part in cell.split(",") if part.strip()):
             if key not in index:
-                raise ValueError(
-                    f"{tasks[i]!r} depends on {key!r}, which is not a task "
-                    f"id in this table")
+                raise showing(
+                    f"{mark(repr(tasks[i]))} depends on {mark(repr(key))}, "
+                    f"which is not a task id in this table")
             if index[key] not in seen:
                 seen.append(index[key])
         preds.append(seen)
@@ -277,8 +316,8 @@ def _topological(ids, preds, tasks):
     if len(order) < len(ids):
         done = set(order)
         stuck = [tasks[i] for i in range(len(ids)) if i not in done]
-        raise ValueError("these tasks depend on each other in a circle, so "
-                         "none of them can start: " + ", ".join(stuck))
+        raise showing("these tasks depend on each other in a circle, so "
+                      "none of them can start: " + mark(", ".join(stuck)))
     return order
 
 
@@ -287,11 +326,17 @@ def _topological(ids, preds, tasks):
 def _origin(project_start, starts, pd):
     """Where a task with no pinned start and no predecessor begins."""
     if not _blank(project_start):
-        try:
-            return pd.Timestamp(project_start)
-        except (ValueError, TypeError):
-            raise ValueError(
-                f"Project start is not a date: {project_start!r}") from None
+        found = dates.span(project_start)
+        if found is None:
+            if dates.other_way(project_start):
+                raise ValueError(
+                    f"Project start is {project_start!r}, which can't be "
+                    f"{dates.order()} first, the order this flow reads dates "
+                    f"in. Write it with the year first, such as 2026-04-25, "
+                    f"or change the flow's date order.")
+            raise ValueError(f"Project start is not a date: {project_start!r}")
+        zone = next((day.tz for day in starts or [] if day is not None), None)
+        return found[0].tz_localize(None).tz_localize(zone)
     pinned = [s for s in (starts or []) if s is not None]
     if pinned:
         return min(pinned)

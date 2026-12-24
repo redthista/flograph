@@ -161,12 +161,15 @@ class FilterPopup(DismissedByAClickElsewhere, QFrame):
         self._updating = False
 
     def _sort(self, ascending: bool) -> None:
-        self.hide()
-        self._view.sort_column(self._col, ascending)
+        # refused, the list stays: closing it would take the note away too
+        if self._view.own_rows(0):
+            self.hide()
+            self._view.sort_column(self._col, ascending)
 
     def _custom_sort(self) -> None:
-        self.hide()
-        self._view.custom_sort()
+        if self._view.own_rows(0):
+            self.hide()
+            self._view.custom_sort()
 
     def _clear(self) -> None:
         self.hide()

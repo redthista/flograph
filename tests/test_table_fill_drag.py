@@ -39,6 +39,7 @@ class TestFillValues:
         assert fill_values(["=A1*2"], 2) == ["=A2*2", "=A3*2"]
         assert fill_values(["=A1", "=$B$1"], 2) == ["=A3", "=$B$1"]
         assert fill_values(["=A1"], 2, along="col") == ["=B1", "=C1"]
+        assert fill_values(["=A1*TaxRate"], 1) == ["=A2*TaxRate"]
 
     def test_backwards(self):
         # 3, 4 dragged up: the seed comes reversed (4, 3) and carries on down

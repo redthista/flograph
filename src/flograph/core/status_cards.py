@@ -80,9 +80,12 @@ def lamp_tone(value: Optional[float], amber: Optional[float],
 
 def to_float(value: Any) -> Optional[float]:
     """A number out of whatever arrived — a scalar, a one-cell table, a
-    one-value Series, numeric text — or None."""
+    one-value Series, text such as 85 — or None. An amount written with marks,
+    £1,234.50 or 12%, stops with `amounts.NotNumbers`."""
+    from flograph.core.amounts import plain_only
     from flograph.core.svgplot import to_number
 
+    column = None
     try:
         import pandas as pd
     except ImportError:            # pragma: no cover - pandas ships with us
@@ -94,7 +97,7 @@ def to_float(value: Any) -> Optional[float]:
                     f"expected a single number, got a table of "
                     f"{value.shape[0]} × {value.shape[1]} — reduce it first "
                     "(a Card's value, or Group By)")
-            value = value.iat[0, 0]
+            column, value = value.columns[0], value.iat[0, 0]
         elif isinstance(value, pd.Series):
             if len(value) != 1:
                 raise ValueError(
@@ -107,6 +110,8 @@ def to_float(value: Any) -> Optional[float]:
         except (ValueError, TypeError):
             pass
     number = to_number(value)
+    if number is None and isinstance(value, str):
+        plain_only(value, column)
     # 85 stays 85 on the card, not "85.0", when no format is set
     if number is not None and number == number and float(number).is_integer() \
             and abs(number) < 2 ** 53:

@@ -48,7 +48,7 @@ class TestCohortAnalysis:
     def test_errors(self, registry, events):
         with pytest.raises(ValueError, match="Person column"):
             run_node(registry, self.T, {"date_column": "when"}, table=events)
-        with pytest.raises(ValueError, match="not in table"):
+        with pytest.raises(ValueError, match="No column called 'x'"):
             run_node(registry, self.T, {"user_id": "user", "date_column": "x"},
                      table=events)
 
@@ -407,7 +407,7 @@ class TestStatusCards:
             "column": "sales", "order_by": "day",
             "higher_is_better": False}, table=df)
         assert costs["value"] == 60 and self.RED in costs["html"]
-        with pytest.raises(ValueError, match="not in table"):
+        with pytest.raises(ValueError, match="No column called 'nope'"):
             run_node(registry, "flograph.viz.sparkline_card",
                      {"column": "nope"}, table=df)
 

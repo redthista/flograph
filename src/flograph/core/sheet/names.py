@@ -81,6 +81,14 @@ def target_box(target: str) -> Optional[tuple[int, int, int, int]]:
     return None
 
 
+def columns_of(names: dict) -> dict:
+    """{name, in small letters: its column} for the names of a single cell:
+    only those can be the end of a range."""
+    boxes = {name.casefold(): target_box(t) for name, t in names.items()}
+    return {name: box[1] for name, box in boxes.items()
+            if box and box[:2] == box[2:]}
+
+
 def plain(target: str) -> str:
     """``$B$2:$B$40`` read the friendly way: ``B2:B40``."""
     box = target_box(target)
@@ -170,11 +178,8 @@ def rename_in_formula(src: str, old: str, new: str) -> str:
 def shift_names(names: dict, axis: str, at: int, count: int) -> dict:
     """Names after rows or columns were inserted or deleted, their
     references moved as a formula's are (#REF! when all of it went)."""
-    out = {}
-    for name, target in names.items():
-        moved = shift_for_structure("=" + target, axis, at, count)
-        out[name] = moved[1:] if moved.startswith("=") else moved
-    return out
+    return {name: shift_for_structure("=" + target, axis, at, count)[1:]
+            for name, target in names.items()}
 
 
 def clean(raw) -> dict:

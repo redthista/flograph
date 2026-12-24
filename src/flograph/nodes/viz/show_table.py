@@ -187,6 +187,10 @@ A total is never sorted with the rows and never joins a heatmap, bar or
 highlight — unless a rule asks with `on totals`. It takes its column's
 `format` unless it is a count.
 
+Amounts held as text ("320", "£1,234.50") get no total: that cell stays
+blank, and the step says which column it is. Put a **Convert Types** step in
+front. A folded heading's sum over such a column is blank too.
+
 **Grouped.** Set **Show as** to *grouped* and pick **Group by**: rows with
 the same value gather under a header row you click to fold, with subtotals
 on it, under it, or both (**Subtotals**). Right-click for Expand / Collapse
@@ -224,7 +228,7 @@ them blank whichever you pick.
 NODE = {
     "label": "Show Table",
     "category": "Viz",
-    "version": "1.12",
+    "version": "1.13",
     "card": "table_viewer",
     "inputs": [("table", "dataframe"),
                ("style", "object",
@@ -350,19 +354,28 @@ def run(ctx, table, style=None):
                          "total_label": ctx.params.get("total_label", "")})
     merged = merge_styles(style, own)
     if ctx.params.get("mode") == "matrix":
-        from flograph.core.matrix import build_matrix, column_list
+        from flograph.core.headings import find_all
+        from flograph.core.matrix import build_matrix
 
         # The rules are carried onto the matrix here, on the worker, so the
         # card, the tile and a printed page all draw it with the rule engine
         # they already have — see core/matrix.py.
-        built = build_matrix(
-            table, rows=column_list(ctx.params.get("matrix_rows")),
-            columns=column_list(ctx.params.get("matrix_columns")),
-            values=column_list(ctx.params.get("matrix_values")),
-            agg=ctx.params.get("matrix_agg") or "sum",
-            order=ctx.params.get("matrix_order") or "as they appear",
-            style=merged, totals=True,
-            headings=ctx.params.get("matrix_headings") != "flat")
+        try:
+            built = build_matrix(
+                table, rows=find_all(table, ctx.params.get("matrix_rows"),
+                                     ctx),
+                columns=find_all(table, ctx.params.get("matrix_columns"),
+                                 ctx),
+                values=find_all(table, ctx.params.get("matrix_values"), ctx),
+                agg=ctx.params.get("matrix_agg") or "sum",
+                order=ctx.params.get("matrix_order") or "as they appear",
+                style=merged, totals=True,
+                headings=ctx.params.get("matrix_headings") != "flat",
+                ctx=ctx)
+        except ValueError as exc:
+            if getattr(exc, "fix", None):
+                exc.fix["port"] = "table"
+            raise
         for note in built.notes:
             ctx.log(f"matrix — {note}")
         ctx.log(f"matrix: {len(table)} rows -> {len(built.frame)} rows")
@@ -386,14 +399,21 @@ def run(ctx, table, style=None):
     # itself; they reach the table port only when Totals in output says so,
     # and then the style says which rows they are, so a card fed this table
     # does not total its own totals.
-    from flograph.core.table_format import rules_from_style
-    from flograph.core.table_totals import plan_from_rules, with_totals
+    from flograph.core import table_bands
+    from flograph.core.table_format import (
+        hidden_columns, rules_from_style, shown_columns)
+    from flograph.core.table_totals import (
+        plan_from_rules, say_blanks, with_totals)
 
-    plan = plan_from_rules(rules_from_style(merged), table)
+    rules = rules_from_style(merged)
+    plan = plan_from_rules(rules, table)
     for note in plan.notes:
         ctx.log(f"totals — {note}")
+    grand = merged.get("grand") if isinstance(merged, dict) else None
+    say_blanks(plan, table, ctx, grand)
+    table_bands.say_blanks(rules, table, ctx, shown_columns(merged),
+                           hidden_columns(merged))
     if ctx.params.get("totals_out") and plan.active:
-        grand = merged.get("grand") if isinstance(merged, dict) else None
         table, baked = with_totals(table, plan, grand=grand)
         merged = {**merged, "baked": baked}
         if picks:

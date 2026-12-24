@@ -234,8 +234,9 @@ class TestErrors:
     def test_an_empty_table_says_there_is_nothing_to_chart(self, registry):
         empty = pd.DataFrame({"task": [], "days": [], "after": [],
                               "id": []})
-        with pytest.raises(ValueError, match="no tasks to chart"):
-            gantt(registry, empty)
+        out, _ = gantt(registry, empty)
+        assert not len(out["schedule"])
+        assert "No rows" in out["figure"].layout.annotations[0].text
 
     def test_a_colour_column_that_is_not_there_names_it(self, registry, tasks):
         with pytest.raises(ValueError, match="Color by column 'nope'"):

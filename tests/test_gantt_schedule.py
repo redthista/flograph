@@ -245,6 +245,33 @@ class TestErrors:
             schedule(plan(task=["A"], days=[1], begins=["last tuesday-ish"]),
                      task="task", duration="days", start="begins")
 
+    def test_a_month_is_its_first_day(self):
+        out = schedule(plan(task=["A"], days=[1], begins=["Apr 2026"]),
+                       task="task", duration="days", start="begins")
+        assert dates(out) == ["2026-04-01"]
+
+    def test_a_date_it_cannot_take_says_what_to_write(self):
+        with pytest.raises(ValueError, match="can't be day first"):
+            schedule(plan(task=["A"], days=[1], begins=[""]), task="task",
+                     duration="days", start="begins",
+                     project_start="04/25/2026")
+
+    @pytest.mark.parametrize("project", ["", "2026-07-06"])
+    @pytest.mark.parametrize("calendar", [CALENDAR_DAYS, WORKING_DAYS])
+    def test_dates_with_a_time_zone_make_the_same_plan(self, calendar,
+                                                       project):
+        table = plan(task=["A", "B", "C"], days=[2, 3, 1],
+                     after=["", "A", ""],
+                     begins=pd.to_datetime(["2026-07-07", None, None]))
+        zoned = table.assign(begins=table["begins"].dt.tz_localize(
+            "Europe/London"))
+        want, got = (schedule(
+            t, task="task", duration="days", depends_on="after",
+            start="begins", calendar=calendar, project_start=project)
+            for t in (table, zoned))
+        assert dates(got) == dates(want)
+        assert dates(got, "finish") == dates(want, "finish")
+
     def test_an_unknown_calendar_or_unit_is_refused(self):
         with pytest.raises(ValueError, match="duration unit"):
             schedule(plan(task=["A"], days=[1]), task="task",
@@ -252,3 +279,42 @@ class TestErrors:
         with pytest.raises(ValueError, match="calendar must be"):
             schedule(plan(task=["A"], days=[1]), task="task",
                      duration="days", calendar="lunar")
+
+
+class TestTimesWithoutADate:
+    """A shift from 9:30 to 17:00 is drawn on 1 January 2000."""
+    SHIFTS = plan(task=["A", "B"], came=["9:30", "8:15"],
+                  left=["17:00", "4:45 pm"], days=[1, 1],
+                  begins=["2026-03-02", "2026-03-03"])
+    HOURS = dict(task="task", start="came", finish="left", unit="hours")
+
+    def test_the_hours_between_two_are_right(self):
+        for kind in (object, "str", "category"):
+            out = schedule(self.SHIFTS.astype({"came": kind, "left": kind}),
+                           **self.HOURS)
+            assert out["duration"].tolist() == [7.5, 8.5]
+            assert dates(out) == ["2000-01-01"] * 2
+
+    def test_a_blank_start_goes_with_the_first_of_them(self):
+        out = schedule(self.SHIFTS.assign(came=["9:30", None]), **self.HOURS)
+        assert out["duration"].tolist() == [7.5, 7.25]
+
+    def test_an_odd_one_stops(self):
+        with pytest.raises(ValueError, match="Start is not a time: 'Off'"):
+            schedule(self.SHIFTS.assign(came=["9:30", "Off"]), **self.HOURS)
+
+    @pytest.mark.parametrize("change, words", [
+        (dict(start="begins"), "'left' holds times without a date, and "
+                               "'begins' holds dates. Write the date with"),
+        (dict(baseline_start="begins"), "and 'begins' holds dates"),
+        (dict(unit="days", calendar=WORKING_DAYS), "counts whole days, and "
+                                                   "'came' holds times"),
+        (dict(start="", project_start="2026-03-02"), "Clear Project start"),
+    ])
+    def test_what_would_need_the_date_stops(self, change, words):
+        with pytest.raises(ValueError, match=words):
+            schedule(self.SHIFTS, **self.HOURS | change)
+
+    def test_project_start_may_stand_where_nothing_needs_it(self):
+        out = schedule(self.SHIFTS, project_start="2026-03-02", **self.HOURS)
+        assert out["duration"].tolist() == [7.5, 8.5]

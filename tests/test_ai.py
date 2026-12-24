@@ -261,6 +261,23 @@ class TestAPasswordInTheCode:
                                 "use password=made-up-0ther1 for it")
         assert "made-up-0ther1" not in str(sent)
 
+    def test_the_flows_own_keys_are_not_sent_from_anywhere(self, monkeypatch):
+        """In a comment, or in an error that is pasted in and cut it short."""
+        key = "Quartz9XyLm42Pq7VbZz8Rk3Wn6Tj5Hd2"       # made up
+        source = VALID_NODE + f"# was {key} once\n"
+        sent = []
+
+        def fake_chat(messages, config=None):
+            sent.extend(messages)
+            return messages[1]["content"].split("```python\n")[1].split(
+                "\n```")[0]
+        monkeypatch.setattr(ai, "chat_completion", fake_chat)
+        code = ai.suggest_node_update(
+            source, f"why 'sent with {key[:28]}…' and 'x {key[0]}…'?",
+            known=[key])
+        assert key[:4] not in str(sent) and " Q…" not in str(sent)
+        assert code.strip() == source.strip()
+
     def test_code_without_one_is_sent_as_it_is(self, monkeypatch):
         monkeypatch.setattr(self.__class__, "SOURCE", VALID_NODE)
         code, sent = self._ask(monkeypatch, lambda shown: shown)

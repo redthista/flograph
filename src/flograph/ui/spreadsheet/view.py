@@ -20,8 +20,10 @@ submits held edits.
 """
 from __future__ import annotations
 
+import weakref
 from typing import Optional
 
+import shiboken6
 from PySide6.QtCore import (QEvent, QItemSelection, QItemSelectionModel,
                             QMimeData, QPoint, QRect, QSettings, Qt, QTimer,
                             Signal)
@@ -73,8 +75,14 @@ def _apply_date_formats(text: str) -> None:
 
 
 # custom formats saved in a previous session take effect as soon as any
-# spreadsheet UI loads (the engine's date columns parse via pandas anyway)
+# spreadsheet UI loads: they are for typing and pasting, so nowhere else
 _apply_date_formats(date_formats_setting())
+
+
+def _flow_of(host):
+    """The graph a grid's table is in, or None (yet). The pop-out editor's
+    host stands before the card's own."""
+    return getattr(getattr(host, "_inner", host), "_graph", None)
 
 
 def paint_hidden_mark(painter, rect, before: bool, after: bool,
@@ -262,8 +270,10 @@ class SpreadsheetView(QTableView):
     _frozen = None
     _actions = None
     _host = None
+    _flow = None
     _show_formulas = False
     _filters: dict = {}
+    _filter_names: list = []        # the columns, as the filters count them
     _filtered_rows: frozenset = frozenset()
     _folded_rows: frozenset = frozenset()
 
@@ -316,6 +326,7 @@ class SpreadsheetView(QTableView):
 
         self._actions = None
         self._host = None
+        self._flow = None     # the graph whose date order the grid follows
         self._show_formulas = False
         self._frozen = None   # freeze.FrozenPanes, made on first freeze
 
@@ -419,6 +430,7 @@ class SpreadsheetView(QTableView):
             model.row_heights_changed.connect(self.apply_row_heights)
             model.dataChanged.connect(self._reapply_filter)
             model.freeze_changed.connect(self._apply_freeze)
+            self.follow_date_order()
             model.edit_refused.connect(self._edit_refused)
             self._sync_column_widths()
             self._folded_rows = frozenset()
@@ -450,7 +462,7 @@ class SpreadsheetView(QTableView):
         clear restores the order captured before the first sort of this
         run."""
         model = self.sheet_model()
-        if model is None or model.read_only:
+        if model is None or model.read_only or not self.own_rows(0):
             return
         self._sorting = True
         try:
@@ -476,8 +488,9 @@ class SpreadsheetView(QTableView):
 
     def custom_sort(self) -> None:
         """Data ▸ Custom Sort…: the Sort dialog."""
-        from .sort_dialog import custom_sort
-        custom_sort(self)
+        if self.editable and self.own_rows(0):
+            from .sort_dialog import custom_sort
+            custom_sort(self)
 
     def _forget_sort(self, *_) -> None:
         """Drop the saved pre-sort order and the header indicator — any
@@ -488,7 +501,8 @@ class SpreadsheetView(QTableView):
 
     def clear_sort(self) -> None:
         """Menu entry point: restore the pre-sort row order."""
-        self._header_sort(0, "clear")
+        if self.has_active_sort:
+            self._header_sort(0, "clear")
 
     def sort_column(self, col: int, ascending: bool) -> None:
         self._header_sort(col, "asc" if ascending else "desc")
@@ -662,7 +676,8 @@ class SpreadsheetView(QTableView):
                     block = [[translate(text, row0 - origin[0],
                                         col0 - origin[1]) for text in row]
                              for row in cells]
-                model.set_cells((row0, col0), block, cell_formats=styles)
+                model.set_cells((row0, col0), block, cell_formats=styles,
+                                copied=True)
                 return
 
         block = parse_paste_text(mime.text())
@@ -678,7 +693,8 @@ class SpreadsheetView(QTableView):
         """Home ▸ Fill ▸ Series…: the Series dialog."""
         if self.editable and self._selection_rect() is not None:
             from .series_dialog import fill_series
-            fill_series(self)
+            with self.sheet_model().in_order():
+                fill_series(self)
 
     def write_series(self, plan, down: bool) -> None:
         """Write a Fill Series plan — [(first cell, values after it)] — as
@@ -699,7 +715,7 @@ class SpreadsheetView(QTableView):
             for k, value in enumerate(values, start=1):
                 r, c = (row + k, col) if down else (row, col + k)
                 block[r - r0][c - c0] = value
-        model.set_cells((r0, c0), block)
+        model.set_cells((r0, c0), block, copied=True)
 
     def fill_down_selection(self) -> None:
         """Ctrl+D: fill the selection from its top row; with a single row
@@ -850,6 +866,8 @@ class SpreadsheetView(QTableView):
         self._defer_autosize = defer
 
     def paintEvent(self, event) -> None:
+        if self._flow is None and _flow_of(self._host) is not None:
+            QTimer.singleShot(0, self, self.follow_date_order)
         if self._autosize_pending:
             self._autosize_pending = False
             # not inline: resizing columns changes geometry, and doing that
@@ -1392,7 +1410,31 @@ class SpreadsheetView(QTableView):
         """Who owns the grid: answers Submit/Discard and live/held, and can
         open the full editor. See binding.SheetHost."""
         self._host = host
+        self._flow = None
+        self.follow_date_order()
         self.actions.refresh()
+
+    def follow_date_order(self) -> None:
+        """Read dates as this table's flow does (Graph.date_order), now and
+        whenever that is changed. A card's grid is made before the card is
+        on a canvas, so the first paint asks again."""
+        flow, model = _flow_of(self._host), self.sheet_model()
+        if flow is None or model is None:
+            return
+        model.set_date_order(flow.date_order)
+        if flow is self._flow:
+            return
+        self._flow = flow
+        mine = weakref.ref(self)
+
+        def changed(_order) -> None:
+            view = mine()
+            if view is None or not shiboken6.isValid(view) \
+                    or view._flow is not flow:
+                flow.events.date_order_changed.disconnect(changed)
+            else:
+                view.follow_date_order()
+        flow.events.date_order_changed.connect(changed)
 
     @property
     def host(self):
@@ -1644,6 +1686,19 @@ class SpreadsheetView(QTableView):
 
     # ------------------------------------------------- rows and columns
 
+    def own_rows(self, first: int) -> bool:
+        """Whether the rows from `first` on are the user's own to sort, move
+        or take out; says so where they aren't. Those of the table's input
+        come back in its order with every run, and what was typed beside
+        them is joined to them by place (engine.merge_linked_sheet): moved
+        here, it would end up beside other rows."""
+        shown, known = self.sheet_model().rowCount(), self.host.input_rows()
+        if first >= (shown if known is None else min(shown, known)):
+            return True
+        self.say("The rows follow the table's input: sort or filter them in "
+                 "a step before or after this one.")
+        return False
+
     def insert_rows(self, below: bool = False) -> None:
         """Insert as many rows as are selected, above (or below) them —
         Excel's rule, so selecting three rows and inserting adds three."""
@@ -1656,8 +1711,40 @@ class SpreadsheetView(QTableView):
         else:
             count = len(rows)
             at = rows[-1] + 1 if below else rows[0]
+        if not self.own_rows(at):
+            return
         model.insert_rows_at(at, count)
         self.select_rows(list(range(at, at + count)))
+
+    def own_columns(self, cols: list[int], instead: str) -> bool:
+        """Whether these columns are the user's own to take out, or to put
+        others in front of; says so, and what to do `instead`, where they
+        aren't. Those of the table's input are back in front with every run,
+        and formulas would read other columns by the same letters."""
+        first = self.host.input_columns()
+        if first is None:
+            self.say("Turn off Drop Output for this table and run it first: "
+                     "the columns of its input aren't known."
+                     if self.host.drops_output() else
+                     "Run this table once first: the columns of its input "
+                     "aren't known yet.")
+            return False
+        names = self.sheet_model().sheet.column_names()
+        if not any(names[at] in first for at in cols):
+            return True
+        self.host.note_input()
+        self.say(f"The columns of the table's input come back in front with "
+                 f"every run. {instead}")
+        return False
+
+    def own_names(self, names: list[str]) -> bool:
+        """Whether columns of the user's own can have these names. One the
+        input has too would give way to the input's with the next run."""
+        taken = [n for n in names if n in (self.host.input_columns() or ())]
+        if taken:
+            self.say(f"The table's input has a column called {taken[0]}. "
+                     f"Choose another name.")
+        return not taken
 
     def insert_columns(self, right: bool = False) -> None:
         model = self.sheet_model()
@@ -1669,13 +1756,17 @@ class SpreadsheetView(QTableView):
         else:
             count = len(cols)
             at = cols[-1] + 1 if right else cols[0]
+        if at < model.columnCount() and not self.own_columns(
+                [at], "To add one, choose a place after them."):
+            return
         model.insert_columns_at(at, count)
         self.select_columns(list(range(at, at + count)))
 
     def delete_rows(self) -> None:
         model = self.sheet_model()
         rows = self.target_rows()
-        if model is None or not rows or not self.editable:
+        if model is None or not rows or not self.editable \
+                or not self.own_rows(rows[0]):
             return
         model.remove_rows_at(rows)
         self.select_rows([min(rows[0], model.rowCount() - 1)])
@@ -1683,7 +1774,9 @@ class SpreadsheetView(QTableView):
     def delete_columns(self) -> None:
         model = self.sheet_model()
         cols = self.target_columns()
-        if model is None or not cols or not self.editable:
+        if model is None or not cols or not self.editable \
+                or not self.own_columns(cols, "Hide them here, or leave them "
+                                              "out in a step before this one."):
             return
         model.remove_columns_at(cols)
         self.select_columns([min(cols[0], model.columnCount() - 1)])
@@ -1710,7 +1803,8 @@ class SpreadsheetView(QTableView):
         if model is None or not rows or not self.editable:
             return
         start = rows[0] + delta
-        if start < 0 or start + len(rows) > model.rowCount():
+        if start < 0 or start + len(rows) > model.rowCount() \
+                or not self.own_rows(min(rows[0], start)):
             return
         cols = self.target_columns()
         whole = self.whole_rows_selected()
@@ -1731,12 +1825,32 @@ class SpreadsheetView(QTableView):
             return
         rows = self.target_rows()
         whole = self.whole_columns_selected()
-        model.move_columns(cols, start)
-        moved = list(range(start, start + len(cols)))
+        moved, note = self.moved_columns(cols, start)
         if whole:
             self.select_columns(moved)
         else:
             self._select_block(rows[0], moved[0], rows[-1], moved[-1])
+        if note:
+            self.say(note)
+
+    def moved_columns(self, cols: list[int], to: int) -> tuple[list, str]:
+        """Move columns to start at `to`: where they are now, and what the
+        user should know of it, or ""."""
+        first = self.host.input_columns()
+        if first is None:
+            return cols, ("Run this table once before you move columns: the "
+                          "columns of its input aren't known yet.")
+        first = [name for name in self.sheet_model().sheet.column_names()
+                 if name in first]      # in the order the table has them
+        moved, check = self.sheet_model().move_columns(cols, to, first)
+        notes = []
+        if moved != list(range(to, to + len(cols))):
+            notes.append("The columns of the table's input stay in front, "
+                         "in its order.")
+        if check:
+            notes.append(f"Check {check}: its range holds other columns now, "
+                         f"or the same ones in another order.")
+        return moved, " ".join(notes)
 
     def _select_block(self, r0: int, c0: int, r1: int, c1: int) -> None:
         model = self.sheet_model()
@@ -1776,7 +1890,8 @@ class SpreadsheetView(QTableView):
             return
         rect = self._selection_rect()
         row0, col0 = (rect[0], rect[1]) if rect else (0, 0)
-        model.set_cells((row0, col0), block)
+        model.set_cells((row0, col0), block,
+                        copied=mime.hasFormat(MIME_CELLS))
 
     def clipboard_cells(self):
         """What is on the clipboard as cells: (values, sources, origin).
@@ -1837,12 +1952,14 @@ class SpreadsheetView(QTableView):
             model.paste_formats((row0, col0), arrange_block(
                 styles, transpose=transpose, fill_to=fill_to))
             return True
-        block = special_block(
-            values=values, sources=sources, origin=origin, at=(row0, col0),
-            target=lambda r, c: (model.cell_source(r, c),
-                                 model.computed_value(r, c)),
-            what=what, op=op, skip_blanks=skip_blanks, transpose=transpose,
-            fill_to=fill_to)
+        with model.in_order():
+            block = special_block(
+                values=values, sources=sources, origin=origin,
+                at=(row0, col0),
+                target=lambda r, c: (model.cell_source(r, c),
+                                     model.computed_value(r, c)),
+                what=what, op=op, skip_blanks=skip_blanks,
+                transpose=transpose, fill_to=fill_to)
         if not block:
             return False
         formats = None
@@ -1852,7 +1969,8 @@ class SpreadsheetView(QTableView):
             formats = [[False if text is None else fmt
                         for text, fmt in zip(line, fmts)]
                        for line, fmts in zip(block, formats)]
-        model.set_cells((row0, col0), block, cell_formats=formats)
+        model.set_cells((row0, col0), block, cell_formats=formats,
+                        copied=sources is not None)
         return True
 
     def paste_transposed(self) -> None:
@@ -1915,19 +2033,28 @@ class SpreadsheetView(QTableView):
         model = self.sheet_model()
         if model is None or not 0 <= col < model.columnCount() or model.read_only:
             return
+        if not self.own_columns([col], "Rename it in a step before this one."):
+            return
         current = model.sheet.columns[col].name
         from .menus import ask_text
         name = ask_text(self, "Rename column",
                         "New name for this column. Formulas that use "
                         f"[{current}] or [@{current}] follow the new name.",
                         current)
-        if name and name != current:
-            model.rename_column(col, name)
+        name = str(name or "").strip()
+        if not name or name == current or not self.own_names([name]):
+            return
+        if name in model.sheet.column_names():
+            self.say(f"There is already a column called “{name}”.")
+            return
+        model.rename_column(col, name)
 
     def promote_current_row(self) -> None:
         model = self.sheet_model()
         rows = self.target_rows()
-        if model is not None and rows:
+        if model is not None and rows and self.own_rows(rows[0]) \
+                and self.own_columns([0], "Rename them in a step before this "
+                                     "one."):
             model.promote_row_to_header(rows[0])
 
     # ----------------------------------------------------- number formats
@@ -1958,7 +2085,8 @@ class SpreadsheetView(QTableView):
         cols = self.target_columns()
         if cols and self.editable:
             from .numfmt_dialog import edit_number_format
-            edit_number_format(self, cols)
+            with self.sheet_model().in_order():
+                edit_number_format(self, cols)
 
     # ---------------------------------------------------- data validation
 
@@ -1967,7 +2095,8 @@ class SpreadsheetView(QTableView):
         cols = self.target_columns()
         if cols and self.editable:
             from .validation_dialog import edit_validation
-            edit_validation(self, cols)
+            with self.sheet_model().in_order():
+                edit_validation(self, cols)
 
     # ----------------------------------------------------- find & select
 
@@ -2503,7 +2632,9 @@ class SpreadsheetView(QTableView):
 
     def text_to_columns(self) -> None:
         """Data ▸ Text to Columns…: split the current column."""
-        if self.editable and self.currentIndex().isValid():
+        if self.editable and self.currentIndex().isValid() \
+                and self.own_columns([self.currentIndex().column()],
+                                     "Split it in a step before this one."):
             from .split_dialog import text_to_columns
             text_to_columns(self)
 
@@ -2521,6 +2652,8 @@ class SpreadsheetView(QTableView):
         if model is None:
             return 0
         dupes = self.duplicate_rows(cols)
+        if dupes and not self.own_rows(dupes[0]):
+            return 0
         shown = sum(1 for r in range(model.rowCount())
                     if not self.row_filtered(r))
         if dupes:
@@ -2730,6 +2863,7 @@ class SpreadsheetView(QTableView):
             self._filters.pop(col, None)
         else:
             self._filters[col] = set(allowed)
+            self._filter_names = self.sheet_model().sheet.column_names()
         self._reapply_filter()
 
     def clear_filters(self) -> None:
@@ -2904,8 +3038,14 @@ class SpreadsheetView(QTableView):
             return
         if not self._filters and not self._filtered_rows:
             return
-        self._filters = {c: v for c, v in self._filters.items()
-                         if c < model.columnCount()}
+        # a filter goes where its column went, and goes with a deleted one;
+        # with other names in the same number, columns were renamed in place
+        was, names = self._filter_names, model.sheet.column_names()
+        if len(names) != len(was) or sorted(names) == sorted(was):
+            self._filters = {
+                c if names[c:c + 1] == [was[c]] else names.index(was[c]): v
+                for c, v in self._filters.items() if was[c] in names}
+        self._filter_names = names
         self._filtered_rows = {
             row for row in range(model.rowCount())
             if any(model.value_text(row, col) not in allowed

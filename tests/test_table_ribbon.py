@@ -258,6 +258,18 @@ class TestCommands:
         assert model.sheet.column_names() == ["b", "a", "c"]
         assert view.selected_columns() == [1]
 
+    def test_moving_a_column_says_which_sum_it_changed(self, qtbot,
+                                                       monkeypatch):
+        view, model = _view(qtbot, _data(rows=[["1", "2", "=SUM(A1:B1)"]]))
+        said = []
+        monkeypatch.setattr(view, "say", said.append)
+        view.select_columns([1])
+        view.actions["col_move_left"].trigger()
+        assert model.value_text(0, 2) == "3" and not said
+        view.select_columns([2])
+        view.actions["col_move_left"].trigger()
+        assert said and "Check B1" in said[0]
+
     def test_fill_right_shifts_references(self, qtbot):
         view, model = _view(qtbot, _data(rows=[["=A2", "", ""],
                                                ["5", "6", "7"]]))
@@ -310,6 +322,34 @@ class TestGridFeatures:
         assert model.rowCount() == 4               # only the view changed
         assert view.is_column_filtered(1)
         view.clear_filters()
+        assert not any(view.isRowHidden(r) for r in range(4))
+
+    @pytest.mark.parametrize("edit,at", [
+        (lambda v, m: v._col_move._move([1], 0), 0),
+        (lambda v, m: v._col_move._move([0], 3), 0),
+        (lambda v, m: m.insert_columns_at(0), 2),
+        (lambda v, m: m.remove_columns_at([0]), 0),
+        (lambda v, m: m.rename_column(1, "other"), 1),
+        (lambda v, m: m.set_sheet(_data([["", "1", "x"], ["", "2", "y"],
+                                         ["", "3", "z"], ["", "4", "w"]],
+                                        ("c", "a", "b"))), 2),
+    ], ids=["moved", "another moved", "inserted", "deleted", "renamed",
+            "undone"])
+    def test_a_filter_goes_with_its_column(self, qtbot, edit, at):
+        view, model = _view(qtbot)
+        view.set_column_filter(1, {"x", "z"})
+        edit(view, model)
+        assert [view.is_column_filtered(c)
+                for c in range(model.columnCount())] == [
+            c == at for c in range(model.columnCount())]
+        assert [view.row_filtered(r) for r in range(4)] == [
+            False, True, False, True]
+
+    def test_a_filter_goes_with_a_deleted_column(self, qtbot):
+        view, model = _view(qtbot)
+        view.set_column_filter(1, {"x", "z"})
+        model.remove_columns_at([1])
+        assert not view.is_column_filtered(1)
         assert not any(view.isRowHidden(r) for r in range(4))
 
     def test_deleting_filtered_selection_skips_hidden_rows(self, qtbot):

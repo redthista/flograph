@@ -87,6 +87,7 @@ class DashboardScene(QGraphicsScene, ContentFittedSceneRect):
         engine.node_succeeded.connect(self._on_node_ran)
         engine.node_failed.connect(self._on_node_ran)
         engine.request_changed.connect(self._on_request_changed)
+        engine.run_finished.connect(self._on_run_finished)
 
         page = graph.pages.get(page_id)
         if page is not None:
@@ -102,6 +103,7 @@ class DashboardScene(QGraphicsScene, ContentFittedSceneRect):
         self.engine.node_succeeded.disconnect(self._on_node_ran)
         self.engine.node_failed.disconnect(self._on_node_ran)
         self.engine.request_changed.disconnect(self._on_request_changed)
+        self.engine.run_finished.disconnect(self._on_run_finished)
         for item in self.tile_items.values():
             item.dispose()
 
@@ -258,6 +260,12 @@ class DashboardScene(QGraphicsScene, ContentFittedSceneRect):
 
     def _on_node_ran(self, node_id: str, *args) -> None:
         self.refresh_node_tiles(node_id)
+
+    def _on_run_finished(self, *_args) -> None:
+        """A tile that waits for a step above its own hears here whether
+        that one stopped, or works again."""
+        for item in self.tile_items.values():
+            item.refresh_reason()
 
     def refresh_node_tiles(self, node_id: str) -> None:
         """Re-read the cache for every tile bound to this node. The one

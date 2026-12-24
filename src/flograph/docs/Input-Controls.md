@@ -25,7 +25,12 @@ is the other shape — a card for entering one complete record.
 Options and bounds can come from the control's own input ports: wire a
 column into a Choice's or Multi Choice's `options` and the picks are that
 column's values; wire a date column into a Date Range's `minimum` and
-`maximum` and it is pinned to the period the data covers.
+`maximum` and it is pinned to the period the data covers. A column of numbers
+or dates held as text works as well: the limit is its largest number or latest
+date, with 03/04/2026 read in the
+[[Numbers Dates and Blanks#The date order of a flow|flow's date order]]. If a
+wired column can't be used, the control goes by its own setting and the Log
+says why.
 
 Every control carries the same **Behaviour** settings in its Properties,
 folded under their own heading, whatever its shape — including a control
@@ -189,7 +194,14 @@ node's error; the other fields keep working.
 **Nothing set filters nothing.** A new panel passes every row — a choice
 starts on "(All)", a slider and a date at the end of their column's range, a
 between and a date range on the whole range — and each field narrows the
-table only once someone uses it.
+table only once someone uses it. With a `default=` a field is in use from the
+start, but a date has no default. If the table doesn't have the column of a
+field, what is set there filters nothing, and an amber triangle says so.
+
+Numbers and dates held as text work too. Dates such as 03/04/2026 are read in the
+[[Numbers Dates and Blanks#The date order of a flow|flow's date order]]. A column
+with dates that can't be in that order stops the panel, with a button that puts
+Convert Types in front.
 
 **Fields filter each other.** The **Fields filter** setting says how:
 

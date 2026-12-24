@@ -138,9 +138,11 @@ class ManagedFolder:
         return pd.DataFrame(rows).reindex(columns=columns)
 
 
-def read_table(folder, name, *, format="auto", separator=",", sheet="", encoding="utf-8"):
-    """Shared tabular reader for file readers and row-directed lookups."""
-    import pandas as pd
+def read_table(folder, name, *, format="auto", separator=",", sheet="", encoding="utf-8", ctx=None):
+    """Shared tabular reader for file readers and row-directed lookups. What
+    there is to say about the file goes to `ctx`."""
+    from .. import readers
+    ctx = ctx or readers.Notes()
     if not isinstance(folder, ManagedFolder):
         raise TypeError("Connect a Managed Folder to folder")
     fmt = format
@@ -170,30 +172,22 @@ def read_table(folder, name, *, format="auto", separator=",", sheet="", encoding
             if len(members) != 1:
                 raise ValueError("A compressed lookup ZIP must contain exactly one file")
             raw = archive.read(members[0])
-    with io.BytesIO(raw) as stream:
-        if fmt == "csv":
-            if bare_name.lower().endswith(".tsv") and separator == ",":
-                separator = "\t"
-            if separator == "\\t":
-                separator = "\t"
-            if separator == "auto":
-                return pd.read_csv(stream, sep=None, engine="python", encoding=encoding)
-            return pd.read_csv(stream, sep=separator, encoding=encoding)
-        if fmt == "excel":
-            chosen_sheet = sheet if sheet not in (None, "") else 0
-            engine = None
-            if PurePosixPath(bare_name).suffix.lower() in (".xls", ".xlsb", ".ods"):
-                from importlib.util import find_spec
-                if find_spec("python_calamine") is not None:
-                    engine = "calamine"
-            with pd.ExcelFile(stream, engine=engine) as workbook:
-                if (isinstance(chosen_sheet, str) and chosen_sheet.isdigit()
-                        and chosen_sheet not in workbook.sheet_names):
-                    chosen_sheet = int(chosen_sheet)
-                return workbook.parse(sheet_name=chosen_sheet)
-        if fmt == "json":
-            return pd.read_json(stream, encoding=encoding,
-                                lines=bare_name.lower().endswith((".jsonl", ".ndjson")))
-        if fmt == "parquet":
-            return pd.read_parquet(stream)
+    if fmt == "csv":
+        separator = (separator or ",").replace("\\t", "\t")
+        sniff = separator == "auto"
+        return readers.read_csv(
+            ctx, raw, encoding=(encoding or "").strip(), header=0,
+            sep=None if sniff else separator,
+            engine="python" if sniff else "c",
+            tabs=bare_name.lower().endswith(".tsv"))
+    if fmt == "excel":
+        return readers.read_excel(ctx, raw, sheet=sheet or 0, name=bare_name,
+                                  header=0)[0][1]
+    if fmt == "json":
+        return readers.read_json(
+            ctx, raw, encoding=(encoding or "").strip(),
+            layout="lines" if bare_name.lower().endswith(
+                (".jsonl", ".ndjson")) else None)
+    if fmt == "parquet":
+        return readers.read_parquet(ctx, raw)
     raise ValueError(f"Cannot read {name!r} as a table; use CSV, Excel, JSON or Parquet")

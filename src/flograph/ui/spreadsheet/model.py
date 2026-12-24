@@ -15,13 +15,17 @@ from typing import Optional
 from PySide6.QtCore import QAbstractTableModel, QModelIndex, Qt, Signal
 from PySide6.QtGui import QBrush, QColor
 
+from flograph.core import dates
 from flograph.core.sheet.numfmt import format_value_as, parse_typed
+from flograph.core.sheet.engine import exact_whole
+from flograph.core.sheet.schema import (day_cell, normalize_date, truth,
+                                        typed_date)
 from flograph.core.sheet import validation as _validation
 
 from ..table_delegate import BAR_ROLE, DECOR_ROLE, ICON_ROLE, NOTE_ROLE
 from flograph.core.sheet import (COLUMN_TYPES, FormulaError, Sheet,
                                  SheetEvaluator, format_value, is_formula,
-                                 normalize_date, parse_sheet,
+                                 parse_sheet,
                                  rename_column_in_formulas, sheet_to_dict,
                                  translate, validate_cell)
 
@@ -95,6 +99,15 @@ def _wrap_if_lines(sheet: Sheet, row: int, col: int, text: str) -> None:
             sheet.set_cell_format(row, col, {**fmt, "wrap": True})
 
 
+def _typed(text: str, spec, copied: bool = False) -> str:
+    """What to store when `text` is typed or pasted into this column: £1,200
+    as its number format has it, a date in one of this PC's own formats as
+    ISO. `copied` is text out of a grid, and not a person's typing."""
+    if spec.type == "date" and not is_formula(text):
+        text = typed_date(text, copied)
+    return parse_typed(text, spec.format)
+
+
 def _brush(hex_color: str) -> QBrush:
     if hex_color not in _BRUSHES:
         _BRUSHES[hex_color] = QBrush(QColor(hex_color))
@@ -130,6 +143,7 @@ class SheetModel(QAbstractTableModel):
     def __init__(self, sheet=None, parent=None) -> None:
         super().__init__(parent)
         self._sheet = parse_sheet(sheet) if sheet is not None else parse_sheet(None)
+        self._date_order = dates.DAY
         # conditional formatting: the rules (Show Table's language, from the
         # node's `rules` param) and what they make of the current values
         self._rules_text = ""
@@ -139,6 +153,25 @@ class SheetModel(QAbstractTableModel):
         self._syncing = False
         self._read_only = False
 
+    # -------------------------------------------------------- date order
+
+    def in_order(self):
+        """`with model.in_order():` — dates read as this flow reads them."""
+        return dates.using(self._date_order)
+
+    def set_date_order(self, order: str) -> None:
+        """Read 03/04/2026 as the flow does ("month", or else day first).
+        The view says so, which knows whose table this is."""
+        order = dates.MONTH if order == dates.MONTH else dates.DAY
+        if order == self._date_order:
+            return
+        self._date_order = order
+        self._recalc()
+        if self._sheet.n_rows and self._sheet.n_cols:
+            self.dataChanged.emit(
+                self.index(0, 0),
+                self.index(self._sheet.n_rows - 1, self._sheet.n_cols - 1))
+
     # ------------------------------------------------ conditional formatting
 
     def _recalc(self, changed=None) -> None:
@@ -147,11 +180,12 @@ class SheetModel(QAbstractTableModel):
         re-evaluated (core/sheet/engine.SheetEvaluator); the evaluator
         itself falls back to a full pass when the change is structural."""
         evaluator = getattr(self, "_evaluator", None)
-        if changed is not None and evaluator is not None:
-            self._result = evaluator.update(self._sheet, changed)
-        else:
-            self._evaluator = SheetEvaluator(self._sheet)
-            self._result = self._evaluator.result
+        with self.in_order():
+            if changed is not None and evaluator is not None:
+                self._result = evaluator.update(self._sheet, changed)
+            else:
+                self._evaluator = SheetEvaluator(self._sheet)
+                self._result = self._evaluator.result
         self._cf_clear()
 
     def _cf_clear(self) -> None:
@@ -200,7 +234,10 @@ class SheetModel(QAbstractTableModel):
                       for v in (row[c] for row in self._result.values)]
             series = pd.Series(values, dtype=object)
             if spec.type not in ("text", "date", "bool"):
-                numeric = pd.to_numeric(series, errors="coerce")
+                exact = (None if any(isinstance(v, str) for v in values)
+                         else exact_whole(values))
+                numeric = (pd.to_numeric(series, errors="coerce")
+                           if exact is None else pd.Series(exact))
                 if int(numeric.notna().sum()) == int(series.notna().sum()):
                     series = numeric
             columns[c] = series
@@ -232,8 +269,9 @@ class SheetModel(QAbstractTableModel):
             if stats is None:
                 stats = column_stats(series)
             try:
-                styles = evaluate_column(series, [rule], stats, frame=frame,
-                                         memo=self._cf_memo)
+                with self.in_order():
+                    styles = evaluate_column(series, [rule], stats,
+                                             frame=frame, memo=self._cf_memo)
             except Exception:
                 # this runs inside data(), mid-paint: an exception escaping
                 # here takes the process down. One rule that cannot be drawn
@@ -253,7 +291,8 @@ class SheetModel(QAbstractTableModel):
             if not self._row_rule(rule):
                 continue
             try:
-                found.append((i, evaluate_rows(frame, [rule])))
+                with self.in_order():
+                    found.append((i, evaluate_rows(frame, [rule])))
             except Exception:
                 continue
         self._cf_rows = found
@@ -322,11 +361,23 @@ class SheetModel(QAbstractTableModel):
 
     def _invalid(self, row: int, col: int, source: str) -> Optional[str]:
         spec = self._sheet.columns[col]
-        problem = validate_cell(source, spec.type, spec.choices, spec.strict)
-        if problem or not spec.validation:
-            return problem
-        return _validation.check(source, spec.validation,
-                                 self._row_has_data(row))
+        if spec.type != "date" and not spec.validation:     # most cells
+            return validate_cell(source, spec.type, spec.choices, spec.strict)
+        with self.in_order():
+            problem = validate_cell(source, spec.type, spec.choices,
+                                    spec.strict)
+            if problem or not spec.validation:
+                return problem
+            return _validation.check(day_cell(source, spec.type),
+                                     spec.validation,
+                                     self._row_has_data(row))
+
+    def _formatted(self, value, fmt):
+        """`value` as its column's number or date format shows it."""
+        if not isinstance(value, str):      # a date is text here
+            return format_value_as(value, fmt)
+        with self.in_order():
+            return format_value_as(value, fmt)
 
     def _row_has_data(self, row: int) -> bool:
         return any(text.strip() for text in self._sheet.rows[row])
@@ -373,6 +424,12 @@ class SheetModel(QAbstractTableModel):
             return self._sheet.cell(row, col)
         return ""
 
+    def fill_source(self, row: int, col: int) -> str:
+        """A cell as a fill goes on from it: after 12-05-26 comes the next
+        day in a Date column, and elsewhere the next code."""
+        with self.in_order():
+            return day_cell(self.cell_source(row, col), self.column_type(col))
+
     def cell_error(self, row: int, col: int) -> Optional[str]:
         return self._result.errors.get((row, col))
 
@@ -407,7 +464,10 @@ class SheetModel(QAbstractTableModel):
         # the helper tables on offer aren't part of the sheet's saved
         # form, so a newly wired helper changes nothing the check below sees
         self._sheet.helpers = [dict(h) for h in parsed.helpers]
-        if sheet_to_dict(parsed) == sheet_to_dict(self._sheet):
+        before, parsed.before, self._sheet.before = parsed.before, None, None
+        same = sheet_to_dict(parsed) == sheet_to_dict(self._sheet)
+        parsed.before = self._sheet.before = before     # not in the grid
+        if same:
             return
         # folds are view state: a group over the same rows stays folded
         # through an undo or a linked refresh
@@ -537,7 +597,7 @@ class SheetModel(QAbstractTableModel):
                 if style.text is not None:
                     return style.text
             if fmt is not None:
-                shown = format_value_as(value, fmt)
+                shown = self._formatted(value, fmt)
                 if shown is not None:
                     return shown[0]
             return format_value(value)
@@ -547,9 +607,7 @@ class SheetModel(QAbstractTableModel):
             # a blank bool cell is an unticked box, as in Excel — and goes
             # down the flow as FALSE (nodes/io/table.py), so what it shows
             # and what it sends agree
-            if source.strip().upper() == "TRUE":
-                return _CHECKED
-            return _UNCHECKED
+            return _CHECKED if truth(source) else _UNCHECKED
         if role == _TOOLTIP:
             note = self._sheet.notes.get((row, col))
             tip = self._cell_tip(row, col, source, style)
@@ -566,7 +624,7 @@ class SheetModel(QAbstractTableModel):
             if style is not None and style.fg:
                 return QBrush(QColor(style.fg))
             if fmt is not None:
-                shown = format_value_as(value, fmt)
+                shown = self._formatted(value, fmt)
                 if shown is not None and shown[1]:
                     return _NEGATIVE_BRUSH
             own = self._sheet.styles.get((row, col))
@@ -649,11 +707,15 @@ class SheetModel(QAbstractTableModel):
             if rule and rule.get("stop"):
                 # Excel's Stop alert: a typed value that breaks the rule is
                 # turned away (the view puts the editor back to try again)
-                typed = parse_typed(text, self._sheet.columns[col].format)
+                typed = _typed(text, self._sheet.columns[col],
+                               text == self._sheet.cell(row, col))
                 row_has_data = typed.strip() != "" or any(
                     t.strip() for i, t in enumerate(self._sheet.rows[row])
                     if i != col)
-                why = _validation.check(typed, rule, row_has_data)
+                with self.in_order():
+                    why = _validation.check(
+                        day_cell(typed, self._sheet.columns[col].type), rule,
+                        row_has_data)
                 if why:
                     self.edit_refused.emit(row, col, text, why)
                     return False
@@ -661,10 +723,9 @@ class SheetModel(QAbstractTableModel):
         return False
 
     def _set_cell_text(self, row: int, col: int, text: str) -> bool:
-        # a formatted column takes what its format looks like: "£1,200",
-        # "25%" (core/sheet/numfmt.parse_typed)
-        text = parse_typed(text, self._sheet.columns[col].format)
-        if self._sheet.cell(row, col) == text:
+        was = self._sheet.cell(row, col)
+        text = _typed(text, self._sheet.columns[col], text == was)
+        if text == was:
             return True
         self._sheet.set_cell(row, col, text)
         _wrap_if_lines(self._sheet, row, col, text)
@@ -674,20 +735,21 @@ class SheetModel(QAbstractTableModel):
     # -------------------------------------------------------- cell edits
 
     def set_cells(self, origin: tuple[int, int], block: list[list[str]],
-                  cell_formats=None) -> None:
+                  cell_formats=None, copied: bool = False) -> None:
         """Write a rectangular block of raw sources at origin, growing the
         grid as needed. A None in the block leaves that cell alone (Paste
         Special's Skip Blanks). `cell_formats`, when given, is a matching block
         of cell formats laid down in the same edit: a dict sets one, None
-        clears it, False leaves it. One mutation -> one undo step."""
+        clears it, False leaves it. `copied` says the texts came out of a
+        grid (see _typed). One mutation -> one undo step."""
         if self._read_only:
             return
         if not block or all(text is None for row in block for text in row):
             return
         row0, col0 = origin
-        formats = [c.format for c in self._sheet.columns]
-        block = [[parse_typed(text, formats[col0 + dc])
-                  if text is not None and col0 + dc < len(formats) else text
+        specs = self._sheet.columns
+        block = [[_typed(text, specs[col0 + dc], copied)
+                  if text is not None and col0 + dc < len(specs) else text
                   for dc, text in enumerate(row)] for row in block]
         self._structural(lambda sheet: self._paste_into(
             sheet, row0, col0, block, cell_formats))
@@ -719,12 +781,11 @@ class SheetModel(QAbstractTableModel):
                  if 0 <= r < self._sheet.n_rows and 0 <= c < self._sheet.n_cols]
         if not cells:
             return
-        formats = [c.format for c in self._sheet.columns]
 
         def mutate(sheet: Sheet) -> None:
             for r, c in cells:
                 value = translate(text, r - anchor[0], c - anchor[1])
-                sheet.set_cell(r, c, parse_typed(value, formats[c]))
+                sheet.set_cell(r, c, _typed(value, sheet.columns[c]))
                 _wrap_if_lines(sheet, r, c, value)
         self._structural(mutate, reset=False)
 
@@ -1082,7 +1143,8 @@ class SheetModel(QAbstractTableModel):
             if tr1 > sr1 or tr0 < sr0:
                 down = tr1 > sr1
                 for col in range(sc0, sc1 + 1):
-                    seed = [sheet.cell(r, col) for r in range(sr0, sr1 + 1)]
+                    seed = [self.fill_source(r, col)
+                            for r in range(sr0, sr1 + 1)]
                     if down:
                         rows = range(sr1 + 1, tr1 + 1)
                     else:
@@ -1095,7 +1157,8 @@ class SheetModel(QAbstractTableModel):
             elif tc1 > sc1 or tc0 < sc0:
                 right = tc1 > sc1
                 for row in range(sr0, sr1 + 1):
-                    seed = [sheet.cell(row, c) for c in range(sc0, sc1 + 1)]
+                    seed = [self.fill_source(row, c)
+                            for c in range(sc0, sc1 + 1)]
                     if right:
                         cols = range(sc1 + 1, tc1 + 1)
                     else:
@@ -1175,16 +1238,24 @@ class SheetModel(QAbstractTableModel):
         self._structural(lambda sheet: sheet.remove_columns(indices))
 
     def move_rows(self, indices, to: int) -> None:
-        """Move rows as a block to start at `to` (formulas keep their
-        addresses, as after a sort)."""
+        """Move rows as a block to start at `to`, each with its formulas
+        still reading their own row, as after a sort."""
         if self._read_only:
             return
         self._structural(lambda sheet: sheet.move_rows(indices, to))
 
-    def move_columns(self, indices, to: int) -> None:
+    def move_columns(self, indices, to: int, first=()) -> tuple[list, str]:
+        """Sheet.move_columns as one edit."""
+        done = list(indices), ""
         if self._read_only:
-            return
-        self._structural(lambda sheet: sheet.move_columns(indices, to))
+            return done
+
+        def mutate(sheet: Sheet) -> None:
+            nonlocal done
+            done = sheet.move_columns(indices, to, first)
+
+        self._structural(mutate)
+        return done
 
     def column_choice_source(self, col: int) -> Optional[dict]:
         """Where a column's dropdown list is read from — {"input", "column"}
@@ -1307,7 +1378,23 @@ class SheetModel(QAbstractTableModel):
         series = self._frame().iloc[:, col]
         if rows is not None:
             series = series.iloc[list(rows)]
-        return aggregate(series, how)
+        with self.in_order():
+            if how in ("min", "max") and self.column_type(col) == "date":
+                return self._furthest_date(series, how)
+            return aggregate(series, how)
+
+    @staticmethod
+    def _furthest_date(cells, how: str):
+        """The earliest or latest of a Date column, as its cell has it. None
+        where one is the other way round, which the grid shows in red."""
+        try:
+            times = dates.to_dates(cells.map(
+                lambda v: format_value(v) if v is not None else v), "").dropna()
+        except ValueError:
+            return None
+        if not len(times):
+            return None
+        return cells[times.idxmin() if how == "min" else times.idxmax()]
 
     def total_text(self, col: int, rows=None) -> str:
         """The total as the Total Row shows it: in the column's number
@@ -1319,7 +1406,7 @@ class SheetModel(QAbstractTableModel):
             return ""
         fmt = self._sheet.columns[col].format
         if fmt is not None and self.column_total(col) in UNIT_AGGS:
-            shown = format_value_as(value, fmt)
+            shown = self._formatted(value, fmt)
             if shown is not None:
                 return shown[0]
         if isinstance(value, float):
@@ -1374,14 +1461,19 @@ class SheetModel(QAbstractTableModel):
             sheet.set_column_type(col, col_type)
             if col_type == "date":
                 # convert what we can read ("23/07/2026", "Jul 5, 2026", …)
-                # to ISO; anything unreadable stays put and flags red
+                # to ISO; anything unreadable stays put and flags red, and
+                # a month alone (2026-04) stays the label it is. With
+                # one that is the other way round (04/25/2026) none is: the
+                # flow's order is wrong for the rest as well, and once they
+                # are ISO nobody can tell
+                cells = {row[col] for row in sheet.rows
+                         if row[col] and not is_formula(row[col])}
+                typed = {text: typed_date(text) for text in cells}
+                if not any(dates.other_way(t) for t in typed.values()):
+                    typed = {text: normalize_date(day_cell(day, "date"))
+                             or day for text, day in typed.items()}
                 for row in sheet.rows:
-                    text = row[col]
-                    if not text or is_formula(text):
-                        continue
-                    normalized = normalize_date(text)
-                    if normalized is not None and normalized != text:
-                        row[col] = normalized
+                    row[col] = typed.get(row[col], row[col])
             elif col_type == "bool":
                 # yes/no, 1/0, y/n, true/false become TRUE/FALSE so they show
                 # as tick boxes; anything else stays put and flags red
@@ -1449,15 +1541,14 @@ class SheetModel(QAbstractTableModel):
             self.row_heights_changed.emit()
 
     def sort_by(self, col: int, ascending: bool = True) -> None:
-        if self._read_only:
-            return
-        self._structural(lambda sheet: sheet.sort_by(col, ascending))
+        self.sort_levels([(col, ascending, False)])
 
     def sort_levels(self, levels) -> None:
         """Several sort levels as one undo step (the Sort dialog)."""
         if self._read_only:
             return
-        self._structural(lambda sheet: sheet.sort_levels(levels))
+        self._structural(
+            lambda sheet: sheet.sort_levels(levels, self._result.values))
 
     def sort(self, column: int, order=Qt.AscendingOrder) -> None:
         """Header-click entry point (Qt calls it 'sort'). Routes through
@@ -1502,7 +1593,8 @@ class SheetModel(QAbstractTableModel):
         before = sheet_to_dict(self._sheet)
         if reset:
             self.beginResetModel()
-        mutate(self._sheet)
+        with self.in_order():
+            mutate(self._sheet)
         self._recalc()
         if reset:
             self.endResetModel()

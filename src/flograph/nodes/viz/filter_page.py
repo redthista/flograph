@@ -18,10 +18,17 @@ change, "apply" buffers edits until the Apply button is pressed (Clear
 always applies at once). The page writes the "Filters" param, which is why
 that box exists — it is the filter state as JSON, and clearing it clears
 every filter. Dates are detected, not just declared: a text column that
-reads as dates (2024-01-31, 31/01/2024, …) gets the date picker too.
+reads as dates (2024-01-31, 31/01/2024, …) gets the date picker too, and is
+read in the flow's date order.
+
+A contains box looks for the text as it is typed, so a point or a bracket is
+just that. A tick on a number is matched by value: 2026 and 2026.0 are one.
 
 Nulls follow "Keep nulls": on, a blank row survives a filter on its column;
 off, it doesn't. Counts beside each value are display only.
+
+A saved filter whose column has gone, or now holds something else, is not
+used, and the step says so: every row passes it until you set it again.
 
 Numbers filter on one track with two handles, Power BI-style, with the
 picked span filled in. Handles snap to "Slider step" (automatic by
@@ -34,7 +41,7 @@ search boxes, All/None, reset links, number boxes and counts.
 NODE = {
     "label": "Filter Page",
     "category": "Viz",
-    "version": "1.1",
+    "version": "1.2",
     "card": "webview",
     # Lets the page write this node's "filters" param, which re-runs this
     # node and everything downstream — the same bargain a Slicer tick makes.
@@ -96,6 +103,10 @@ PARAMS = [
 
 #: Filter kinds the "filters" param may hold, per column.
 _KINDS = ("include", "range", "dates", "contains")
+
+#: The kind of rule each kind of column takes.
+_RULE_FOR = {"categorical": "include", "numeric": "range", "date": "dates",
+             "text": "contains"}
 
 #: Marker the page never sends as a real value; nulls are governed by
 #: "Keep nulls" instead (see the docstring), so there is no blank tickbox
@@ -503,13 +514,20 @@ _PAGE = """
 """
 
 
-def _column_list(value):
-    """A comma-separated columns param as a list of names, blanks dropped."""
-    if value is None:
-        return []
-    if isinstance(value, (list, tuple)):
-        return [str(v).strip() for v in value if str(v).strip()]
-    return [c.strip() for c in str(value).split(",") if c.strip()]
+def _named(table, names, setting, label):
+    """Which of `names`, one for each column, a columns param lists."""
+    from flograph.core import headings
+
+    if isinstance(setting, (list, tuple)):
+        setting = headings.join(setting)
+    try:
+        found = headings.find_all(table, setting, each=True)
+    except ValueError as exc:
+        raise ValueError(f"{label!r} has a name that is not in the table. "
+                         f"{exc}") from None
+    found = {(type(column), column) for column in found}
+    return {name for name, column in zip(names, table.columns)
+            if (type(column), column) in found}
 
 
 def _parse_state(raw):
@@ -551,46 +569,80 @@ def _parse_state(raw):
     return clean
 
 
-def _detects_as_dates(series):
-    """Whether a non-numeric, non-datetime column reads as dates.
+#: What a saved filter was, and what a column is now, in words.
+_SAVED_AS = {"include": "ticks in a list", "range": "a range of numbers",
+             "dates": "a range of dates", "contains": "a text to look for"}
+_SHOWS = {"categorical": "shows as a list of values",
+          "numeric": "holds numbers", "date": "holds dates",
+          "text": "shows as a box for text"}
+
+
+def _holds_back(rule):
+    """Whether a saved rule could keep a row out, on the column it was for."""
+    parts = {"range": ("min", "max"), "dates": ("from", "to"),
+             "contains": ("text",)}.get(rule["kind"])
+    return parts is None or any(
+        rule.get(part) is not None and str(rule[part]).strip()
+        for part in parts)
+
+
+def _detects_as_dates(series, saved):
+    """How a non-numeric, non-datetime column reads as dates: "date",
+    "period" for months and quarters (2026-04, 2026-Q1), or "" if it doesn't.
 
     At least four in five of a 40-value sample must parse, and at least
     half must look date-shaped (digits around a `-` or `/`), so plain
     words and bare numbers never qualify — only separated, date-like
     text does.
+
+    `saved` is the kind of rule the column has. Ticks from before its dates
+    could be read are kept: it stays a checklist.
     """
     import re
 
     import pandas as pd
 
+    from flograph.core.dates import DAY, MONTH, one
+
     sample = series.dropna().astype(str).head(40).tolist()
     if len(sample) < 2:
-        return False
+        return ""
     shaped = re.compile(r"\d.*[-/].*\d")
     looks = sum(1 for value in sample if shaped.search(value))
     if looks < max(1, len(sample) // 2):
-        return False
+        return ""
+    found = [when for value in sample
+             if (when := one(value, DAY) or one(value, MONTH)) is not None]
+    if len({when.tzinfo for when in found}) > 1:
+        return ""       # times from two zones can't stand on one clock
+    whole = len(found) / len(sample) >= 0.8
+    if whole and saved not in ("include", "contains"):
+        return "date"
     try:
         parsed = pd.to_datetime(pd.Series(sample), errors="coerce")
     except (ValueError, TypeError):
-        return False
-    return bool((parsed.notna().sum() / len(sample)) >= 0.8)
+        return ""
+    if parsed.notna().sum() / len(sample) < 0.8:
+        return ""
+    return "date" if whole else "period"
 
 
-def _detect_kind(series, max_values):
-    """The widget kind for a column: categorical, numeric, date or text."""
+def _detect_kind(series, max_values, saved=""):
+    """The widget kind for a column: categorical, numeric, date (or period,
+    for text that names months) or text."""
     import pandas as pd
 
     if pd.api.types.is_bool_dtype(series.dtype):
         return "categorical"
-    if pd.api.types.is_datetime64_any_dtype(series.dtype):
+    if pd.api.types.is_datetime64_any_dtype(series.dtype) \
+            or isinstance(series.dtype, pd.PeriodDtype):
         return "date"
     if pd.api.types.is_numeric_dtype(series.dtype):
         if series.dropna().empty:
             return "text"
         return "numeric"
-    if _detects_as_dates(series):
-        return "date"
+    if read_as := _detects_as_dates(series, saved):
+        return read_as
     try:
         distinct = int(series.nunique(dropna=True))
     except TypeError:
@@ -610,9 +662,7 @@ def _normalise_rule(column, rule, kind, single):
     """
     if rule is None:
         return None
-    wanted = {"categorical": "include", "numeric": "range",
-              "date": "dates", "text": "contains"}[kind]
-    if rule.get("kind") != wanted:
+    if rule.get("kind") != _RULE_FOR[kind]:
         return None
     if kind == "categorical":
         values = rule.get("values", [])
@@ -771,6 +821,16 @@ def _render_numeric(name, minimum, maximum, step, rule, show_numbers,
         f"<div class=\"note\">{_escape(kept_note)}</div></div>")
 
 
+def _render_nothing(name, tag, note):
+    """A column there is nothing to filter by."""
+    return (
+        f"<div class=\"card\" data-filter-col=\"{_escape(name)}\" "
+        f"data-kind=\"none\">"
+        f"<div class=\"chead\"><span class=\"cname\">{_escape(name)}</span>"
+        f"<span class=\"ctag\">{tag}</span></div>"
+        f"<div class=\"note\">{_escape(note)}</div></div>")
+
+
 def _render_date(name, start, end, rule, blank_note, show_reset):
     start_val = (rule.get("from") or start) if rule else start
     end_val = (rule.get("to") or end) if rule else end
@@ -810,24 +870,17 @@ def run(ctx, table):
 
     import pandas as pd
 
-    params = ctx.params
-    by_name = {str(c): c for c in table.columns}
+    from flograph.core.conditions import same_value, shown_text
+    from flograph.core.dates import to_dates
+    from flograph.core.headings import reads, unique
+    from flograph.core.losses import blanked, examples
 
-    excluded = _column_list(params.get("exclude"))
-    unknown = [c for c in excluded if c not in by_name]
-    if unknown:
-        available = ", ".join(str(c) for c in table.columns)
-        raise ValueError(
-            f"excluded column {unknown[0]!r} is not in the table "
-            f"(has: {available})")
-    singles = _column_list(params.get("single"))
-    unknown = [c for c in singles if c not in by_name]
-    if unknown:
-        available = ", ".join(str(c) for c in table.columns)
-        raise ValueError(
-            f"single-select column {unknown[0]!r} is not in the table "
-            f"(has: {available})")
-    single_set = set(singles)
+    params = ctx.params
+    # The second of two columns with one heading gets a filter of its own.
+    names = unique(table.columns)
+    excluded = _named(table, names, params.get("exclude"), "Exclude columns")
+    single_set = _named(table, names, params.get("single"),
+                        "Single-select columns")
 
     update = str(params.get("update", "live") or "live")
     if update not in ("live", "apply"):
@@ -858,66 +911,71 @@ def run(ctx, table):
         accent = "#2563eb"
 
     state = _parse_state(params.get("filters", ""))
-    dropped = sorted(set(state) - set(by_name))
-    if dropped:
-        ctx.log("ignoring filters on missing columns: "
-                + ", ".join(dropped))
-        state = {c: r for c, r in state.items() if c in by_name}
+    alike = {reads(name): name for name in reversed(names)}
+    state = {c if c in names else alike.get(reads(c), c): r
+             for c, r in state.items()}
+    unused = {c: "the table has no such column now"
+              for c in state if c not in names}
+    unused.update((c, "the column is under Exclude columns")
+                  for c in state if c in excluded)
 
-    columns = [c for c in table.columns if str(c) not in set(excluded)]
-    if not columns:
+    if excluded >= set(names):
         raise ValueError(
             "every column is excluded — clear 'Exclude columns' to filter "
             "something")
 
     mask = pd.Series(True, index=table.index)
     sections, active, normalised = [], [], {}
-    for column in columns:
-        name = str(column)
-        series = table[column]
+    for at, name in enumerate(names):
+        if name in excluded:
+            continue
+        series = table.iloc[:, at]
         nulls = series.isna()
         blank = int(nulls.sum())
-        kind = _detect_kind(series, max_values)
+        kind = _detect_kind(series, max_values,
+                            (state.get(name) or {}).get("kind"))
+        months = kind == "period"
+        kind = "date" if months else kind
         single = name in single_set and kind == "categorical"
         rule = _normalise_rule(name, state.get(name), kind, single)
-        if rule is not None and rule.get("kind") != {
-                "categorical": "include", "numeric": "range",
-                "date": "dates", "text": "contains"}[kind]:
-            rule = None
-        if rule is None and state.get(name) is not None:
-            ctx.log(f"ignoring a stale filter on {name!r} "
-                    f"(column is now {kind})")
+        if rule is None and name in state \
+                and not (keep_nulls and blank == len(series)):
+            saved = state[name]["kind"]
+            unused[name] = (
+                "the column has no values now" if blank == len(series)
+                else "what was saved for it can't be read"
+                if saved == _RULE_FOR[kind] else
+                f"it was saved as {_SAVED_AS[saved]}, and the column now "
+                f"{_SHOWS[kind]}")
 
         if kind == "categorical":
-            counts = series[~nulls].astype(str).value_counts()
+            counts = shown_text(series[~nulls]).value_counts()
             values = [{"v": str(v), "c": int(c)}
                       for v, c in counts.items()]
+            ticked = rule
             if rule is None:
                 keep = pd.Series(True, index=table.index)
             elif not rule["values"]:
                 keep = nulls & pd.Series(keep_nulls, index=table.index)
             else:
-                keep = series.astype(str).isin(set(rule["values"]))
+                keep = same_value(series, rule["values"])
+                # An old tick on 2026.0 shows on the 2026 it is now.
+                ticked = {"values": [*rule["values"],
+                                     *shown_text(series[keep]).unique()]}
                 if keep_nulls:
                     keep = keep | nulls
             mask &= keep
             sections.append(_render_categorical(
                 name, values, blank if keep_nulls else 0,
-                rule, single, show_counts, show_search, show_all_none,
+                ticked, single, show_counts, show_search, show_all_none,
                 show_reset))
         elif kind == "numeric":
             numbers = pd.to_numeric(series, errors="coerce")
             minimum = numbers.min(skipna=True)
             maximum = numbers.max(skipna=True)
             if pd.isna(minimum) or pd.isna(maximum):
-                sections.append(
-                    f"<div class=\"card\" data-filter-col=\"{_escape(name)}\" "
-                    f"data-kind=\"text\">"
-                    f"<div class=\"chead\">"
-                    f"<span class=\"cname\">{_escape(name)}</span>"
-                    f"<span class=\"ctag\">no values</span></div>"
-                    f"<div class=\"note\">Nothing to filter.</div></div>")
-                mask &= nulls & pd.Series(keep_nulls, index=table.index)
+                sections.append(_render_nothing(name, "no values",
+                                                "Nothing to filter."))
                 continue
             minimum, maximum = float(minimum), float(maximum)
             integral = pd.api.types.is_integer_dtype(series.dtype)
@@ -938,17 +996,25 @@ def run(ctx, table):
                 name, minimum, maximum, step, rule, show_numbers,
                 show_reset, kept_note))
         elif kind == "date":
-            stamps = pd.to_datetime(series, errors="coerce")
+            try:
+                stamps = pd.to_datetime(
+                    series if months else to_dates(series, name),
+                    errors="coerce")
+            except ValueError as exc:
+                if rule is not None:
+                    raise
+                # Nobody filters by it yet, so the table goes through.
+                ctx.log(str(exc))
+                sections.append(_render_nothing(name, "no dates", str(exc)))
+                continue
+            if stamps.dt.tz is not None:
+                stamps = stamps.dt.tz_localize(None)
             valid = stamps.dropna()
             if valid.empty:
-                sections.append(
-                    f"<div class=\"card\" data-filter-col=\"{_escape(name)}\" "
-                    f"data-kind=\"text\">"
-                    f"<div class=\"chead\">"
-                    f"<span class=\"cname\">{_escape(name)}</span>"
-                    f"<span class=\"ctag\">no dates</span></div>"
-                    f"<div class=\"note\">Nothing to filter.</div></div>")
-                mask &= nulls & pd.Series(keep_nulls, index=table.index)
+                sections.append(_render_nothing(name, "no dates",
+                                                "Nothing to filter."))
+                if rule is not None:
+                    mask &= nulls & pd.Series(keep_nulls, index=table.index)
                 continue
             start = valid.min().date().isoformat()
             end = valid.max().date().isoformat()
@@ -966,6 +1032,11 @@ def run(ctx, table):
                     if keep_nulls:
                         keep = keep | nulls
                     mask &= keep.fillna(False)
+                    odd = blanked(series, stamps)
+                    if len(odd):
+                        ctx.log(f"{len(odd):,} of {len(series):,} values in "
+                                f"{name!r} aren't dates, such as "
+                                f"{examples(odd)}, so they don't pass")
                 else:
                     rule = None
             note = (f"{start} → {end}{detected}"
@@ -979,10 +1050,8 @@ def run(ctx, table):
                 needle = rule["text"]
                 hay = series.astype(str)
                 if not case_sensitive:
-                    keep = hay.str.lower().str.contains(
-                        needle.lower(), na=False)
-                else:
-                    keep = hay.str.contains(needle, na=False)
+                    needle, hay = needle.lower(), hay.str.lower()
+                keep = hay.str.contains(needle, regex=False, na=False)
                 if keep_nulls:
                     keep = keep | nulls
                 mask &= keep.fillna(False)
@@ -991,6 +1060,12 @@ def run(ctx, table):
         if rule is not None:
             active.append(name)
             normalised[name] = rule
+
+    for name, why in unused.items():
+        if len(table) and _holds_back(state[name]):
+            ctx.lost(f"The filter on '{name}' is not used, so every row "
+                     f"passes it: {why}. Choose again on the page, which "
+                     f"also drops the old filter.")
 
     mask = mask.fillna(False)
     filtered = table[mask]

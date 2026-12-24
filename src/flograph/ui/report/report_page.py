@@ -378,6 +378,8 @@ class ReportPage(QWidget):
             # and node_succeeded never fires; without this the page would
             # keep showing the old arrangement.
             (graph.events.param_changed, self._on_param_changed),
+            # a table is put in order, and coloured, as it is drawn
+            (graph.events.date_order_changed, self._on_param_changed),
             # the page says so beside whatever is out of date
             (graph.events.dirty_changed, self._on_dirty_changed),
             # Page setup arrives on page_changed, and it decides how wide

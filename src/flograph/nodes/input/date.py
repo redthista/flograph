@@ -35,7 +35,7 @@ Two of these make a from/to range for filtering a period — or use a
 NODE = {
     "label": "Date",
     "category": "Input",
-    "version": "1.1",
+    "version": "1.2",
     "card": "control",
     "control": "date",
     "inputs": [("minimum", "any", {"optional": True}),
@@ -68,9 +68,9 @@ def run(ctx, minimum=None, maximum=None):
 
     from flograph.core.controls import as_iso_date, date_value, reduce_bound
 
-    low = as_iso_date(reduce_bound(minimum, high=False)) \
+    low = as_iso_date(reduce_bound(minimum, high=False, ctx=ctx)) \
         or str(ctx.params.get("minimum") or "")
-    high = as_iso_date(reduce_bound(maximum, high=True)) \
+    high = as_iso_date(reduce_bound(maximum, high=True, ctx=ctx)) \
         or str(ctx.params.get("maximum") or "")
     chosen = date_value(ctx.params.get("value"),
                         ctx.params.get("preset", "fixed"),

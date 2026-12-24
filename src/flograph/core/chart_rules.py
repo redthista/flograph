@@ -71,6 +71,7 @@ from __future__ import annotations
 
 import json
 import re
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
 
@@ -706,24 +707,33 @@ def lint(text: str) -> list[tuple[int, str]]:
 
 def apply_rules(fig, rules, *, frame=None, raw=None, compare=None,
                 x: str = "", ys: tuple = (), aggregate: str = "",
-                empty: str = "gap") -> list[str]:
+                empty: str = "gap", ctx: Any = None) -> list[str]:
     """Apply `rules` to `fig`, in order. Returns what could not be done.
 
     `empty` is the chart's Empty values setting: "gap" leaves a series'
     missing points missing, "zero" draws them as 0.
 
-    Nothing here raises: a rule naming a column that isn't there, or a
-    series on a node with no data to draw from, is reported and skipped so
-    the chart still draws — the same bargain a table's formatting rules
-    make.
+    A rule naming a column that isn't there, or a series on a node with no
+    data to draw from, is reported and skipped so the chart still draws —
+    the same bargain a table's formatting rules make. Only a series over
+    amounts held as text (£1,200), or over dates in the other order, stops
+    the chart: Convert Types puts it right, and a gap would pass for a fact.
     """
+    from .amounts import NotNumbers
+    from .dates import DateOrderError
+
     problems: list[str] = []
     for rule in rules:
         try:
-            extra = {"empty": empty} if rule.kind == "series" else {}
+            extra = ({"empty": empty, "ctx": ctx} if rule.kind == "series"
+                     else {})
             _APPLIERS[rule.kind](fig, rule, frame, raw, compare, x, ys,
                                  aggregate, **extra)
         except Exception as exc:                        # noqa: BLE001
+            if isinstance(exc, DateOrderError) or (
+                    isinstance(exc, NotNumbers) and exc.look is not None
+                    and exc.look.kind in ("marked", "mixed")):
+                raise
             problems.append(f"line {rule.lineno}: {exc}")
     return problems
 
@@ -931,7 +941,7 @@ def _apply_config(fig, rule, *_args) -> None:
 
 
 def _apply_series(fig, rule, frame, raw, compare, x, ys, aggregate,
-                  empty: str = "gap") -> None:
+                  empty: str = "gap", ctx: Any = None) -> None:
     import pandas as pd
     import plotly.graph_objects as go
 
@@ -958,15 +968,20 @@ def _apply_series(fig, rule, frame, raw, compare, x, ys, aggregate,
 
     # A column "Group and total" summarised away is still on the raw rows,
     # and grouping it here by X gives the line the same shape as the bars.
-    if (not source and "column" in opts and data is not None
-            and opts["column"] not in getattr(data, "columns", ())
-            and raw is not None and opts["column"] in raw.columns):
+    if ("column" in opts and data is frame and raw is not None
+            and not _there(data, [opts["column"]])
+            and _there(raw, [opts["column"]])):
         data = raw
-    labels, values, name = _series_values(opts, data, x, ys, aggregate)
+    with _stops_on("compare" if data is compare else "table"):
+        labels, values, name = _series_values(
+            opts, data, x, ys, aggregate,
+            None if data is frame or frame is None else frame[x], ctx)
     if empty == "zero":
         values = [0 if pd.isna(v) else v for v in values]
     style = SERIES_STYLES[opts["style"]]
     mode, dash, fill = style
+    if "lines" in mode:
+        labels, values = _left_to_right(fig, labels, values)
     marker_line: dict[str, Any] = {}
     if "colour" in opts:
         marker_line["color"] = opts["colour"]
@@ -993,22 +1008,87 @@ def _apply_series(fig, rule, frame, raw, compare, x, ys, aggregate,
     fig.add_trace(trace)
 
 
-def _series_values(opts, data, x, ys, aggregate):
-    """(x labels, y values, default legend name) for one series."""
+def _left_to_right(fig, labels: list, values: list) -> tuple:
+    """The points of a line in the order of their places on the chart. The
+    rows may stand in another, and the line would run back and forth across
+    bars that are in order of time."""
     import pandas as pd
 
-    if x not in data.columns:
-        raise ValueError(f"the chart's X column {x!r} is not in that table")
+    from .conditions import shown
+
+    by, scale = pd.Series(labels), _on_a_scale(fig)
+    sort = fig.layout.xaxis.categoryorder or ""
+    if scale and by.dtype.kind not in "iufM":
+        numbers = pd.to_numeric(by, errors="coerce")
+        by = numbers if numbers.notna().any() else by.map(
+            str, na_action="ignore")            # 2026-04-21
+    elif not scale:                 # 1040 goes to the bar called '1040'
+        by = by.map(shown, na_action="ignore")
+        if sort in ("", "array", "trace"):
+            told = [one.categoryarray for one in fig.select_xaxes()
+                    if one.categoryorder in (None, "array")]
+            drawn = [trace.x for trace in fig.data if "x" in trace]
+            names = dict.fromkeys(name for held in told + drawn
+                                  if held is not None for name in held)
+            places = {name: at for at, name in enumerate(
+                dict.fromkeys(map(shown, names)))}
+            by = by.map(lambda name: places.get(name, len(places)),
+                        na_action="ignore")
+        elif not sort.startswith("category"):
+            return labels, values   # by total: only the page knows the order
+    order = by.sort_values(kind="stable", ascending=scale or not sort.endswith(
+        "descending")).index
+    return [labels[at] for at in order], [values[at] for at in order]
+
+
+def _on_a_scale(fig) -> bool:
+    """Whether X is a scale, of numbers or of days, and no row of names. If it
+    isn't told, Plotly goes by the first trace: more than two in three have to
+    be names. In the styles that come with it, numbers held as text are."""
+    import pandas as pd
+    from pandas.api.types import is_bool
+
+    along, layout = fig.layout.xaxis, fig.layout
+    if along.type not in (None, "-"):
+        return along.type != "category"
+    marks = pd.Series(next((
+        trace.x for trace in fig.data if "x" in trace
+        and trace.x is not None and len(trace.x)), ())).dropna().unique()
+    texts = [str(mark) for mark in marks
+             if isinstance(mark, str) or is_bool(mark)]
+    names = len(texts)
+    how = (along.autotypenumbers or layout.autotypenumbers
+           or layout.template.layout.xaxis.autotypenumbers
+           or layout.template.layout.autotypenumbers)
+    if how != "strict":
+        names -= pd.to_numeric(pd.Series(texts, dtype=object),
+                               errors="coerce").notna().sum()
+    return names <= 2 * (len(marks) - names) or all(
+        map(_YEAR_FIRST.fullmatch, texts))
+
+
+def _there(table, names) -> list:
+    """Those of `names` that are columns of `table`, as its own labels."""
+    from .headings import find, reads
+
+    held = set(map(reads, getattr(table, "columns", ())))
+    return [find(table, name) for name in names if reads(name) in held]
+
+
+def _series_values(opts, data, x, ys, aggregate, drawn=None, ctx=None):
+    """(x labels, y values, default legend name) for one series. `drawn` is
+    the chart's own X, for a series from another table."""
+    import pandas as pd
+
+    from .headings import find
+
+    along = find(data, x)
     if "column" in opts:
-        column = opts["column"]
-        if column not in data.columns:
-            raise ValueError(f"column {column!r} is not in that table")
-        columns, how = [column], aggregate or "sum"
-        name = column
+        columns, how = [find(data, opts["column"])], aggregate or "sum"
+        name = opts["column"]
     else:
         how = opts["aggregate"]
-        columns = [c for c in opts.get("columns") or list(ys)
-                   if c in data.columns]
+        columns = _there(data, opts.get("columns") or ys)
         if not columns:
             missing = opts.get("columns") or list(ys)
             raise ValueError(
@@ -1018,9 +1098,11 @@ def _series_values(opts, data, x, ys, aggregate):
         name = {"total": "Total", "sum": "Total", "average": "Average",
                 "mean": "Average", "min": "Minimum", "max": "Maximum",
                 "count": "Count", "median": "Median"}[how]
-    rows = data[[x, *columns]].copy()
-    numbers = rows[columns].apply(pd.to_numeric, errors="coerce")
     how = {"total": "sum", "average": "mean", "mean": "mean"}.get(how, how)
+    numbers = pd.DataFrame({
+        at: (data[column] if how == "count" else _amount(
+            data[column], column, how, ctx, must=True)).array
+        for at, column in enumerate(columns)})
     # A row, or an X, with no number in it is <NA> rather than 0 — pandas'
     # own sum makes nothing 0, which drew a missing month as a fall to zero
     # (and a renamed column's blank rows as zeros beside the real ones).
@@ -1030,8 +1112,8 @@ def _series_values(opts, data, x, ys, aggregate):
         per_row = numbers.sum(axis=1, min_count=1)
     else:
         per_row = getattr(numbers, how)(axis=1)
-    rows = rows[[x]].assign(_value=per_row)
-    grouped = rows.groupby(x, sort=False, dropna=False)["_value"]
+    place = data[along] if drawn is None else _along(data[along], x, drawn)
+    grouped = per_row.groupby(place.array, sort=False, dropna=False)
     if how == "count":
         totals = grouped.sum()
     elif how == "sum":
@@ -1039,6 +1121,54 @@ def _series_values(opts, data, x, ys, aggregate):
     else:
         totals = getattr(grouped, how)()
     return list(totals.index), list(totals.values), name
+
+
+def _along(cells, column, drawn):
+    """The X of another table, read the way the chart's own `drawn` was: as
+    dates where that is on a date axis. Along a row of names, a day goes by
+    the name it has there."""
+    from . import amounts, dates
+
+    dated = drawn.dtype.kind == "M" or (
+        len(drawn) and drawn.dropna().astype(str).str.match(
+            r"\d{4}-\d\d-\d\d").all())
+    number = amounts.is_number(cells)
+    if number and dated:                    # 20260420 is a day beside days
+        try:
+            return dates.to_dates(cells, column)
+        except dates.NotDates as exc:       # and 2026 the first of January
+            if "custom_format" not in (exc.fix or {}).get("params", ()):
+                raise
+        return dates.to_dates(amounts.whole_text(cells), column)
+    times = dates.as_time(cells, column) if dated else None
+    if times is None and dated and _has_text(cells) and _whole_days(cells):
+        times = dates.to_dates(cells, column)       # 2026/04/20
+    if times is not None:
+        return times
+    own = {} if axis_of(drawn) != "names" else {
+        name: name for name in drawn.dropna().unique()}
+    names: dict = {}
+    for name in own:
+        when = dates.moment(name)
+        names.setdefault(when and when.replace(tzinfo=None), name)
+    names.pop(None, None)
+    if number and names:
+        cells = amounts.whole_text(cells)
+    elif number:
+        return amounts.amounts(cells, column, "chart")
+    if not names:
+        return _as_written(cells)
+    def name_of(cell):          # by the clock it shows, whatever its zone
+        year = re.fullmatch(r"(19|20)\d\d", str(cell).strip())
+        when = dates.one(f"{cell}-01-01" if year else cell)
+        return names.get(when and when.replace(tzinfo=None))
+
+    each = cells.dropna().drop_duplicates().astype(object)
+    # One day that can't be in the flow's order puts the others in doubt.
+    dates.as_time(each[[cell not in own for cell in each]], column)
+    return cells.astype(object).map({
+        cell: own.get(cell) or name_of(cell) or text
+        for cell, text in zip(each, _shown(each))}, na_action="ignore")
 
 
 _APPLIERS: dict[str, Callable] = {
@@ -1059,3 +1189,757 @@ _APPLIERS: dict[str, Callable] = {
     "traces": _apply_traces,
     "config": _apply_config,
 }
+
+
+# --------------------------------------------- the table a chart draws from
+#
+# Not about rules, but every chart step that has them needs it, and Show Plot
+# and Chart per Value with them: columns found by how their headings read,
+# amounts held as text read or refused, text dates put on a date axis.
+
+#: What is an amount on any chart, and no use as words.
+_NEEDS_NUMBERS = ("values", "size", "a", "b", "c", "error_x", "error_x_minus",
+                  "error_y", "error_y_minus", "error_z")
+_LIKE = "Put a date there to have those rows on the chart."
+#: What colours, labels or splits the marks, by names rather than numbers.
+_NAMED_BY = ("color", "symbol", "line_dash", "pattern_shape", "line_group",
+             "text", "hover_name", "hover_data", "facet_row", "facet_col",
+             "animation_frame", "animation_group", "names", "parents", "ids",
+             "path")
+
+
+@contextmanager
+def _stops_on(port: str):
+    """Has a stop inside name the input that its fix goes in front of."""
+    try:
+        yield
+    except ValueError as exc:
+        if getattr(exc, "fix", None):
+            exc.fix["port"] = port
+        raise
+
+
+def headed(table, settings: dict, ctx: Any = None, each: bool = False):
+    """(`table` with headings a chart library can take, {setting: the columns
+    it names, by those headings}).
+
+    Every heading is made text, and one that is there twice gets a number, so
+    that a chart of other columns has no trouble with it. `settings` is
+    {setting: (its text, whether it may name several)}. With `each`, one that
+    names several takes every column of that heading. A table whose headings
+    are fine comes back as it is."""
+    from . import headings
+
+    labels = list(table.columns)
+    names = headings.unique(
+        label if isinstance(label, str) and label == label.strip()
+        else headings.reads(label) for label in labels)
+    named: dict = {}
+    for label, name in zip(labels, names):
+        named.setdefault((type(label), label), []).append(name)
+
+    def columns(text, several) -> list:
+        if not str(text or "").strip(" ,"):
+            return []
+        if several:
+            found = headings.find_all(table, text, ctx, each)
+        else:
+            try:
+                found = [headings.find(table, text)]
+            except ValueError:      # an old list in a one-column setting
+                first = headings.split(text)[0]
+                if first == str(text).strip():
+                    raise
+                found = [headings.find(table, first)]
+        return [name for label in found for name in named[type(label), label]]
+
+    picked = {setting: columns(*value) for setting, value in settings.items()}
+    if names != labels:
+        table = table.set_axis(names, axis=1)
+    if set(table.index.names) & set(names):
+        # Row numbers called "region" beside a column of that name.
+        table = table.rename_axis([None if name in names else name
+                                   for name in table.index.names])
+    return table, picked
+
+
+def number_columns(table, skip=(), ctx: Any = None, flags=False) -> list:
+    """What a chart draws when no column was named, with the true/false
+    columns if it takes `flags`."""
+    from .amounts import value_columns
+
+    return [column for column in value_columns(table, skip, ctx, flags=flags)
+            if table[column].dtype.kind != "m"]
+
+
+def measured(table, drawn: dict, kind: str, ctx: Any = None, how: str = "",
+             port: str = "table", settings: Optional[Callable] = None):
+    """`table` with its amounts as numbers, and with days held as text on an
+    axis as dates. `drawn` is what the chart was told: {"x": "day", "y":
+    ["qty"]}. `how` is set where Y is added up per X, or averaged, or counted.
+
+    Plain digits are read, and words among them left out and said. £1,200 or
+    1.234,56 stops with NotNumbers. Words by themselves stay words where an
+    axis can show them, and so does every other label along one: codes,
+    months, quarters, times of day, and days with a TBC or a Total among them.
+    So do days, where `_by_name` says so: `settings` makes an empty figure
+    with the chart's settings on it, for that to look at.
+
+    A column that is on an axis and names the colours or the labels as well
+    is there twice afterwards, and `drawn` says which is for what."""
+    from . import amounts, dates
+
+    def columns(*args) -> list:
+        out: list = []
+        for arg in args:
+            value = drawn.get(arg)
+            out += (value if isinstance(value, (list, tuple))
+                    else [value] if isinstance(value, str) else [])
+        return [name for name in dict.fromkeys(out) if name in table.columns]
+
+    along, across = (("y", "x") if drawn.get("orientation") == "h"
+                     else ("x", "y"))
+    counted = columns(across) if how == "count" else []
+    spans = columns("x_start", "x_end")
+    came = {name: table[name] for name in columns(*drawn)}
+    new: dict = {}
+
+    def now(name):
+        return new.get(name, came[name])
+
+    with _stops_on(port):
+        for name in spans:
+            new[name] = dates.to_dates(came[name], name, ctx)
+        months = set()          # 01.2026 is a label, though it reads as 1.2026
+        by_name = None
+        for name in columns("x", "y", "z"):
+            if name in new or name in counted or not _has_text(came[name]):
+                continue
+            days = None
+            if _whole_days(came[name]):
+                if by_name is None:
+                    by_name = _by_name(drawn, kind, settings)
+                told = [by_name[axis] for axis in by_name
+                        if name in columns(axis)]
+                named = _day_names(came[name], name, None if how or any(told)
+                                   else ctx) if told else None
+                if named is not None:
+                    new[name] = named
+                    months.add(name)
+                    continue
+                days = _days(came[name], name, ctx)
+            new[name] = _as_written(came[name]) if days is None else days
+            if days is None and _digit_months(came[name]):
+                months.add(name)
+
+        def holds(name) -> str:
+            return "words" if name in months else amounts.look(now(name)).kind
+
+        if how:
+            sure, maybe = columns(across), []
+        elif kind in ("line", "area"):
+            sure, maybe = columns(across), []
+        elif kind == "scatter":
+            sure, maybe = columns("y"), columns("x")
+        elif kind in ("scatter_3d", "line_3d", "density_heatmap",
+                      "density_contour"):
+            sure, maybe = columns("z"), columns("x", "y")
+        elif kind == "scatter_matrix":
+            sure, maybe = [], columns("dimensions")
+        elif kind == "parallel_coordinates":
+            sure, maybe = columns("dimensions"), []
+        elif kind == "ecdf":
+            sure, maybe = columns(across), columns(along)
+            if not (sure and maybe) or amounts.is_number(now(maybe[0])) \
+                    and not _truth(now(maybe[0])):
+                sure, maybe = [], sure + maybe
+        elif kind in ("bar", "funnel", "histogram", "box", "violin", "strip"):
+            sure, maybe = _lengths(columns, now, holds, drawn, across, ctx), []
+            if kind == "histogram" and not (columns("x") and columns("y")):
+                sure, maybe = [], sure
+        else:
+            sure, maybe = columns("r"), []
+        needed = columns(*_NEEDS_NUMBERS)
+        several = columns(across)       # of which one can't be words alone
+        if len(several) > 1 and any(amounts.is_number(now(name))
+                                    for name in several):
+            needed += [name for name in sure if name in several]
+        if not how:
+            sure, maybe = ([name for name in names if name not in months]
+                           for names in (sure, maybe))
+        if not how and kind in ("line", "scatter") and len(sure) == 1 and (
+                _truth(now(sure[0])) or _padded(now(sure[0]))):
+            flags = now(sure[0])
+            if _truth(flags) and flags.hasnans:     # no <NA> for matplotlib
+                new[sure[0]] = flags.astype(object).where(flags.notna(), None)
+            sure = []               # True and False, or shop 007, up the side
+        for name in dict.fromkeys(needed + sure):
+            if name not in counted:
+                new[name] = _amount(now(name), name, how or "chart", ctx,
+                                    must=bool(how) or name in needed)
+        if kind in ("line", "area"):
+            for name in columns(along):
+                if (now(name) is came[name] and not amounts.is_number(
+                        came[name]) and holds(name) == "plain"):
+                    _as_names(came[name], name, ctx)
+        for name in maybe:
+            new[name] = _scale(now(name), name, ctx, len(maybe) > 1)
+        for name in columns("size"):
+            none = int(now(name).isna().sum())
+            if none:                    # and Plotly refuses the whole chart
+                new[name] = now(name).fillna(0)
+                if ctx is not None:
+                    ctx.lost(f"{none:,} of {len(table):,} rows are not drawn, "
+                             f"because '{name}' is blank there and gives the "
+                             f"marks their size.")
+        for name in columns("x", "y", "z"):
+            cells = now(name)
+            if (name not in counted and cells.dtype.kind == "O"
+                    and amounts.is_number(cells) and not _truth(cells)):
+                new[name] = amounts.amounts(cells, name, "chart")
+    new = {name: cells for name, cells in new.items()
+           if cells is not came[name]}
+    if not new:
+        return table
+    _named_as_before(table, drawn, came, new, columns(across) if how else ())
+    return table.assign(**new)
+
+
+def _named_as_before(table, drawn: dict, came: dict, new: dict,
+                     totalled) -> None:
+    """Has what names the marks go by the cells as they came, where the same
+    column is drawn as dates or numbers: by a copy that `new` gets, under the
+    old name on the chart. A colour picked for 21/04/2026 then still finds it.
+    What is `totalled` has no such cells any more."""
+    copies: dict = {}
+
+    def other(name):
+        if (not isinstance(name, str) or name not in new or name in totalled
+                or came[name].dtype.kind in "iuf"):
+            return name
+        if name not in copies:
+            copy = f"{name} "
+            while copy in table.columns:
+                copy += " "
+            copies[name] = copy
+        return copies[name]
+
+    for arg in _NAMED_BY:
+        value = drawn.get(arg)
+        if isinstance(value, (list, tuple)):
+            drawn[arg] = [other(name) for name in value]
+        elif value is not None:
+            drawn[arg] = other(value)
+    if copies:
+        labels = drawn.get("labels") or {}
+        drawn["labels"] = {**labels, **{
+            copy: labels.get(name, name) for name, copy in copies.items()}}
+        for name, copy in copies.items():
+            cells = came[name].astype(object)
+            new[copy] = cells.where(cells.notna(), None)    # Plotly stops at <NA>
+
+
+def _has_text(cells) -> bool:
+    from pandas.api.types import is_string_dtype
+    return is_string_dtype(getattr(cells.dtype, "categories", cells).dtype)
+
+
+def _whole_days(cells) -> bool:
+    """Whether a column of text holds days and nothing else. Those written
+    year first are left as they are: Plotly reads them."""
+    import pandas as pd
+
+    from . import dates
+
+    each = cells.dropna().unique().tolist()
+    return dates.only_days(pd.Series(each[:1000], dtype=object)) and not all(
+        isinstance(cell, str) and _ISO_DAY.fullmatch(cell)
+        for cell in each) and dates.only_days(cells)
+
+
+def _days(cells, column, ctx):
+    """A column of `_whole_days` as dates; or None, and it is no more than
+    names."""
+    from . import dates
+    from .losses import unread
+
+    times = dates.as_time(cells, column)
+    if times is not None:
+        unread(ctx, column, cells, times, "dates", _LIKE)
+    return times
+
+
+#: Plotly makes bins of its own for these, with several days in one if the
+#: days are on a scale.
+_BINNED = ("histogram", "density_heatmap", "density_contour")
+
+
+def _by_name(drawn: dict, kind: str, settings: Optional[Callable]) -> dict:
+    """The axes where days held as text stay names, as {axis: whether it is
+    told an order}: each day has a bar of its own in a histogram without Bins,
+    and a sorted axis, a range from -0.5 to 2.5 and a line at 2 go by places,
+    which only names have."""
+    def places(*values) -> bool:    # 1776643200000 is a day, to Plotly
+        return any(isinstance(value, (int, float)) and abs(value) < 1e6
+                   for value in values)
+
+    found = {axis: False for axis in "xy" if kind in _BINNED and not (
+        drawn.get("nbins") or drawn.get(f"nbins{axis}"))}
+    if settings is None:
+        return found
+    layout = settings().layout
+    for axis in "xy":
+        along = layout[f"{axis}axis"]
+        if along.categoryorder or along.categoryarray is not None:
+            found[axis] = True
+        elif along.type == "category" or places(*(along.range or ())) or any(
+                (mark[f"{axis}ref"] or axis) == axis
+                and places(mark[f"{axis}0"], mark[f"{axis}1"])
+                for mark in layout.shapes):
+            found.setdefault(axis, False)
+    return found
+
+
+def _day_names(cells, column, ctx):
+    """Days held as text as the names they are, with one for each day where
+    some have two (1/4/2026 and 01/04/2026). None where `_days` has none."""
+    import pandas as pd
+
+    from . import dates
+
+    cells = _as_written(cells)
+    try:
+        names = _in_time(cells, column)
+    except dates.DateOrderError as exc:
+        unordered(ctx, column, exc)
+        return cells
+    if names is None:
+        return None
+    if not names.dropna().duplicated().any():
+        return cells
+    first: dict = {}
+    return cells.astype(object).map({
+        name: name if pd.isna(time) else first.setdefault(time, name)
+        for name, time in names.items()})
+
+
+def _in_time(cells, column):
+    """The names in a column of `_whole_days` in order of time, as a Series
+    with the time of each. None for any other column, and where the alphabet
+    has the order. Raises as `time_order` does."""
+    import pandas as pd
+
+    from . import dates
+
+    if getattr(cells.dtype, "ordered", False) or not _whole_days(cells):
+        return None
+    each = cells.dropna().unique().tolist()
+    times = dates.as_time(pd.Series(each, dtype=object), column)
+    return None if times is None else \
+        times.set_axis(each).sort_values(kind="stable")
+
+
+def unordered(ctx, column, exc) -> None:
+    """Say that names stand in the order of the rows, since the flow's date
+    order can't be right for one of them."""
+    if ctx is not None:
+        why = (f"'{exc.cell}' can't be in this flow's date order: change "
+               f"that, if it is the wrong one." if getattr(exc, "fix", None)
+               else exc)
+        ctx.lost(f"The labels of '{column}' don't stand in order of time. "
+                 f"{why}")
+
+
+def _digit_months(cells) -> bool:
+    """Whether a column holds months that could be taken for numbers."""
+    from . import amounts, dates
+
+    first = cells.dropna().iloc[:1000].unique()
+    return any(amounts.cell(text) is not None for text in dates.periods(first))
+
+
+def _as_written(cells):
+    """A row of names with the real dates and times that Excel has among them
+    (or a column of times) as the text that a table shows."""
+    from pandas.api.types import infer_dtype
+
+    if cells.dtype != object or infer_dtype(cells, skipna=True) not in (
+            "mixed", "time"):
+        return cells
+    return _shown(cells)
+
+
+def _shown(cells):
+    import datetime
+
+    from .conditions import shown
+
+    real = (datetime.date, datetime.time)
+    return cells.map(lambda v: shown(v) if isinstance(v, real) else v,
+                     na_action="ignore")
+
+
+#: The texts that Plotly's own reading takes for a date (its axis can't tell
+#: 10-12 from December 2010), and those of them that are nothing else.
+_PLOTLY_DATE = re.compile(
+    r"(\d{4}|\d\d)-(0?[1-9]|1[0-2])(-[0-3]?\d([ T]\d.*)?)?")
+_YEAR_FIRST = re.compile(r"\d{4}-(0[1-9]|1[0-2])(-\d\d([ T].*)?)?")
+_ISO_DAY = re.compile(r"\d{4}-\d\d-\d\d([ T]\d\d:\d\d(:\d\d(\.\d+)?)?)?")
+_ZONE = re.compile(r"(?<=:\d\d)(\.\d+)? ?(Z|[+-]\d\d(:?\d\d)?)$")
+
+
+def axis_of(cells) -> str:
+    """How Plotly shows a column along an axis: as "names", "days" or
+    "numbers", or "" where only it knows."""
+    if cells.dtype.kind in "iufM":
+        return "days" if cells.dtype.kind == "M" else "numbers"
+    if not _has_text(cells):
+        return ""
+    from .dates import periods
+
+    texts = _labels(cells)
+    if not texts:
+        return ""
+    if not all(map(_YEAR_FIRST.fullmatch, texts)):
+        return "names"
+    months = [text for text in texts if len(text) == 7]     # or 2009-10
+    return "names" if months and not periods(months) else "days"
+
+
+def moments(cells):
+    """A column as dates by the clock they show, as Plotly has them: it leaves
+    a time zone out, and one column may have two."""
+    import pandas as pd
+
+    from . import dates
+
+    def clock(cell):
+        if isinstance(cell, str):
+            return _ZONE.sub(r"\1", cell.strip())
+        return cell.replace(tzinfo=None) if hasattr(cell, "tzinfo") else cell
+
+    if cells.dtype.kind in "iufM":
+        times = pd.to_datetime(cells, errors="coerce")
+    else:
+        times = dates.to_dates(cells.astype(object).map(
+            clock, na_action="ignore"), cells.name)
+    return times.dt.tz_localize(None).astype("datetime64[us]")
+
+
+def _labels(cells) -> list:
+    each = map(str.strip, map(str, cells.dropna().unique().tolist()))
+    return [text for text in each if text]
+
+
+def keep_names(fig, table, drawn: dict, known: Optional[dict] = None) -> None:
+    """Has Plotly show a row of names as one. Left to itself it puts them on a
+    date axis if more than a few read as dates, and leaves out the others: the
+    TBC beside 2026-04-21, and 13-15 beside 10-12. Days that stayed names (see
+    `measured`) are put in order of time; `known` keeps that for the next chart
+    of the same table."""
+    known = {} if known is None else known
+    for axis in ("x", "y"):
+        name = drawn.get(axis)
+        if (not isinstance(name, str) or name not in table.columns
+                or axis_of(table[name]) != "names"):
+            continue
+        dated = any(map(_PLOTLY_DATE.fullmatch, _labels(table[name])))
+        if name not in known:
+            try:
+                days = _in_time(table[name], name)
+            except ValueError:          # said, see `unordered`
+                days = None
+            known[name] = [] if days is None else days.index.tolist()
+        days = known[name]
+        if not dated and not days:
+            continue
+        there, along = set(), {}
+        for trace in fig.data:
+            if trace[axis] is None:
+                continue
+            if days:
+                there.update(trace[axis])
+            if "scene" in trace:
+                at = trace.scene or "scene"
+                along[at] = fig.layout[at][f"{axis}axis"]
+            else:
+                at = f"{axis}axis{(trace[f'{axis}axis'] or axis)[1:]}"
+                along[at] = fig.layout[at]
+        order = [day for day in days if day in there]
+        for one in along.values():
+            if dated:
+                one.type = "category"
+            if order:
+                # Up the side, Plotly Express has the first of them at the top.
+                down = axis == "y" and one.categoryarray is not None
+                one.categoryorder = "array"
+                one.categoryarray = order[::-1] if down else order
+
+
+def _truth(cells) -> bool:
+    from pandas.api.types import infer_dtype, is_bool_dtype
+    return is_bool_dtype(cells.dtype) or (
+        cells.dtype == object and infer_dtype(cells, skipna=True) == "boolean")
+
+
+def _amount(cells, column, how: str, ctx, must: bool = False):
+    """A column of amounts as numbers. Words by themselves come back as they
+    are, unless there `must` be numbers."""
+    import pandas as pd
+
+    from .amounts import NotNumbers, amounts
+
+    if cells.dtype.kind == "m":
+        return pd.to_numeric(cells).where(cells.notna()) if how != "chart" \
+            else cells
+    try:
+        got = amounts(cells, column, how, ctx, plain=True)
+    except NotNumbers as exc:
+        if must or exc.look is None or exc.look.kind != "words":
+            raise
+        return cells
+    got = amounts(got, column, "chart")         # Decimals, for one
+    if _truth(got):
+        got = got.astype("boolean").astype("Int64")
+    return _plain(got)
+
+
+def _plain(cells):
+    """Numbers as numpy holds them. Plotly can't lay a column of Arrow's
+    beside one of Int64, and matplotlib stops at the <NA> in either."""
+    import numpy as np
+    import pandas as pd
+
+    kind = cells.dtype.kind
+    if isinstance(cells.dtype, np.dtype) or kind not in "iuf":
+        return cells
+    return pd.Series(
+        cells.to_numpy("float64", na_value=np.nan) if kind == "f"
+        or cells.hasnans else cells.to_numpy(f"{kind}8"),
+        index=cells.index, name=cells.name)
+
+
+def _lengths(columns, now, holds, drawn: dict, across: str, ctx) -> list:
+    """The columns that say how long the bars are. Plotly takes the axis that
+    holds numbers, so that is asked first, then which text could be some."""
+    from .amounts import NotNumbers, is_number, look
+
+    if drawn.get("orientation") in ("h", "v"):
+        return columns(across)
+
+    def held(axis, test) -> bool:
+        return bool(columns(axis)) and all(map(test, columns(axis)))
+
+    def number(name) -> bool:
+        return is_number(now(name)) and not _truth(now(name))
+
+    def as_text(name) -> bool:
+        return holds(name) in ("plain", "marked", "mixed")
+
+    ys = columns("y")
+    if held("y", number) or len(ys) > 1 and any(map(number, ys)):
+        return ys
+    if held("x", number):
+        # Sales in shop 104, lying down; or a year, and amounts held as text.
+        x = columns("x")[0]
+        years, in_a_row = _names_bars(now(x))
+        if years and held("y", as_text):
+            return ys
+        if in_a_row and held("y", lambda name: holds(name) in (
+                "plain", "mixed") and not _names_themselves(now(name))) \
+                and now(x).dropna().drop_duplicates().is_monotonic_increasing:
+            if ctx is not None:
+                ctx.log(f"'{ys[0]}' is text, and is drawn as the amounts, "
+                        f"since '{x}' counts up the way months do. If "
+                        f"'{ys[0]}' only names the bars, set Orientation to "
+                        f"horizontal.")
+            return ys
+        for name in ys:
+            kind = holds(name)
+            if kind == "marked" and in_a_row:
+                try:
+                    _amount(now(name), name, "chart", ctx)
+                except NotNumbers as exc:
+                    raise exc.reword(
+                        lambda said, name=name:
+                        f"{said} If '{name}' only names the bars, set "
+                        f"Orientation to horizontal.") from None
+            if as_text(name) and ctx is not None:
+                ctx.log(f"'{name}' is text, so it names the bars, and '{x}' "
+                        f"says how long they are. If '{name}' holds the "
+                        f"amounts, put a Convert Types step in front of this "
+                        f"one.")
+        return [x]
+    return next((columns(axis) for axis in ("y", "x") if held(
+        axis, lambda name: is_number(now(name)) or as_text(name))), [])
+
+
+def _names_themselves(cells) -> bool:
+    """Whether digits held as text number things rather than say how much:
+    007, or 101, 102, 103."""
+    from .amounts import read
+
+    return _padded(cells) or bool(_names_bars(read(cells))[1])
+
+
+def _padded(cells) -> bool:
+    """Whether a column of digits held as text has some like 007."""
+    return _has_text(cells) and bool(cells.dropna().astype(str).str.fullmatch(
+        r"\s*0\d+\s*").any())
+
+
+def _as_names(cells, column, ctx) -> None:
+    """Say that digits held as text are drawn as names, where that moves them:
+    2024, 2025, 2026 are as far apart as they would be on a scale."""
+    import numpy as np
+
+    from .amounts import read
+
+    steps = np.diff(np.sort(read(cells).dropna().unique()))
+    if ctx is not None and len(steps) and (steps != steps[0]).any():
+        ctx.log(f"'{column}' is text, so each of its values has a place of "
+                f"its own along the axis, all equally far apart. For a scale "
+                f"of numbers, put a Convert Types step in front of this one.")
+
+
+def _names_bars(cells) -> tuple:
+    """(whether a column of numbers holds years, whether they run on with few
+    gaps, as years and months do). Such numbers name bars; lengths are
+    scattered."""
+    numbers = cells.dropna().astype("float64").unique()
+    if not len(numbers) or (numbers % 1).any():
+        return False, False
+    low, high = numbers.min(), numbers.max()
+    years = low >= 1900 and high <= 2100
+    return years, years or (
+        len(numbers) > 2 and len(numbers) * 2 >= high - low + 1)
+
+
+def _scale(cells, column, ctx, among: bool):
+    """A column that may be a scale of numbers or a row of names: the X of a
+    scatter chart. Whole numbers of one length, and any with a 0 in front,
+    are taken for names (2024, 2025; 007), which `ctx` is told."""
+    import pandas as pd
+
+    from .amounts import BLANK_WORDS, is_number, look
+
+    if is_number(cells):
+        return _amount(cells, column, "chart", ctx) \
+            if among or not _truth(cells) else cells
+    k = look(cells)
+    if (isinstance(cells.dtype, pd.CategoricalDtype)
+            or k.kind not in ("plain", "marked", "mixed") or any(
+                text.lower() not in BLANK_WORDS for text, _ in k.left)):
+        return cells
+    texts = pd.Series(cells.dropna().unique()).astype(str).str.strip()
+    texts = texts[~texts.str.lower().isin(BLANK_WORDS | {""})]
+    if k.kind != "marked" and texts.str.fullmatch(r"\d+").all() and (
+            texts.str.len().nunique() == 1
+            or texts.str.match(r"0\d").any()):
+        _as_names(cells, column, ctx)
+        return cells
+    return _amount(cells, column, "chart", ctx)
+
+
+def placed(table, column: str, ctx: Any = None, names: bool = False):
+    """`table` with the X of a matplotlib chart as it can take it: that has
+    2026-04-25 held as text for a name, moves a time in a zone to Greenwich,
+    and breaks on a name that isn't there. With `names`, as for bars, text
+    dates stay names."""
+    import pandas as pd
+
+    from . import amounts, dates
+    from .losses import unread
+
+    if not column:
+        return table
+    cells = _as_written(table[column])
+    if cells is not table[column]:
+        table = table.assign(**{column: cells})
+    if isinstance(cells.dtype, pd.DatetimeTZDtype):
+        return table.assign(**{column: cells.dt.tz_localize(None)})
+    if cells.dtype.kind in "biufcmM" or amounts.is_number(cells):
+        return table
+    each = pd.Series(cells.dropna().unique()).astype(str).str.strip()
+    each = each[~each.str.lower().isin(amounts.BLANK_WORDS | {""})]
+    if not names and len(each) and each.str.match(
+            r"\d{4}([/.\-])\d\d\1\d\d(?!\d)").all() and (
+            dates.to_dates(each, column).notna().all()):
+        times = dates.to_dates(cells, column)
+        unread(ctx, column, cells, times, "dates", _LIKE)
+        return placed(table.assign(**{column: times}), column)
+    if len(cells) and cells.isna().all():       # as a column of numbers with nothing in it
+        return table.assign(**{column: float("nan")})
+    if cells.isna().any():
+        return table.assign(**{column: cells.astype(object).where(
+            cells.notna(), "(blank)")})
+    return table
+
+
+def time_order(values: list, column) -> Optional[list]:
+    """These labels in order of time, as positions in `values`, and any other
+    name (TBC, Total) after them. None where they are no days, months,
+    quarters or times. A quarter comes after its months, unless they are in
+    order as they stand, with Q1 2026 above January.
+
+    Raises DateOrderError at a day that can't be in the flow's order."""
+    import pandas as pd
+
+    from . import dates
+
+    if not any(isinstance(value, str) for value in values):
+        return None
+    times = dates.as_time(pd.Series(values, dtype=object), column)
+    if times is None:
+        return None
+    if times.dt.tz is not None:
+        times = times.dt.tz_convert(None)
+    when = {at: (time, time) for at, time in enumerate(times)
+            if not pd.isna(time)}
+    labels = dates.periods(values)
+    for at in when:
+        if values[at] in labels:
+            first, after = dates.span(values[at])
+            when[at] = first, after - pd.Timedelta(microseconds=1)
+    places, latest, back = list(when), None, False
+    for start, end in when.values():
+        back = back or latest is not None and end < latest
+        latest = start if latest is None else max(latest, start)
+    if back:
+        places.sort(key=lambda at: (when[at][1], when[at][1] - when[at][0]))
+    return places + [at for at in range(len(values)) if at not in when]
+
+
+def value_order(values: list, column) -> list:
+    """The order for a chart per value, as positions in `values`: text dates
+    by date and numbers held as text by number. The rest stays as it is."""
+    import pandas as pd
+
+    from . import amounts
+
+    order = time_order(values, column)
+    if order is not None:
+        return order
+    cells = pd.Series(values, dtype=None if values else object)
+    if not amounts.is_number(cells):
+        k = amounts.look(cells)
+        if k.kind in ("plain", "marked"):
+            order = amounts.read(cells, k.marks)
+    return (cells if order is None else order.sort_values(
+        kind="stable")).index.tolist()
+
+
+def rows_for(table, column: str, value):
+    """The rows of a second table that go with one value of `column`. All of
+    them, if it has no such column."""
+    from .conditions import same_value
+
+    label = _there(table, [column])
+    if not label:
+        return table
+    cells = table[label[0]]
+    hits = (cells == value).fillna(False).astype(bool)
+    if not hits.any():
+        with _stops_on("compare"):
+            hits = same_value(cells, [value])
+    return table[hits.to_numpy()]

@@ -19,6 +19,7 @@ from dataclasses import dataclass
 from typing import Any, Callable, Iterator, Optional
 
 from .column_refs import as_typed, quote_bare_columns, split_assignment, unquote
+from .headings import find, reads
 
 
 @dataclass(frozen=True)
@@ -49,19 +50,37 @@ def _message(exc) -> str:
     return _PREFIX.sub("", text).strip() or type(exc).__name__
 
 
-def _lines(text: str) -> Iterator[tuple[int, str]]:
+class _Said(list):
+    """Stands in for `ctx`: what the step would say in the log."""
+    log = lost = list.append
+
+
+def _lines(text: str, sample=None, out: Optional[list] = None
+           ) -> Iterator[tuple[int, str]]:
+    """The lines that are read, with their numbers. A note that may have been
+    meant for a column with # in front of its heading is marked in `out`."""
+    from .conditions import rule_lines
+
+    said = _Said()
     for lineno, raw in enumerate(str(text or "").splitlines(), 1):
-        line = raw.strip()
-        if line and not line.startswith("#"):
-            yield lineno, line
+        yield from ((lineno, line) for _, line in rule_lines(
+            raw, () if sample is None else sample.columns, said))
+        if said and out is not None:
+            out.append(Diagnostic(lineno, re.sub(r"^Line \d+ ", "",
+                                                 said.pop()), "warning"))
 
 
 def _columns(sample) -> Optional[list[str]]:
     return None if sample is None else [str(c) for c in sample.columns]
 
 
-def _missing(column: str) -> str:
-    return f"no column {column!r} in the table coming in"
+def _missing(sample, name: str) -> Optional[str]:
+    """What the step would say if it can't find a column, else None."""
+    try:
+        find(sample, name)
+    except ValueError as exc:
+        return str(exc)
+    return None
 
 
 # ---------------------------------------------------------- Conditional Column
@@ -73,10 +92,12 @@ CONDITIONAL_KEYWORDS = ("and", "or", "contains", "starts with", "ends with",
 def lint_conditional_column(text: str, sample=None) -> list[Diagnostic]:
     from flograph.nodes.transform import conditional_column as node
 
+    from .conditions import mask
+
     columns = _columns(sample)
     out: list[Diagnostic] = []
     fallback_at = None
-    for lineno, line in _lines(text):
+    for lineno, line in _lines(text, sample, out):
         try:
             groups, result = node._parse_rule(lineno, line, columns or ())
         except ValueError as exc:
@@ -96,11 +117,12 @@ def lint_conditional_column(text: str, sample=None) -> list[Diagnostic]:
         problem = None
         for group in groups:
             for column, op, value, quoted in group:
-                if column not in columns:
-                    problem = Diagnostic(lineno, _missing(column), "warning")
+                if missing := _missing(sample, column):
+                    problem = Diagnostic(lineno, missing, "warning")
                 else:
                     try:
-                        node._mask(sample, column, op, value, quoted)
+                        mask(sample[find(sample, column)], op, value,
+                             quoted=quoted, column=column)
                     except Exception as exc:  # a bad regex, say
                         problem = Diagnostic(lineno, _message(exc))
                 if problem:
@@ -108,9 +130,8 @@ def lint_conditional_column(text: str, sample=None) -> list[Diagnostic]:
             if problem:
                 break
         if problem is None and result.startswith("@"):
-            ref = unquote(result[1:])
-            if ref not in columns:
-                problem = Diagnostic(lineno, _missing(ref), "warning")
+            if missing := _missing(sample, unquote(result[1:])):
+                problem = Diagnostic(lineno, missing, "warning")
         if problem:
             out.append(problem)
     return out
@@ -141,8 +162,9 @@ def _join_spaced_names(expression: str) -> str:
 def _expression_problem(expression: str, known) -> Optional[Diagnostic]:
     """What is wrong with an expression read without any values: its syntax,
     and — when `known` holds the column names (plus the names earlier lines
-    made) — a name that is none of them. `known` None: no names on record,
-    so syntax only. Returns a Diagnostic with line 0 for the caller to place."""
+    made) — a name that is none of them, or a number that is one. `known`
+    None: no names on record, so syntax only. Returns a Diagnostic with line
+    0 for the caller to place."""
     held: dict[str, str] = {}
 
     def hold(match) -> str:
@@ -161,12 +183,19 @@ def _expression_problem(expression: str, known) -> Optional[Diagnostic]:
         return Diagnostic(0, f"not a valid expression ({exc.msg})")
     if known is None:
         return None
+    headings = set(map(reads, known))
     called = {id(node.func) for node in ast.walk(tree) if isinstance(node, ast.Call)}
     for node in ast.walk(tree):
         if isinstance(node, ast.Name) and id(node) not in called:
             name = held.get(node.id, node.id)
-            if name not in known:
-                return Diagnostic(0, _missing(name), "warning")
+            if reads(name) not in headings:
+                return Diagnostic(
+                    0, f"no column {name!r} in the table coming in", "warning")
+        elif isinstance(node, ast.Constant) and type(node.value) is int \
+                and str(node.value) in headings:
+            return Diagnostic(
+                0, f"{node.value} is read as the number. For the column with "
+                   f"that heading, write `{node.value}`.", "warning")
     return None
 
 
@@ -175,22 +204,28 @@ def lint_expression(text: str, sample=None) -> list[Diagnostic]:
     wrong type or a bad function shows too. With only the column names (an
     empty sample), names are checked rather than evaluated: an empty column
     has no type to go wrong with, and guessing one would mark good lines."""
+    from .conditions import evaluate
+
     columns = _columns(sample)
     work = sample.copy() if sample is not None and len(sample) else None
     known = set(columns) if columns is not None else None
     out: list[Diagnostic] = []
-    for lineno, line in _lines(text):
+    for lineno, line in _lines(text, sample, out):
         parts = split_assignment(line)
         if parts is None or not parts[0] or not parts[1]:
             out.append(Diagnostic(lineno, "expected 'new_column = expression'"))
             continue
         target, expression = parts
         if work is not None:
+            said = _Said()
             try:
-                work[target] = work.eval(
-                    quote_bare_columns(expression, work.columns))
+                answer = evaluate(work, expression, said)
+                work[target if _missing(work, target)
+                     else find(work, target)] = answer
             except Exception as exc:
                 out.append(Diagnostic(lineno, _message(exc) or type(exc).__name__))
+            else:
+                out += [Diagnostic(lineno, text, "warning") for text in said]
             continue
         problem = _expression_problem(expression, known)
         if problem is not None:
@@ -251,7 +286,7 @@ def lint_quality_gate(text: str, sample=None) -> list[Diagnostic]:
 
     columns = _columns(sample)
     out: list[Diagnostic] = []
-    for lineno, line in _lines(text):
+    for lineno, line in _lines(text, sample, out):
         try:
             (_, _, column, check, args), = node._parse_rules(line, columns or ())
         except ValueError as exc:
@@ -260,8 +295,9 @@ def lint_quality_gate(text: str, sample=None) -> list[Diagnostic]:
         problem = _gate_problem(column, check, args)
         if problem:
             out.append(Diagnostic(lineno, problem))
-        elif columns is not None and column != "@rows" and column not in columns:
-            out.append(Diagnostic(lineno, _missing(column), "warning"))
+        elif columns is not None and column != "@rows" \
+                and (missing := _missing(sample, column)):
+            out.append(Diagnostic(lineno, missing, "warning"))
     return out
 
 
@@ -273,17 +309,17 @@ def _unbacktick(name: str) -> str:
 
 
 def lint_rename(text: str, sample=None) -> list[Diagnostic]:
-    columns = _columns(sample)
     out: list[Diagnostic] = []
     new_names: dict[str, int] = {}
-    for lineno, line in _lines(text):
-        old, sep, new = line.partition("=")
-        old, new = _unbacktick(old), _unbacktick(new)
-        if not sep or not old or not new:
+    for lineno, line in _lines(text, sample, out):
+        # a heading in backticks may have a = of its own
+        parts = re.fullmatch(r"(`[^`]+`\s*|[^`=][^=]*)=(.*)", line)
+        old, new = map(_unbacktick, parts.groups() if parts else ("", ""))
+        if not old or not new:
             out.append(Diagnostic(lineno, "expected 'old = new'"))
             continue
-        if columns is not None and old not in columns:
-            out.append(Diagnostic(lineno, _missing(old), "warning"))
+        if sample is not None and (missing := _missing(sample, old)):
+            out.append(Diagnostic(lineno, missing, "warning"))
         elif new in new_names:
             out.append(Diagnostic(
                 lineno, f"{new!r} is already the new name on line "

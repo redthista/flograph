@@ -10,7 +10,7 @@ from __future__ import annotations
 import sys
 from typing import TYPE_CHECKING
 
-from flograph.core import Graph
+from flograph.core import Graph, dates
 
 from .cache import OutputCache
 
@@ -44,6 +44,7 @@ def slicer_options(graph: Graph, cache: OutputCache,
 
     None means "nothing usable yet", so hosts can show a run-me placeholder.
     """
+    from flograph.core.conditions import listing, shown_text
     from flograph.core.slicer import (BLANK, SlicerOptions, as_leaves,
                                       blank_mask, parse_path, slicer_columns,
                                       trim_path)
@@ -51,7 +52,8 @@ def slicer_options(graph: Graph, cache: OutputCache,
     node = graph.nodes.get(node_id)
     if node is None:
         return None
-    columns = slicer_columns(node.params.get("column", ""))
+    setting = node.params.get("column", "")
+    columns = slicer_columns(setting)
     if graph.input_connection(node_id, "table") is None:
         from flograph.core.controls import lines_to_values
         depth = max(1, len(columns))
@@ -72,17 +74,18 @@ def slicer_options(graph: Graph, cache: OutputCache,
     source = cached_input(graph, cache, node_id, "table")
     if not isinstance(source, pd.DataFrame):
         return None
-    usable = [c for c in columns if c in source.columns]
-    if not usable:
+    try:
+        columns = slicer_columns(setting, source)
+    except ValueError:      # not there, or there twice: the run says which
         return None
-    # blankness is decided on the real column and only then stringified:
-    # astype(str) turns NaN into the *text* "nan", which used to group and
-    # draw as a value, so a two-level row under a four-column slicer read
-    # `north > store A > nan > nan`
-    frame = source[usable].astype(str)
-    for column in usable:
-        frame.loc[blank_mask(source[column]), column] = BLANK
-    sizes = frame.groupby(usable, sort=True, observed=True).size()
+    if not columns:
+        return None
+    levels = [source[c] for c in columns]
+    # 2026 rather than 2026.0, which is what a blank in the column made of it
+    texts = [shown_text(level).mask(blank_mask(level), BLANK).rename(i)
+             for i, level in enumerate(levels)]
+    sizes = pd.concat(texts, axis=1).groupby(
+        list(range(len(texts))), sort=True).size()
     # a path ends where its data does, so trailing blanks come off — which
     # can land two groups on the same path, and they are one row of the tree
     totals: dict = {}
@@ -93,14 +96,14 @@ def slicer_options(graph: Graph, cache: OutputCache,
         # so the top level is kept even when there is nothing in it
         path = trim_path(raw) or (BLANK,)
         totals[path] = totals.get(path, 0) + int(size)
-    paths, counts = as_leaves(totals, len(usable)), {}
+    paths, counts = as_leaves(totals, len(columns)), {}
     for path, size in zip(paths, totals.values()):
         # every ancestor of a leaf gets that leaf's rows, so a collapsed
         # parent still reports what picking it would keep
         for depth in range(1, len(path) + 1):
             prefix = path[:depth]
             counts[prefix] = counts.get(prefix, 0) + size
-    return SlicerOptions(usable, paths, counts)
+    return SlicerOptions(columns, paths, counts, map(listing, levels))
 
 
 def control_upstream(graph: Graph, cache: OutputCache,
@@ -133,7 +136,8 @@ def control_upstream(graph: Graph, cache: OutputCache,
             resolved[port.name] = values_from_source(
                 source, node.params.get("column", ""))
         elif port.name in ("minimum", "maximum"):
-            bound = reduce_bound(source, high=port.name == "maximum")
+            with dates.using(graph.date_order):     # as the step reads it
+                bound = reduce_bound(source, high=port.name == "maximum")
             if bound is None:
                 continue
             resolved[port.name] = as_iso_date(bound) if is_date else bound
@@ -188,7 +192,10 @@ def linked_table_source(graph: Graph, cache: OutputCache, node_id: str):
         entry = cache.get(node_id)
         value = entry.outputs.get("table") if entry else None
         given = getattr(value, "attrs", {}).get("from_input")
-        value = value.iloc[:, :given] if given else None
+        if isinstance(given, list):
+            value = value.loc[:, value.columns.isin(given)]
+        else:       # how many, in front: a result from before 0.1.32
+            value = value.iloc[:, :given] if given else None
     return value if hasattr(value, "itertuples") else None
 
 
@@ -276,6 +283,7 @@ def orphaned_table_sheets(graph: Graph, cache: OutputCache, *,
     from flograph.core.sheet import parse_sheet, sheet_to_json
     doomed, cut = set(node_ids), set(conn_ids)
     from flograph.core.sheet.choice_sources import helper_ports, resolve
+    from flograph.core.sheet.engine import cut_off
     losing: dict[str, bool] = {}     # table id -> losing its linked input
     for conn in graph.connections.values():
         if conn.dst_node in doomed:
@@ -300,8 +308,10 @@ def orphaned_table_sheets(graph: Graph, cache: OutputCache, *,
             continue
         frames, _helpers = table_helpers(graph, cache, table_id)
         sheet = parse_sheet(merged if merged is not None else stored)
-        if frames:
-            resolve(sheet, frames)
+        if merged is not None and link:
+            cut_off(sheet, parse_sheet(stored))
+        for each in filter(None, (sheet, sheet.before)) if frames else ():
+            resolve(each, frames)
         new = sheet_to_json(sheet)
         # a no-op write would still land as an undo step, leaving the user
         # pressing Ctrl+Z twice to get one wire back

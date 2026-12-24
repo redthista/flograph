@@ -237,6 +237,7 @@ class TestAskAI:
         from flograph import ai as ai_module
 
         graph, stack, _ = env
+        graph.env, told = {"API_KEY": "Quartz9XyLm42Pq7V"}, []
         node = graph.add_node(registry.instantiate("flograph.scripting.python_script"))
         panel = self._panel(qtbot, graph, stack, registry)
         panel.set_node(node.id)
@@ -245,7 +246,8 @@ class TestAskAI:
         suggested = original_source + "\n# ai edit\n"
         monkeypatch.setattr(
             ai_module, "suggest_node_update",
-            lambda source, instruction, type_id=None, config=None: suggested,
+            lambda source, instruction, type_id=None, config=None, known=():
+            told.extend(known) or suggested,
         )
         monkeypatch.setattr(
             QInputDialog, "getMultiLineText",
@@ -256,6 +258,7 @@ class TestAskAI:
             panel._ask_ai()
 
         assert panel.editor.toPlainText() == suggested
+        assert told == ["Quartz9XyLm42Pq7V"]    # to be kept from the AI
         assert not panel._unsaved_indicator.isHidden()
         assert node.spec.source == original_source  # never applied automatically
 

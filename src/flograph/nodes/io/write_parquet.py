@@ -16,7 +16,7 @@ Read Parquet node's row filters can then skip entirely.
 NODE = {
     "label": "Write Parquet",
     "category": "IO",
-    "version": "1.0",
+    "version": "1.1",
     "inputs": [("table", "dataframe")],
     "outputs": [("table", "dataframe")],
 }
@@ -34,6 +34,7 @@ PARAMS = [
 
 
 def run(ctx, table):
+    from flograph.core.turns import alone_with
     from flograph.packages import parquet_problem
 
     p = ctx.params
@@ -59,7 +60,8 @@ def run(ctx, table):
     if p.get("engine", "auto") != "auto":
         kwargs["engine"] = p["engine"]
 
-    table.to_parquet(path, **kwargs)
+    with alone_with(path, ctx):
+        table.to_parquet(path, **kwargs)
     ctx.log(f"wrote {len(table)} rows to {path}"
             + (f" partitioned by {', '.join(partition_cols)}"
                if partition_cols else ""))

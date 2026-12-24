@@ -309,6 +309,76 @@ def test_a_child_flow_that_changes_gives_the_new_number(parent):
     assert parent.run() == (300, 0)
 
 
+# -- which way round its dates are ------------------------------------------
+
+def reads_dates(parent, order="", date="03/04/2026"):
+    """The child gives the month of a date: 4 day first, 3 month first."""
+    parent.csv.write_text(f"when\n{date}\n")
+    parent.child.set_code(parent.total.id, '''
+NODE = {"label": "Month", "category": "Scripting", "version": "1.0",
+        "inputs": [("df", "dataframe")], "outputs": [("result", "number")]}
+def run(ctx, df):
+    from flograph.core.dates import to_dates
+    return {"result": int(to_dates(df["when"], "when", ctx).dt.month[0])}
+''')
+    parent.child.set_date_order(order)
+    serialization.save(parent.child, parent.project)
+    parent.said = []
+    parent.engine.node_log.connect(
+        lambda _n, line, _s: parent.said.append(line))
+    parent.graph.set_date_order("day")
+
+
+@pytest.mark.parametrize("order, date, then", [
+    ("", "03/04/2026", (3, 1)),     # it names none: as in this flow
+    ("day", "03/04/2026", (4, 0)),  # it names its own, whatever this one has
+    ("", "2026-04-03", (4, 0)),     # nothing hangs on it
+])
+def test_a_child_that_names_no_order_goes_by_its_parents(parent, order, date,
+                                                         then):
+    reads_dates(parent, order, date)
+    assert parent.run() == (4, 1) and parent.run() == (4, 0)
+    said = [line for line in parent.said if "which way round" in line]
+    assert len(said) == (not order)
+    assert all("day first, as in the flow that runs it" in s for s in said)
+    parent.graph.set_date_order("month")
+    assert parent.graph.nodes[parent.node.id].dirty == bool(then[1])
+    assert parent.run() == then
+    assert parent.run() == (then[0], 0)
+
+
+def test_so_does_one_that_hands_back_a_saved_result(parent):
+    reads_dates(parent)
+    engine, over = ExecutionEngine(parent.child), []
+    engine.run_finished.connect(over.append)
+    engine.run_all()
+    parent.qtbot.waitUntil(lambda: bool(over), timeout=60000)
+    save_cache(parent.child, engine.cache, parent.project)
+    assert parent.run() == (4, 1)
+    assert any("using saved output" in line for line in parent.said)
+    parent.graph.set_date_order("month")
+    assert parent.run() == (3, 1)
+
+
+def test_and_a_child_of_a_child(parent, registry, tmp_path):
+    reads_dates(parent)
+    middle = Graph()
+    inner = middle.add_node(registry.instantiate("flograph.scripting.run_flow"))
+    middle.set_param(inner.id, "project", str(parent.project))
+    middle.set_param(inner.id, "output", "answer")
+    output = middle.add_node(
+        registry.instantiate("flograph.scripting.flow_output"))
+    middle.set_param(output.id, "name", "answer")
+    middle.connect(inner.id, "value", output.id, "value")
+    serialization.save(middle, tmp_path / "middle.flograph")
+    parent.graph.set_param(parent.node.id, "project",
+                           str(tmp_path / "middle.flograph"))
+    parent.graph.set_date_order("month")
+    assert parent.run() == (3, 1)
+    parent.graph.set_date_order("day")
+    assert parent.run() == (4, 1)
+
+
 def test_always_run_child_means_every_run(parent):
     parent.graph.set_param(parent.node.id, "always_run", True)
     assert parent.run() == (3, 1)

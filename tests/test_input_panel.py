@@ -114,6 +114,34 @@ class TestRules:
         assert filters == []
         assert values["region"] == "" and values["price"] == [10.0, 70.0]
 
+    @pytest.mark.parametrize("op", ["", ">=", "<=", ">", "<", "="])
+    @pytest.mark.parametrize("line", ["Price = slider price {}",
+                                      "Price = number price {}",
+                                      "Sold = date sold {}"])
+    def test_an_untouched_one_filters_nothing(self, line, op):
+        data = SALES.assign(sold=pd.date_range("2026-01-01",
+                                               periods=len(SALES)))
+        fields, problems = parse_fields(line.format(op))
+        assert not problems
+        rows, values, filters, ctx = run_panel(fields, {}, data)
+        assert len(rows) == len(data) and filters == []
+        name = fields[0]["name"]
+        assert values[name] == pytest.approx(
+            ctx[name][1]["maximum" if op in ("<=", "<") else "minimum"]) \
+            if name == "price" else values[name]
+        # used, even at the very end of the column, it filters
+        if op in (">", "<"):
+            ends = data[fields[0]["column"]]
+            end = ends.min() if op == ">" else ends.max()
+            rows, *_ = run_panel(fields, {name: str(end)[:10]}, data)
+            assert len(rows) == len(data) - int((ends == end).sum())
+
+    def test_a_default_is_in_use_from_the_start(self):
+        fields, _ = parse_fields("Price = slider price <= default=20")
+        rows, *_ = run_panel(fields, {}, SALES)
+        assert 0 < len(rows) < len(SALES)
+        assert (rows["price"] <= 20).all()
+
     def test_a_pick_then_a_slider(self):
         fields, _ = parse_fields("Region = choice region\n"
                                  "Price = slider price >=\n")

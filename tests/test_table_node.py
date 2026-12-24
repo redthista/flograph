@@ -456,6 +456,11 @@ def test_merge_linked_sheet_keeps_user_columns_and_fills_formulas(registry):
     merged = merge_linked_sheet(base, stored)
 
     assert [c.name for c in merged.columns] == ["qty", "double"]
+    # a fresh grid's own columns go, also where the input has an A too
+    fresh = Sheet([ColumnSpec("A"), ColumnSpec("B")], [["", ""], ["", ""]])
+    for names in (["qty"], ["A", "Score"], ["B", "Score"]):
+        given = Sheet([ColumnSpec(n) for n in names], [["1"] * len(names)])
+        assert merge_linked_sheet(given, fresh).column_names() == names
     assert merged.columns[0].width == 90        # user's width survives
     assert [r[0] for r in merged.rows] == ["1", "2", "3"]   # input wins
     # user formulas kept, and filled down for the new row
@@ -493,6 +498,132 @@ def test_table_linked_run_evaluates_user_formula_columns(registry):
 # flograph issue #108: wire any tables into the Table's empty "helper" port
 # (it grows like Concatenate) and a column's dropdown list can read one of
 # their columns.
+
+def _table_step(registry, columns, rows, table=None, order=None):
+    """(what a Table sends on, what it said it lost, its log)."""
+    from flograph.core import compile_run, dates
+    from tests.conftest import FakeContext
+
+    spec = registry.get("flograph.io.table")
+    params = spec.default_params()
+    params["data"] = json.dumps({"version": 2, "rows": rows, "columns": [
+        {"name": n, "type": t} for n, t in columns]})
+    ctx = FakeContext(params)
+    with dates.using(order or dates.DAY):
+        out = compile_run(spec.source, "table")(ctx, table=table)
+    out = out["table"] if isinstance(out, dict) else out
+    return out, " ".join(ctx.losses), " ".join(ctx.logs)
+
+
+_DUE = [["01/15/2027", "100"], ["11/30/2026", "50"], ["02/28/2027", "25"]]
+_LATE = '=IF([@Due]<"2026-12-23","late","ok")'
+_SUM = '=SUMIF([Due],">=2027-01-01",[Amount])'
+
+
+@pytest.mark.parametrize("formula,right", [
+    (_LATE, ["ok", "late", "ok"]), (_SUM, [125.0] * 3),
+    (f"=IFERROR({_SUM[1:]}, 0)", [125.0] * 3),
+    ('=COUNTIF([Due],"2027-01-15")', [1.0] * 3),
+    ('=IFERROR(MATCH("2027-01-15",[Due],0),0)', [1.0] * 3),
+    ('=[@Due]+1', ["2027-01-16", "2026-12-01", "2027-03-01"]),
+    ('=MAX([Due])', ["2027-02-28"] * 3),
+    ('=TEXT([@Due],"yyyy")', ["2027", "2026", "2027"]),
+])
+@pytest.mark.parametrize("col_type", ["auto", "text", "wired", "date"])
+def test_a_formula_over_dates_the_other_way_round_stops(registry, formula,
+                                                        right, col_type):
+    from flograph.core.dates import MONTH, DateOrderError
+
+    wired = None
+    columns = [("Due", col_type), ("Amount", "auto"), ("Is", "auto")]
+    rows = [[*row, formula] for row in _DUE]
+    if col_type == "wired":
+        wired = pd.DataFrame({"Due": [d for d, _ in _DUE],
+                              "Amount": [100.0, 50.0, 25.0]})
+        columns, rows = columns[2:], [row[2:] for row in rows]
+    out, _, _ = _table_step(registry, columns, rows, wired, MONTH)
+    got = out["Is"]
+    assert (got.astype(float) if isinstance(right[0], float) and
+            got.dtype != object else got.astype(str)).tolist() == (
+        right if got.dtype.kind in "fi" else [str(v) for v in right])
+    with pytest.raises(DateOrderError) as stop:
+        _table_step(registry, columns, rows, wired)
+    said = str(stop.value)
+    assert said.startswith("'Due' has '") and "can't be day first" in said
+    assert ("Convert Types" in said) == (col_type == "wired")
+    assert ("type Date" in said) == (col_type in ("auto", "text"))
+
+
+def test_a_formula_with_such_a_date_in_it_names_itself(registry):
+    from flograph.core.dates import DateOrderError
+
+    columns = [("Due", "auto"), ("Late", "auto")]
+    with pytest.raises(DateOrderError, match="The formula in B1 has "
+                       "'12/31/2026', .* Write it as 2026-12-31"):
+        _table_step(registry, columns,
+                    [["15/01/2027", '=[@Due]<"12/31/2026"']])
+    # codes, words and identical texts ask nothing of a date
+    out, _, _ = _table_step(registry, columns, [
+        ["12-13-26", '=COUNTIF([Due],"12-13-26")'], ["n/a", '=[@Due]="n/a"']])
+    assert out["Late"].tolist() == ["1", "TRUE"]
+
+
+@pytest.mark.parametrize("col_type,cells,want,said", [
+    ("auto", ["9007199254740993", "", "2"], [9007199254740993, None, 2], ""),
+    ("integer", ["9007199254740993", "", "5.0"],
+     [9007199254740993, None, 5], ""),
+    ("integer", ["12345678901234567890", "7"], [None, 7],
+     "'12345678901234567890'"),
+    ("number", ["9007199254740993", "0.5"], [9007199254740992.0, 0.5],
+     "changed the last digits, such as in '9007199254740993'"),
+    ("auto", ["9007199254740993", "0.5"], [9007199254740992.0, 0.5],
+     "changed the last digits"),
+    ("text", ["9007199254740993"], ["9007199254740993"], ""),
+    ("auto", ["1", "2.5", ""], [1.0, 2.5, None], ""),
+    ("bool", ["yes", "0", "1", "", "TRUE"],
+     [True, False, True, False, True], ""),
+])
+def test_a_table_sends_on_what_was_typed_or_says_so(registry, col_type, cells,
+                                                    want, said):
+    out, lost, _ = _table_step(registry, [("N", col_type)],
+                               [[cell] for cell in cells])
+    assert [None if pd.isna(v) else v for v in out["N"]] == want
+    assert said in lost and bool(said) == bool(lost)
+
+
+@pytest.mark.parametrize("dtype", ["int64", "Int64"])
+def test_a_wired_order_number_goes_out_as_it_came(registry, dtype):
+    wired = pd.DataFrame({"Order": pd.array(
+        [9007199254740993, 9007199254740995], dtype=dtype)})
+    out, lost, _ = _table_step(
+        registry, [("Seen", "auto"), ("Copy", "auto")],
+        [["=COUNTIF([Order],[@Order])", "=[@Order]"]] * 2, wired)
+    assert out["Order"].tolist() == [9007199254740993, 9007199254740995]
+    assert out["Copy"].tolist() == [9007199254740993, 9007199254740995]
+    assert out["Seen"].tolist() == [1, 1] and not lost
+
+
+def test_an_empty_input_goes_out_empty(registry):
+    empty = pd.DataFrame({"Day": pd.to_datetime([]),
+                          "Amount": pd.Series([], dtype="float64")})
+    out, _, log = _table_step(registry, [("Double", "auto")],
+                              [["=[@Amount]*2"]], empty)
+    assert len(out) == 0 and list(out.columns) == ["Day", "Amount", "Double"]
+    assert out["Day"].dtype.kind == "M" and out["Amount"].dtype == "Float64"
+    assert "linked input: 0 rows x 2 columns" in log
+
+
+def test_a_saved_compact_date_is_that_date_to_a_formula(registry):
+    out, lost, _ = _table_step(
+        registry, [("Due", "date"), ("Next", "date"), ("Year", "auto")],
+        [["20260403", "=[@Due]+30", "=YEAR([@Due])"],
+         ["2026-04-05", "=MAX([Due])", "=[@Due]-A1"]])
+    assert out["Due"].dt.strftime("%Y-%m-%d").tolist() == ["2026-04-03",
+                                                           "2026-04-05"]
+    assert out["Next"].dt.strftime("%Y-%m-%d").tolist() == ["2026-05-03",
+                                                            "2026-04-05"]
+    assert out["Year"].tolist() == [2026, 2] and not lost
+
 
 def _helper_source(graph, registry, rows):
     """A Table node standing in for a helper table, holding `rows`."""

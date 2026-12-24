@@ -197,10 +197,14 @@ class FakeContext:
         self.vars = variables or {}
         self.node_id = node_id
         self.logs: list[str] = []
+        self.losses: list[str] = []
         self.fractions: list[float] = []
 
     def log(self, msg: str) -> None:
         self.logs.append(str(msg))
+
+    def lost(self, msg: str) -> None:
+        self.losses.append(str(msg))
 
     def check_cancelled(self) -> None:
         pass

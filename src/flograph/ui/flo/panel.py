@@ -76,7 +76,7 @@ LEVEL_TIPS = {
        "the lowest and highest value, and what it looks like (emails, "
        "IDs…). Never rows.",
     3: "Everything: real rows (a sample with each table, and more when it "
-       "asks), every category's values, and error messages as they are. "
+       "asks), every category's values, and error messages. "
        "Hidden columns stay hidden.",
 }
 # what the card says it sees, by level — short, plain, no jargon

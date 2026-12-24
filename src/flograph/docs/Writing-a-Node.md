@@ -111,7 +111,7 @@ Extra keys, all optional:
 | `multi` | `columns`, `page_ref` | `False` = pick one column instead of a list. A `page_ref` is one page unless it says `True`, when it becomes ticks over the pages, stored as a comma list of ids — nothing ticked means every page. |
 | `ref_kind` | `node_ref`, `page_ref` | Restrict the dropdown: to nodes with this card kind, or to pages of this kind (`"report"`, `"dashboard"`). |
 | `visible_when` | any | `{"format": ["csv", "auto"]}` — show this row only while another param holds one of those values. Presentational only: `run` still gets every param. |
-| `insert_columns` | `text` | Offer a column-name picker for a box that is *about* columns but isn't a plain list — `"inline"` inserts at the cursor, `"mapping"` treats the box as `column = value` lines. |
+| `insert_columns` | `text` | Offer a column-name picker for a box that is *about* columns but isn't a plain list — `"inline"` inserts at the cursor, `"mapping"` treats the box as `column = value` lines, and writes a name that has a `=` in it or starts with `#` in backticks. |
 | `wizard` | `text` | Which builder sits beside the box: `"table"` for the conditional-formatting rules manager (`[[Conditional Formatting]]`), `"chart"` for the chart-rules one (`[[Chart Rules]]`). `rule_wizard: True` is the older spelling of `"table"`. |
 | `hidden` | any | Not shown in the panel (edited elsewhere). |
 | `cosmetic` | any | Changing it does **not** mark the node dirty — its cached output survives. For things that only affect arrangement, like how a list of charts is laid out. |
@@ -130,6 +130,7 @@ from a `[[Flow Variables|Variables]]` node.
 | `ctx.params` | current param values (dict) |
 | `ctx.vars` | the flow's `${name}` variables, read-only, for a script that wants one directly |
 | `ctx.log(msg)` | write a line to the Log dock |
+| `ctx.lost(msg)` | say that something that came in is not in the result: the step is done, but shows an amber triangle — see Numbers, dates and headings |
 | `ctx.progress(f)` | `0..1` through this node's own work — fills the ring in the node's status LED and the status-bar line. Call it as often as you like; it is throttled for you. A node that never calls it just pulses. |
 | `ctx.check_cancelled()` | raise if the user hit Cancel — call it in long loops |
 | `ctx.node_id` | this node instance's id |
@@ -147,6 +148,63 @@ returns is thrown away. The node stays dirty and runs properly next time,
 and it is not started again until that old call has returned — so calling
 `check_cancelled()` in a long loop is still what makes Stop *stop* the work
 rather than just stop waiting for it.
+
+## Numbers, dates and headings
+
+Tables from other systems hold numbers as text and dates in either order, and
+a heading may be the number `2025`. pandas doesn't mind: it joins "320" and
+"280" to "320280", and guesses from the first cell whether 03/04/2026 is 3 April
+or 4 March. These helpers do what every shipped node does, and stop with a
+message and a button when a column can't be read:
+
+```python
+RATES = {"GBP": 1.0, "EUR": 0.86}
+
+
+def run(ctx, table):
+    from flograph.core.amounts import amounts
+    from flograph.core.dates import to_dates
+    from flograph.core.headings import find, find_all
+
+    by = find_all(table, ctx.params["by"], ctx)     # region, "Net, GBP"
+    amount = find(table, ctx.params["amount"])      # one heading
+    due = find(table, ctx.params["due"])
+
+    out = table.copy(deep=False)
+    out[due] = to_dates(table[due], due, ctx)
+    rate = table["currency"].map(RATES)
+    out[amount] = amounts(table[amount], amount, "sum", ctx) * rate
+
+    unknown = table["currency"][rate.isna()].dropna()
+    if len(unknown):
+        ctx.lost(f"{len(unknown):,} of {len(table):,} rows have a currency "
+                 f"without a rate and are not in the total, such as "
+                 f"'{unknown.iloc[0]}'. Add its rate to this step.")
+    late = out[out[due] < "2026-05-01"]
+    return {"totals": late.groupby(by, dropna=False)[amount].sum().reset_index()}
+```
+
+- `find(table, name)` gives the table's own label for a heading somebody
+  typed or picked: `"2025"` finds the number 2025, and a stray space doesn't
+  matter. Use the label it returns, not the text. `find_all(table, setting,
+  ctx)` does so for a comma list, and gives `[]` for a blank box. Both raise a
+  message that lists the headings if one isn't there.
+- `amounts(series, column, how, ctx)` gives numbers, or stops and offers
+  Convert Types. `how` says what you do with them, for the message: `"sum"`,
+  `"mean"`, `"min"`, `"max"`, `"rank"`, `"chart"`. Add `plain=True` to read
+  digits held as text; words among them are then left out and said.
+- `to_dates(series, column, ctx)` reads a column in the flow's date order.
+  Don't call `pd.to_datetime` on text yourself.
+- `ctx.lost(message)` is for what came in and is not in the result. The step
+  counts as done, with an amber triangle, and the message stays with the
+  result. Say how many of how many, in which column, an example in quotes
+  after *such as*, and what to do. Not for rows a setting asks to leave out,
+  nor for cells that were blank. `amounts` and `to_dates` call it for you.
+  With **Drop Output** on for this step, or for one it reads from, the saved
+  file holds only that something was left out, not your words.
+
+What a user sees of all this is in
+[[Numbers Dates and Blanks|Numbers, Dates and Blanks]].
 
 ## The rules that matter
 

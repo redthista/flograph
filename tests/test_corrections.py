@@ -51,7 +51,7 @@ class TestSince:
     ])
     def test_goes_by_the_edition_that_made_the_result(self, step, flograph,
                                                       found):
-        said = since(TABLE, step, flograph, "1.12")
+        said = since(TABLE, step, flograph, "1.7")
         assert ([entry.version for entry in said] == ["1.7"]) is found
 
     def test_nothing_the_step_here_does_not_have_yet(self):
@@ -59,8 +59,16 @@ class TestSince:
         # an edited copy keeps its number, and is corrected all the same
         assert since(TABLE, "1.5", None) != []
 
-    def test_nothing_about_another_step(self):
-        assert since("flograph.viz.card", None, "0.1.31", "9.0") == []
+    def test_each_edition_since_then(self):
+        said = since(TABLE, "1.6", None)
+        assert [entry.version for entry in said][:2] == ["1.7", "1.8"]
+        assert {entry.version for entry in since(TABLE, "1.7", None)} == {"1.8"}
+        assert since(TABLE, "1.8", None) == []
+
+    def test_only_about_the_step_that_was_asked_for(self):
+        assert {entry.type_id for entry in since(
+            "flograph.viz.card", None, "0.1.31")} == {"flograph.viz.card"}
+        assert since("flograph.viz.note", None, "0.1.31") == []
 
 
 @pytest.mark.parametrize("version", [None, 1.6, 7, "", [], {}, ["1.6"], True])

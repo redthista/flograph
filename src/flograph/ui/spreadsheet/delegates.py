@@ -8,27 +8,27 @@ the list — see dropdown.py), and, with Show Formulas on, a cell's formula
 in place of its result."""
 from __future__ import annotations
 
-from datetime import datetime
-
 from PySide6.QtCore import QDate, QEvent, QPoint, QRect, Qt, Signal
 from PySide6.QtGui import QColor, QFontMetrics, QPainter, QPolygon
 from PySide6.QtWidgets import (QAbstractItemDelegate, QDateEdit, QFrame,
                                QLineEdit, QPlainTextEdit)
 
+from flograph.core.sheet.schema import date_cell
+
 from ..table_delegate import NOTE_ROLE, ConditionalFormatDelegate
 
 CARET_W = 14
 
-_DATE_FORMATS = ("%Y-%m-%d", "%d/%m/%Y", "%m/%d/%Y", "%d.%m.%Y")
 
-
-def _parse_date(text: str):
-    for fmt in _DATE_FORMATS:
-        try:
-            return datetime.strptime(text, fmt).date()
-        except ValueError:
-            pass
-    return None
+def _calendar_date(index) -> "QDate | None":
+    """The day in a cell of a Date column, as the grid reads it, for the
+    calendar to open on. None for what the calendar can't hold without
+    losing something: a time, or text that isn't a date."""
+    source = str(index.data(Qt.EditRole) or "")
+    with index.model().in_order():
+        iso = date_cell(source)
+    return (QDate.fromString(iso, "yyyy-MM-dd")
+            if iso and len(iso) == 10 else None)
 
 
 def caret_rect(cell: QRect) -> QRect:
@@ -273,8 +273,7 @@ class SheetDelegate(ConditionalFormatDelegate):
             index.column())
         source = str(index.data(Qt.EditRole) or "")
         if col_type == "date" and not source.startswith("="):
-            parsed = _parse_date(source.strip()) if source.strip() else None
-            if parsed is not None or not source.strip():
+            if not source.strip() or _calendar_date(index) is not None:
                 editor = QDateEdit(parent)
                 editor.setCalendarPopup(True)
                 editor.setDisplayFormat("yyyy-MM-dd")
@@ -307,10 +306,7 @@ class SheetDelegate(ConditionalFormatDelegate):
             editor.selectAll()
             return
         if isinstance(editor, QDateEdit):
-            source = str(index.data(Qt.EditRole) or "").strip()
-            parsed = _parse_date(source) if source else None
-            editor.setDate(QDate(parsed.year, parsed.month, parsed.day)
-                           if parsed else QDate.currentDate())
+            editor.setDate(_calendar_date(index) or QDate.currentDate())
             return
         super().setEditorData(editor, index)
 

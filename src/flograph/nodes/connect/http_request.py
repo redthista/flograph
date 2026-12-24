@@ -6,19 +6,25 @@ request; for a paginated endpoint use **REST Paginate**.
 Outputs: **json** (parsed body, or None if it isn't JSON), **text** (the raw
 body), **status** (the code), and **table** — the response shaped into a
 DataFrame when it's a list of objects, or the list found at **JSON path**
-(`data.items`) inside the body.
+(`data.items`) inside the body. A single object is one row. A path that leads
+nowhere stops the step and says where the lists are. With no path the first
+list of objects is taken, and the log says which others there are.
+
+**Query params** are added to those the URL has already; where both name the
+same one, the setting counts.
 
 **Auth** covers the common cases without a plugin: a bearer token, HTTP
 basic, or a custom header (`X-API-Key`). Put secrets in a `.env` file and
 reference them — `${env:API_TOKEN}` — so nothing sensitive is saved in the
-project. Failed requests retry with exponential backoff up to **Retries**
-times; a 4xx/5xx that survives that raises with the status and the first of
-the body. Needs the `httpx` package.
+project. When the service is busy (429, or 500 and up) or can't be reached,
+the step waits as long as it is told to, or else 1, 2, 4 seconds, and asks
+again up to **Retries** times; a 4xx/5xx that survives that raises with the
+status and the first of the body. Needs the `httpx` package.
 """
 NODE = {
     "label": "HTTP Request",
     "category": "Connect",
-    "version": "1.0",
+    "version": "1.1",
     "inputs": [
         ("body", "any", {"optional": True}),
         ("query", "any", {"optional": True}),
@@ -84,21 +90,48 @@ def _kv_lines(raw, sep_chars="=:"):
     return out
 
 
-def _dig(obj, path):
-    cur = obj
-    for part in path.split("."):
-        if isinstance(cur, dict):
-            cur = cur.get(part)
-        else:
-            return None
-    return cur
+def _records(ctx, resp, parsed, path):
+    """The records for the table, saying what was not taken."""
+    from flograph import web
+    from flograph.core.losses import mark, showing
+
+    if path and parsed is None and resp.text.strip() not in ("", "null"):
+        raise showing(f"the reply isn't JSON, so there is nothing at "
+                      f"{path!r} in it: {mark(repr(resp.text[:200]))}")
+    if path and not parsed:
+        return []                       # nothing at all, as after a DELETE
+    lists = [(at, rows) for at, rows in web.lists(parsed) if rows]
+    if path and not web.has(parsed, path) and isinstance(parsed, dict) \
+            and not lists:
+        # Some services leave the field out when there is nothing in it.
+        ctx.lost(f"The table is empty, because the reply has no {path!r}. It "
+                 f"has: {', '.join(map(str, list(parsed)[:10]))}. If there "
+                 f"should be records, check JSON path.")
+        return []
+    records, where = web.find_list(parsed, path)
+    others = ", ".join(f"{at} ({len(rows):,})" for at, rows in lists[:10]
+                       if at != where and isinstance(rows[0], dict))
+    if not path and others:
+        ctx.log((f"the table is made from {where} ({len(records):,}). The "
+                 f"reply also has {others}" if records else
+                 f"the table is empty. The reply has {others}")
+                + ": set JSON path to take that")
+    if records and isinstance(web.dig(parsed, where), dict):
+        ctx.log("the reply is a single object, so the table has one row")
+        return records
+    total = web.total(resp, parsed)
+    if records and ("next" in resp.links or total and total > len(records)):
+        ctx.log((f"the reply says {total:,} in all and holds "
+                 f"{len(records):,}" if total else "the reply has a next page")
+                + ". REST Paginate reads every page")
+    return records or []
 
 
 def run(ctx, body=None, query=None):
-    import time
-
     import httpx
     import pandas as pd
+
+    from flograph import readers, web
 
     p = ctx.params
     url = (p.get("url") or "").strip()
@@ -143,25 +176,9 @@ def run(ctx, body=None, query=None):
     timeout = float(p.get("timeout", 30.0))
     retries = int(p.get("retries", 2))
 
-    last_exc = None
-    for attempt in range(retries + 1):
-        try:
-            with httpx.Client(timeout=timeout, follow_redirects=True,
-                              auth=httpx_auth) as client:
-                resp = client.request(method, url, **req)
-            if resp.status_code < 500:
-                break
-            last_exc = httpx.HTTPStatusError(
-                f"server returned {resp.status_code}", request=resp.request,
-                response=resp)
-        except (httpx.TransportError, httpx.HTTPStatusError) as exc:
-            last_exc = exc
-        if attempt < retries:
-            wait = 2 ** attempt
-            ctx.log(f"attempt {attempt + 1} failed, retrying in {wait}s")
-            time.sleep(wait)
-    else:
-        raise last_exc or RuntimeError("request failed")
+    with httpx.Client(timeout=timeout, follow_redirects=True,
+                      auth=httpx_auth) as client:
+        resp = web.send(ctx, client, method, url, retries=retries, **req)
 
     text = resp.text
     try:
@@ -170,25 +187,13 @@ def run(ctx, body=None, query=None):
         parsed = None
 
     if resp.is_error:
+        from flograph.core.losses import mark, showing
+
         snippet = text[:300].replace("\n", " ")
-        raise ValueError(f"{method} {url} → {resp.status_code}: {snippet}")
+        raise showing(f"{method} {url} → {resp.status_code}: {mark(snippet)}")
 
-    records = None
-    path = (p.get("json_path") or "").strip()
-    if path:
-        records = _dig(parsed, path)
-    elif isinstance(parsed, list):
-        records = parsed
-    elif isinstance(parsed, dict):
-        for v in parsed.values():
-            if isinstance(v, list) and v and isinstance(v[0], dict):
-                records = v
-                break
-
-    if isinstance(records, list):
-        table = pd.json_normalize(records)
-    else:
-        table = pd.DataFrame()
+    table = readers.from_records(
+        _records(ctx, resp, parsed, (p.get("json_path") or "").strip()))
 
     ctx.log(f"{method} {url} → {resp.status_code}, {len(table)} rows")
     return {"json": parsed, "text": text, "status": int(resp.status_code),

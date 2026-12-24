@@ -110,14 +110,16 @@ def series_values(first: str, count: Optional[int], kind: str,
                 break
             out.append(day.isoformat())
         return out
-    value = float(first)
-    by = float(step)
-    end = float(stop) if stop.strip() else None
+    value = _number(first)
+    by = _number(step)
+    end = _number(stop)
     if count is None and (by == 0 if kind == "linear" else abs(by) == 1):
         return "That step never moves towards the stop value."
     decimals = max(_decimals(first), _decimals(step))
     whole = (value == int(value) and by == int(by)) if kind == "linear" \
         else (value == int(value) and by == int(by) and by != 0)
+    if whole:                   # every digit of a long number
+        value, by = int(value), int(by)
     rising = by > 0 if kind == "linear" else abs(by) >= 1
     for _ in range(limit):
         value = value + by if kind == "linear" else value * by

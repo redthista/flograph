@@ -42,7 +42,7 @@ flograph/core/script.py. Everything else here stays the same.
 NODE = {
     "label": "Control Template",
     "category": "Scripting",
-    "version": "1.1",
+    "version": "1.2",
     "card": "control",
     "control": "slider",
     "inputs": [("maximum", "any", {"optional": True})],
@@ -109,7 +109,7 @@ def run(ctx, maximum=None):
 
     low = as_number(ctx.params.get("minimum"), 0.0)
     # a wired bound wins over the typed one, which is what the widget does
-    high = as_number(reduce_bound(maximum, high=True),
+    high = as_number(reduce_bound(maximum, high=True, ctx=ctx),
                      as_number(ctx.params.get("maximum"), 100.0))
     percent = clamp(as_number(ctx.params.get("value"), low), low, high)
 

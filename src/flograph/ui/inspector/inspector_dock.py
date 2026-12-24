@@ -10,19 +10,30 @@ bar that is on screen anyway rather than taking a row of its own. A node with
 a single output port (nearly all of them) gets no port tab bar either: one
 tab is not a choice, and the port's name is on the info line. So there is one
 row above the data, where there used to be four.
+
+Two things are worth a row more, above the data or in its place: why the step
+stopped, with a button where one click would put it right (two where there are
+two ways to), and what a step that worked had to leave out.
 """
 from __future__ import annotations
 
-from typing import Optional
+import html
+from itertools import zip_longest
+from typing import Callable, Optional
 
-from PySide6.QtCore import QEvent, QPoint, Qt
+from PySide6.QtCore import QEvent, QPoint, QSize, Qt, Signal
 from PySide6.QtGui import QFontMetrics, QPainter, QPalette
-from PySide6.QtWidgets import (QHBoxLayout, QLabel, QSizePolicy, QTabBar,
-                               QTabWidget, QVBoxLayout, QWidget)
+from PySide6.QtWidgets import (QHBoxLayout, QLabel, QPushButton, QScrollArea,
+                               QSizePolicy, QTabBar, QTabWidget, QVBoxLayout,
+                               QWidget)
 
 from flograph.core import Connection, Graph
+from flograph.core.node import NodeStatus
 from flograph.engine import ExecutionEngine, summarize
 
+from ..canvas.node_item import (NO_VALUE, no_value, paint_lost_mark,
+                                paint_status_led)
+from ..flow_layout import FlowLayout
 from .spec_view import is_tabular, spec_view_for
 from .view_for import view_for as _view_for
 from flograph.ui import theme as _theme  # noqa: E402
@@ -85,7 +96,139 @@ def idle_text(record) -> str:
     return "<br>".join(lines)
 
 
+class _Mark(QWidget):
+    """The step's light as the canvas draws it, in front of the words."""
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self.failed = self.hollow = False
+
+    def show_as(self, failed: bool, hollow: bool = False) -> None:
+        self.failed, self.hollow = failed, hollow
+        self.update()
+
+    def sizeHint(self) -> QSize:                # noqa: N802 — Qt override
+        return QSize(16, 16)
+
+    minimumSizeHint = sizeHint                  # noqa: N815 — Qt override
+
+    def paintEvent(self, event) -> None:        # noqa: N802 — Qt override
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        if self.failed:
+            paint_status_led(painter, 8, 8, status=NodeStatus.ERROR,
+                             progress=0.0, pulse=0.0, stale=False,
+                             behind=self.palette().color(QPalette.Window))
+        else:
+            paint_lost_mark(painter, 8, 8.5, hollow=self.hollow)
+        painter.end()
+
+
+class _Words(QScrollArea):
+    """Wrapped text as high as it needs, which scrolls where the panel is
+    too low for it: a long message must not hold the panel open."""
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self.label = QLabel()
+        self.label.setWordWrap(True)
+        self.label.setTextFormat(Qt.RichText)
+        self.label.setAlignment(Qt.AlignTop | Qt.AlignLeft)
+        self.label.setTextInteractionFlags(
+            Qt.TextSelectableByMouse | Qt.LinksAccessibleByMouse)
+        self.setWidget(self.label)
+        self.setWidgetResizable(True)
+        self.setFrameShape(QScrollArea.NoFrame)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.viewport().setAutoFillBackground(False)
+        self.label.setAutoFillBackground(False)
+        policy = QSizePolicy(QSizePolicy.Preferred, QSizePolicy.Preferred)
+        policy.setHeightForWidth(True)
+        self.setSizePolicy(policy)
+
+    def heightForWidth(self, width: int) -> int:    # noqa: N802
+        return self.label.heightForWidth(width)
+
+    def minimumSizeHint(self) -> QSize:             # noqa: N802
+        return QSize(40, self.fontMetrics().height() + 2)
+
+
+class _Notice(QWidget):
+    """Why the selected step stopped, or what its result leaves out."""
+
+    fix_clicked = Signal(str)       # the words on the button
+    #: this many lines at first, and this much of an error: the whole of it
+    #: is in the Log
+    SHOWN, LONGEST = 3, 700
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self._mark = _Mark()
+        self._text = _Words()
+        self._text.label.linkActivated.connect(lambda _href: self._say(True))
+        row = QHBoxLayout()
+        row.setSpacing(6)
+        row.addWidget(self._mark, 0, Qt.AlignTop)
+        row.addWidget(self._text, 1)
+        below = FlowLayout(spacing=6)
+        below.setContentsMargins(22, 0, 0, 0)
+        self.button = QPushButton()
+        self.buttons = self.button, QPushButton()
+        for button in self.buttons:
+            button.clicked.connect(
+                lambda _checked=False, button=button:
+                self.fix_clicked.emit(button.text()))
+            below.addWidget(button)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(8, 4, 8, 6)
+        layout.setSpacing(6)
+        layout.addLayout(row)
+        layout.addLayout(below)
+        self._lines: tuple[str, ...] = ()
+        self.hide()
+
+    def text(self) -> str:
+        return "\n".join(self._lines)
+
+    def show_error(self, message: str, fixes: list[dict]) -> None:
+        if len(message) > self.LONGEST:
+            message = message[:self.LONGEST - 1] + "\u2026"
+        self._mark.show_as(failed=True)
+        self._lines = (message,)
+        self._say(True)
+        for button, fix in zip_longest(self.buttons, fixes):
+            button.setVisible(fix is not None)
+            if fix is not None:
+                button.setText(fix["label"])
+                button.setToolTip(fix["tip"])
+        self.show()
+
+    def show_lost(self, lines: tuple, hollow: bool) -> None:
+        self._mark.show_as(failed=False, hollow=hollow)
+        if lines != self._lines:        # else leave it unfolded
+            self._lines = tuple(lines)
+            self._say(False)
+        for button in self.buttons:
+            button.hide()
+        self.show()
+
+    def nothing(self) -> None:
+        self._lines = ()
+        self.hide()
+
+    def _say(self, whole: bool) -> None:
+        shown = self._lines if whole else self._lines[:self.SHOWN]
+        said = [html.escape(line).replace("\n", "<br>") for line in shown]
+        if more := len(self._lines) - len(shown):
+            said.append(f'<a href="more">and {more} more</a>')
+        self._text.label.setText("<br>".join(said))
+        self._text.updateGeometry()
+
+
 class InspectorPanel(QWidget):
+    #: a button under a failed step's reason: put it right with one click
+    fix_requested = Signal(str, str)     # node_id, the words on the button
+
     #: Kept clear between the last tab and the start of the info line.
     INFO_GAP = 12
     #: Narrower than this and there is no point in a line of text at all.
@@ -103,6 +246,13 @@ class InspectorPanel(QWidget):
         self._timing = ""
         self._meta: dict[str, str] = {}
         self._watched_bar: Optional[QTabBar] = None
+        # The step that would put a failed one right (NodeError.fix), if it
+        # can go in as things stand, or the two that would, each in its own
+        # way. The window's to say.
+        self.fixes_for: Callable[[str], list[dict]] = lambda _node_id: []
+        # and its reason, which may speak of the buttons for those
+        self.why_stopped: Callable[[str], str] = (
+            lambda node_id: graph.nodes[node_id].status_message)
 
         self._header = _ElidedLabel("")
         _theme.set_qss(self._header, "font-size: 8pt;")
@@ -151,9 +301,17 @@ class InspectorPanel(QWidget):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
+        self._notice = _Notice()
+        self._notice.fix_clicked.connect(
+            lambda label: self.fix_requested.emit(self._node_id, label))
+
         layout.addWidget(self._strip)
+        layout.addWidget(self._notice)
         layout.addWidget(self._idle, 1)
         layout.addWidget(self._tabs, 1)
+        # keeps the reason at the top where there is no result to show
+        self._space = QWidget()
+        layout.addWidget(self._space, 1)
         engine.run_recorded.connect(self._on_run_recorded)
         self._show_idle(True)
 
@@ -163,6 +321,16 @@ class InspectorPanel(QWidget):
         # would keep the memory Drop Output was turned on to free
         engine.output_released.connect(self._on_node_ran)
         graph.events.dirty_changed.connect(self._on_dirty_changed)
+        graph.events.status_changed.connect(self._on_state_changed)
+        graph.events.lost_changed.connect(self._on_state_changed)
+        graph.events.locked_changed.connect(self._on_state_changed)
+        # the offer hangs on the wire it would go into, and holds for the
+        # settings, the table and the date order the step stopped on
+        for rewired in (graph.events.connected, graph.events.disconnected):
+            rewired.connect(lambda conn: self._on_state_changed(conn.dst_node))
+        graph.events.dirtied_again.connect(self._on_state_changed)
+        graph.events.date_order_changed.connect(
+            lambda _order: self._on_state_changed(self._node_id))
         graph.events.node_removed.connect(self._on_node_removed)
 
     # -------------------------------------------------------------- targets
@@ -302,6 +470,7 @@ class InspectorPanel(QWidget):
             self._idle.setText(idle_text(self._last_run))
         self._idle.setVisible(idle)
         self._tabs.setVisible(not idle)
+        self._space.hide()
 
     def _clear_tabs(self) -> None:
         """Drop every page, deleting the widgets rather than just removing the
@@ -329,12 +498,14 @@ class InspectorPanel(QWidget):
             # the idle text below says it, with what to do about it
             self._header.setText("")
             self._stale.hide()
+            self._notice.nothing()
             self._show_idle(True)
             self._place_info()
             return
         self._show_idle(False)
         node = self._graph.node(self._node_id)
         entry = self._engine.cache.get(self._node_id)
+        self._sync_notice()
         self._stale.setVisible(node.dirty and entry is not None)
 
         ports = [p for p in node.spec.outputs
@@ -347,6 +518,14 @@ class InspectorPanel(QWidget):
         # A single port is not a choice to offer: its tab bar would be a row
         # holding nothing but the port's name, which the info line says.
         self._tabs.tabBar().setVisible(len(ports) > 1)
+
+        if entry is None and node.status is NodeStatus.ERROR:
+            # why is all there is to say, and the notice says it
+            self._header.setText(f"{node.label} — stopped")
+            self._tabs.hide()
+            self._space.show()
+            self._place_info()
+            return
 
         if entry is None:
             released = node.released
@@ -375,7 +554,8 @@ class InspectorPanel(QWidget):
         outputs = self._engine.cache.outputs_for(self._node_id)
         for port in ports:
             value = outputs.get(port.name)
-            self._meta[port.name] = f"{port.type.value} · {summarize(value)}"
+            about = NO_VALUE if no_value(value) else summarize(value)
+            self._meta[port.name] = f"{port.type.value} · {about}"
             host = QWidget()
             host_layout = QVBoxLayout(host)
             host_layout.setContentsMargins(0, 0, 0, 0)
@@ -447,6 +627,27 @@ class InspectorPanel(QWidget):
             node = self._graph.nodes.get(node_id)
             has_cache = self._engine.cache.has(node_id)
             self._stale.setVisible(bool(node and node.dirty and has_cache))
+            self._sync_notice()
+
+    def _on_state_changed(self, node_id: str, *args) -> None:
+        if node_id != self._node_id:
+            return
+        if self._space.isHidden():
+            self._sync_notice()
+        else:       # it had stopped, and may be running again
+            self._refresh()
+
+    def _sync_notice(self) -> None:
+        node = self._graph.nodes.get(self._node_id)
+        if node is None:
+            self._notice.nothing()
+        elif node.status is NodeStatus.ERROR:
+            self._notice.show_error(self.why_stopped(self._node_id),
+                                    self.fixes_for(self._node_id))
+        elif node.lost:
+            self._notice.show_lost(node.lost, node.dirty)
+        else:
+            self._notice.nothing()
 
     def _on_node_removed(self, node_id: str) -> None:
         if node_id == self._node_id:

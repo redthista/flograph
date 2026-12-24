@@ -7,12 +7,13 @@ becomes three rows, `a` / `b` / `c`, with every other column repeated.
 
 If the cell holds a delimited string rather than a real list, set *Split
 strings on* to a delimiter and it's split first. Empty lists become one row
-with a blank (or are dropped, with *Drop empty*).
+with a blank (or are dropped, with *Drop empty*). A whole number is split as
+it is written, 1001 and not 1001.0.
 """
 NODE = {
     "label": "Explode List Column",
     "category": "Transform",
-    "version": "1.0",
+    "version": "1.1",
     "inputs": [("table", "dataframe")],
     "outputs": [("table", "dataframe")],
 }
@@ -31,32 +32,37 @@ PARAMS = [
 def run(ctx, table):
     import pandas as pd
 
-    p = ctx.params
-    col = p["column"].strip()
-    if not col:
-        raise ValueError("no column selected — set 'Column'")
-    if col not in table.columns:
-        raise ValueError(f"column {col!r} not in table")
+    from flograph.core import headings
 
-    work = table.copy(deep=False)
+    p = ctx.params
+    if not p["column"].strip():
+        raise ValueError("no column selected — set 'Column'")
+    col = headings.find(table, p["column"])
+    at = table.columns.get_loc(col)
+    cells = table.iloc[:, at].reset_index(drop=True)
     sep = p["split_on"]
 
     if sep:
         def to_list(v):
-            if isinstance(v, list):
-                return v
-            if v is None or (isinstance(v, float) and v != v) or v is pd.NA:
+            if pd.api.types.is_list_like(v) and not isinstance(v, dict):
+                return list(v)
+            if not isinstance(v, dict) and pd.isna(v):
                 return []
+            if isinstance(v, float) and v.is_integer():
+                v = int(v)
             return str(v).split(sep)
-        work[col] = work[col].map(to_list)
+        cells = cells.astype(object).map(to_list)
 
-    exploded = work.explode(col, ignore_index=bool(p["reset_index"]))
+    # The column by itself, and then the rows it came from beside it: another
+    # heading may be there twice.
+    pieces = cells.explode()
+    exploded = table.iloc[pieces.index]
+    exploded.isetitem(at, pieces.set_axis(exploded.index))
 
     if p["drop_empty"]:
-        keep = exploded[col].notna()
-        exploded = exploded[keep]
-        if p["reset_index"]:
-            exploded = exploded.reset_index(drop=True)
+        exploded = exploded[pieces.notna().to_numpy()]
+    if p["reset_index"]:
+        exploded = exploded.reset_index(drop=True)
 
-    ctx.log(f"exploded {col!r}: {len(table)} → {len(exploded)} rows")
+    ctx.log(f"exploded {headings.reads(col)!r}: {len(table)} → {len(exploded)} rows")
     return exploded

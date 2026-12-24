@@ -198,8 +198,11 @@ before anything changes; one undo step.
 Select whole rows or columns (click their numbers or names), then drag one
 of the selected headers. The pointer becomes a hand, a blue line — through
 the header strip, with a marker at its end — shows where they will land, and they move there when you let go — still selected, so you
-can drag again. Formulas keep their addresses, as after a sort. A drag that
+can drag again. A row's formulas go with it, as after a
+[[The Table Spreadsheet#formulas-and-moving-things|sort]]. A drag that
 starts on a header that isn't selected selects a range instead, as before.
+The rows and columns of a table's input
+[[The Table Spreadsheet#in-a-table-with-an-input|can't be dragged]].
 
 ## Holding edits until Submit
 
@@ -405,7 +408,8 @@ table by the column, or tick the values to show (with how many rows hold
 each, and a search box). A filtered column's ▾ turns blue. **Filtering only
 hides rows in the grid** — the Table still sends every row on. To filter what
 flows on, put a **Filter Rows** node after it. Sorting does reorder the table
-itself (Undo puts it back).
+itself (Undo puts it back). A filter stays with its column when you move,
+insert or delete others.
 
 ### Sorting by several columns
 
@@ -416,7 +420,12 @@ are put in order by the first level; where rows tie on it, the next level
 decides, and so on down.
 
 - The **Order** list speaks the column's type: *Smallest to Largest* for a
-  number, *Oldest to Newest* for a date, *A to Z* for text.
+  number, *Oldest to Newest* for a date, *A to Z* for text. A date such as
+  03/04/2026 is read in the
+  [[Numbers Dates and Blanks#The date order of a flow|flow's date order]].
+- A column of formulas is sorted by its answers, not by the text of the
+  formulas. What happens to the formulas is under
+  [[The Table Spreadsheet#formulas-and-moving-things|Formulas and moving things]].
 - A column with a **dropdown list** can also sort in the list's own order —
   North, South, East, West rather than alphabetical (Excel's custom list).
   Values not on the list come after the listed ones.
@@ -459,6 +468,52 @@ filter on, only the rows shown are compared and removed. **Select Them**
 selects the duplicates instead, to look at before anything goes. Removing
 is one undo step; formulas and notes adjust as for any deleted row.
 
+### In a table with an input
+
+The rows and columns of the input come in again with every run, and what you
+typed beside a row belongs to it by its place. So the grid doesn't let you
+sort, move or delete those rows, insert a row among them, or remove duplicates
+from them. Nor can you delete, rename or split the input's columns, or put one
+of your own in front of them. A note says so. Do that in a step before the
+Table, or sort and filter in one after it. Filtering in the grid and hiding
+still work.
+
+Your own columns can be moved, renamed and deleted, and one that you add beside
+the input's stays even while it is blank. Rows that you add below the input's
+are gone after the next run.
+
+If the input brings a column more or a column fewer, or in another order, your
+formulas go on reading the columns they read before, with letters such as `B1`
+too. A range such as `B1:D1` also takes in a column that comes between its
+ends, so list the cells one by one if it must not. If another order would tear
+a range apart, the table keeps the order it has.
+
+If the input has as many columns as before, the letters keep their places in
+two cases. One is a column that only has another name now. The other is a table
+that moves on: with Jan, Feb and Mar in columns `B` to `D`, `=SUM(B1:D1)` adds
+up Feb, Mar and Apr once the input has those. It works for months, days, also
+across a weekend, years and numbered headings. Codes that go up by the same
+step, such as 10, 20 and 30 and then 20, 30 and 40, look just like that. So does
+a week that starts on Sunday and then on Monday. `[@Price]` always goes by the
+name. The Log says when formulas read other columns.
+
+A column that the input no longer has leaves the table, unless a formula of
+yours reads it. Then it stays, with `#REF!` in its cells, and the Table stops
+and names it. It works again once the input has the column back.
+
+You can try a step in front of the Table and take it out again. Once the wire
+is back, the table goes on as you left it, with everything you typed, even if
+that step took out rows or columns. If you type in the table while nothing is
+connected, it goes on from there instead. The same goes for an input that has
+fewer rows for a while: what you typed beside the others isn't shown, but it
+stays in the table and comes back with them.
+
+If you unplug the input, its columns stay in the table. The columns of the next
+input take their place, unless you have typed in the table since. Then a column
+that the next input doesn't have stays with its old figures, and an amber
+triangle says so until you type in the table again. A table saved
+by a version before 0.1.32 goes by the places of the columns until you edit it.
+
 ## Functions
 
 About a hundred of Excel's functions, grouped on the ribbon's **Formulas ▸
@@ -475,13 +530,33 @@ does and an example:
 | Date | TODAY, NOW, DATE, YEAR/MONTH/DAY, WEEKDAY, WEEKNUM, EDATE, EOMONTH, DAYS, DATEDIF, NETWORKDAYS |
 
 Criteria work as in Excel: `5`, `"North"`, `">100"`, `"<>done"`, `"N*"`
-(`*` and `?` are wildcards), `">=2026-01-01"`. As in Excel, VLOOKUP's
+(`*` and `?` are wildcards), `">=2026-01-01"`. `">1,000"` and `">£1,000"` mean
+more than 1000. As in Excel, VLOOKUP's
 fourth argument defaults to an approximate match — put `FALSE` there for an
 exact one, or use XLOOKUP, which is exact by default.
 
-Dates are kept as text (`2026-10-07`) and do sums like Excel's: `=[@Due]+7`
-is a week later, `=[@End]-[@Start]` the days between, and two dates compare
-as dates whichever way they are written.
+Dates are kept as text (`2026-10-07`) and do sums like Excel's: `=[@Due]+7` is
+a week later, `=[@End]-[@Start]` the days between, and `=MAX([Due])` the
+latest. MIN, MAXIFS and MINIFS give a date as well, if there are no numbers
+among the cells. Two dates compare as dates, also when they are written
+differently. `03/04/2026` is read in the
+[[Numbers Dates and Blanks#The date order of a flow|flow's date order]]. If a
+formula goes by a date that can't be in that order, the step stops and names
+it, whatever the column's **Type**, and IFERROR doesn't hide it.
+
+`12-05-26` and `2026.4.3` may be codes, so they are labels unless the column
+has the **Type** *date*, or the formula needs a date there, such as `=A1+7`.
+`2026-04`, `Q1 2026` and `Dec 25` are labels too.
+
+In a column of **Type** ▾ *date*, *number*, *integer* or *bool*, a cell that
+doesn't fit is red in the grid and goes on as a blank. The step then shows an
+[[Numbers Dates and Blanks#The amber triangle|amber triangle]] and says how
+many. Two kinds are different. A date that can't be in the flow's order stops
+the step. A whole number of 16 digits or more can be too long for a *number*
+column, and then goes on with other last digits: use *integer* for up to 18
+digits, or *text*. If you type or paste dates in a way of your own, such as
+`07-Mar-12`, add it in **Settings ▸ Table Node ▸ Custom date formats**: such a
+date is then stored as year-month-day straight away.
 
 ## Totals at a glance: the summary and AutoSum
 
@@ -654,8 +729,22 @@ formulas that use it. Names are saved with the table.
 Inserting or deleting rows and columns keeps formulas pointing at the same
 cells, as Excel does: delete row 1 and `=A3` becomes `=A2`; a formula that
 pointed into a deleted row shows `#REF!`. Column-name references
-(`[@Price]`, `[Total]`) never need rewriting. Moving rows or columns, like
-sorting, keeps formulas on their addresses.
+(`[@Price]`, `[Total]`) never need rewriting.
+
+**Sorting or moving rows** takes a row's formulas along, as Excel does. If row
+2 becomes row 5, `=B2*C2` becomes `=B5*C5`, so every row keeps its own total.
+References to other rows, to a range such as `C1:C9` and those with a `$` keep
+their address. A column with one formula filled down that works from the row
+above, such as a running balance, stays where it is and works from the new
+order. It has to be that formula all the way down: only the first cell may
+have another one. With a typed figure in the column, such as an opening
+balance, the balance can be wrong after a sort.
+
+**Moving columns** takes their letters along: every formula and name goes on
+reading the columns it read. A range such as `B1:D1` can't follow a column
+that is dragged out of it or dropped into it, and the grid then names a cell
+to check. So does a range that ends in a name, such as `=SUM(B1:LastCell)`. In a
+table with an input, the input's columns stay in front.
 
 **Show Formulas** (**Ctrl+`**) shows every cell's formula instead of its
 result, for checking a sheet over.

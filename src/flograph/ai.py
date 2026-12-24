@@ -26,7 +26,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
-from typing import Optional
+from typing import Iterable, Optional
 
 from . import secrets
 from .core import NodeScriptError
@@ -133,8 +133,10 @@ def suggest_node_update(
     instruction: str,
     type_id: str = "ai.preview",
     config: Optional[LLMConfig] = None,
+    known: Iterable[str] = (),
 ) -> str:
     """Ask the configured AI server to rewrite `source` per `instruction`.
+    `known` are the flow's passwords and keys, which it isn't shown either.
 
     Returns the full updated node script, already checked against the
     NODE/PARAMS/run contract by read_spec — which reads the script without
@@ -146,8 +148,10 @@ def suggest_node_update(
     if not instruction:
         raise ValueError("instruction is empty")
 
-    shown = secrets.hide(source, code=True)
-    instruction = secrets.hide(instruction)
+    known = secrets.spelt(known)
+    shown = secrets.hide(source, known, code=True)
+    # an error may be pasted there, with a key in it that was cut short
+    instruction = secrets.hide_cut(instruction, known, least=1)
     masked = bool(secrets.count_marks(shown + instruction))
     messages = [
         {"role": "system",

@@ -77,8 +77,9 @@ def pending_changes(node) -> Optional[int]:
     if not draft:
         return None
     from flograph.core.sheet import parse_sheet
-    new = parse_sheet(draft)
     old = parse_sheet(node.params.get("data"))
+    new = parse_sheet(_with_the_rest(json.loads(draft),
+                                     node.params.get("data")))
     if (new.n_rows != old.n_rows or new.n_cols != old.n_cols
             or [(c.name, c.type) for c in new.columns]
             != [(c.name, c.type) for c in old.columns]):
@@ -102,12 +103,51 @@ def _same_sheet(a, b) -> bool:
     if not a or not b:
         return not a and not b
     from flograph.core.sheet import parse_sheet, sheet_to_dict
-    return sheet_to_dict(parse_sheet(a)) == sheet_to_dict(parse_sheet(b))
+    a, b = (sheet_to_dict(parse_sheet(sheet)) | {"wired": None, "before": None,
+                                                 "unplugged": None}
+            for sheet in (a, b))
+    return a == b
+
+
+def _is_blank(sheet) -> bool:
+    from flograph.core.sheet import parse_sheet
+    return not any(cell.strip() for row in parse_sheet(sheet).rows
+                   for cell in row)
 
 
 def _set(graph, node_id: str, name: str, value):
     from ..commands import SetParamCommand
     return SetParamCommand(graph, node_id, name, value, merge=False)
+
+
+def _with_the_rest(data: dict, stored: str) -> dict:
+    """An input with fewer rows, as behind a filter, shows fewer rows of the
+    table: what the user has beside the others stays in it."""
+    try:
+        stored = json.loads(stored or "{}")
+        rest = stored["rows"][len(data["rows"]):]
+        was, now = ([sheet.get("version"), sheet["wired"],
+                     [col["name"] for col in sheet["columns"]]]
+                    for sheet in (stored, data))
+        if not rest or not data["wired"] or data.get("before") or was != now:
+            return data
+    except (ValueError, KeyError, TypeError):
+        return data
+    n, out = len(data["rows"]), data | {"rows": data["rows"] + rest}
+    for key in ("notes", "styles", "row_heights"):
+        more = [entry for entry in stored.get(key) or () if entry[0] >= n]
+        if more:
+            out[key] = (data.get(key) or []) + more
+    hidden = [row for row in stored.get("hidden_rows") or () if row >= n]
+    if hidden:
+        out["hidden_rows"] = (data.get("hidden_rows") or []) + hidden
+    groups = [group for group in stored.get("groups") or () if group[1] >= n]
+    if groups:
+        cut = [[group[0], n - 1] for group in groups]
+        out["groups"] = sorted([
+            group for group in data.get("groups") or ()
+            if group[:2] not in cut] + groups)
+    return out
 
 
 def commit_edit(graph, stack, node_id: str, data: dict) -> bool:
@@ -117,26 +157,50 @@ def commit_edit(graph, stack, node_id: str, data: dict) -> bool:
     node = graph.nodes.get(node_id)
     if node is None:
         return False
+    plugged = graph.input_connection(node_id, "table") is not None
     new_json = json.dumps(data)
+    whole = _with_the_rest(data, node.params.get("data")) if plugged else data
+    whole_json = "" if whole is data else json.dumps(whole)
     spec = node.spec.param("data")
     look_only = (spec is not None and spec.presentation
                  and spec.only_presentation_changed(
-                     node.params.get("data"), new_json))
+                     node.params.get("data"), whole_json or new_json))
+    if data.get("before"):
+        # what was tried in front before the wire was cut no longer matters
+        if look_only:
+            from flograph.core.sheet import parse_sheet, sheet_to_dict
+            from flograph.core.sheet.engine import look_on
+            sheet = parse_sheet(data)
+            look_on(sheet)
+            data = sheet_to_dict(sheet)
+        else:
+            data = {key: data[key] for key in data if key != "before"}
+        new_json = json.dumps(data)
+    if not look_only:
+        # Typed in without an input: all of it is the user's, and the next
+        # input takes nothing out. The same goes for the first thing typed in
+        # a table whose input hasn't run yet.
+        if data.get("wired") and not plugged:
+            new_json = json.dumps(data | {"unplugged": True})
+        elif data.get("wired") is None and (
+                not plugged or _is_blank(node.params.get("data"))):
+            new_json = json.dumps(data | {"wired": []})
     if apply_mode(node) == SUBMIT:
         if new_json == draft_of(node):
             return False
         if look_only and not has_draft(node):
             # a frozen pane, a note, a hidden column: nothing to submit,
             # since nothing the flow sees changed — in it goes, no run
-            stack.push(_set(graph, node_id, "data", new_json))
+            stack.push(_set(graph, node_id, "data", whole_json or new_json))
             return False
-        if _same_sheet(data, node.params.get("data")):
+        if _same_sheet(whole, node.params.get("data")):
             # typed back to what was submitted: nothing is pending any more
             if has_draft(node):
                 stack.push(_set(graph, node_id, "draft", ""))
             return False
         stack.push(_set(graph, node_id, "draft", new_json))
         return False
+    new_json = whole_json or new_json
     if new_json == node.params.get("data"):
         return False
     stack.push(_set(graph, node_id, "data", new_json))
@@ -153,6 +217,10 @@ def submit(graph, stack, node_id: str) -> bool:
     # beginMacro, not a parent QUndoCommand holding children: a Python
     # child command built with a parent has no Python owner, its wrapper is
     # collected, and Qt then calls redo() on a dead object (a segfault)
+    if graph.input_connection(node_id, "table") is not None:
+        held = json.loads(draft)
+        whole = _with_the_rest(held, node.params.get("data"))
+        draft = draft if whole is held else json.dumps(whole)
     stack.beginMacro(f"submit {node.label} edits")
     try:
         if draft != node.params.get("data"):
@@ -222,6 +290,25 @@ class SheetHost:
 
     def linked(self) -> bool:
         return False
+
+    def input_columns(self) -> Optional[list[str]]:
+        """The columns that come in from the step before, which every run
+        puts back in front, in order. None while they aren't known."""
+        return []
+
+    def input_rows(self) -> Optional[int]:
+        """How many rows, from the top, come in from the step before: every
+        run puts them back, in its order. None while that isn't known."""
+        return 0
+
+    def drops_output(self) -> bool:
+        """Whether the node's result goes once a run is over, and with it
+        what its input looked like."""
+        return False
+
+    def note_input(self) -> None:
+        """Keep on record which columns are the input's (Sheet.wired), as
+        the user has been told to change them in the step before."""
 
     def undo_stack(self):
         """The stack Undo/Redo on the ribbon drive, or None to leave the
@@ -423,6 +510,58 @@ class NodeSheetHost(SheetHost):
 
     def linked(self) -> bool:
         return bool(self._linked_fn and self._linked_fn())
+
+    def _input(self):
+        """The table the step before gave last, or None while it isn't
+        known; False without a step before."""
+        graph = self._graph
+        if graph is None or graph.input_connection(
+                self._node_id, "table") is None:
+            return False
+        from flograph.engine.introspect import linked_table_source
+        cache = self._cache_fn() if self._cache_fn is not None else None
+        return (linked_table_source(graph, cache, self._node_id)
+                if cache is not None else None)
+
+    def input_columns(self) -> Optional[list[str]]:
+        frame = self._input()
+        if frame is False:
+            return []
+        return None if frame is None else [str(name) for name in frame.columns]
+
+    def input_rows(self) -> Optional[int]:
+        frame = self._input()
+        if frame is False:
+            return 0
+        # the grid shows one blank row for an input without any
+        return None if frame is None else max(len(frame), 1)
+
+    def note_input(self) -> None:
+        node, stack, frame = self._node(), self._stack_fn(), self._input()
+        if node is None or stack is None or frame is None or frame is False:
+            return
+        from flograph.core.sheet import (merge_linked_sheet, parse_sheet,
+                                         sheet_from_dataframe)
+        given, steps = sheet_from_dataframe(frame.iloc[:0]), []
+        for param in ("data", "draft"):     # what Discard goes back to, too
+            stored = parse_sheet(node.params.get(param))
+            if stored.wired is not None or not node.params.get(param):
+                continue                    # it is there from the last edit
+            shown = merge_linked_sheet(given, stored)
+            if shown.column_names() == stored.column_names():
+                steps.append(_set(self._graph, self._node_id, param, json.dumps(
+                    json.loads(node.params[param]) | {"wired": shown.wired})))
+        if steps:
+            stack.beginMacro("note the columns of the input")
+            try:
+                for step in steps:
+                    stack.push(step)
+            finally:
+                stack.endMacro()
+
+    def drops_output(self) -> bool:
+        node = self._node()
+        return bool(node is not None and node.drop_output)
 
     def undo_stack(self):
         return self._stack_fn()

@@ -50,7 +50,7 @@ series total from compare dashed grey as "Last year"
 | part | what it does |
 | --- | --- |
 | what to plot | a **column** of the table, or `total`, `average`, `min`, `max`, `count`, `median` worked out across the columns the chart plots. `total of units, returns` totals the columns you name. A column with a space in its name goes in quotes — `series "Last Year" from compare`, `total of "Net sales", returns` — and the **Chart Rules…** builder, the column picker and autocomplete all write it that way. |
-| `from compare` | read the node's **compare** input — a second table — instead of the chart's own. It is matched on the chart's X column, so a category missing there leaves a gap rather than a zero. |
+| `from compare` | read the node's **compare** input — a second table — instead of the chart's own. It is matched on the chart's X column, so a category missing there leaves a gap rather than a zero. Days are matched by date, however either table writes them: a target for 2026-04-20 stands over the bar 20/04/2026. |
 | how to draw it | `line` (the default), `dashed`, `dotted`, `step`, `area`, `bars`, `markers`, `points`, `both`. `thick`, or `width 4`. |
 | where | `right` puts it on a second Y axis (`axis y2 …` labels that axis); the same axis otherwise. |
 | colour | a colour word or code. |
@@ -63,6 +63,25 @@ took away is read from the raw rows and grouped the same way.
 A month with no numbers in it is a gap in the series, not a zero. Set the
 chart's **Empty values** to *zero* to draw it as 0 instead; the setting
 covers the chart's own marks too.
+
+Plain digits held as text are drawn as numbers. Amounts with a mark, such as
+`£1,200`, stop the chart, with a button that puts Convert Types in front: see
+[[Numbers Dates and Blanks|Numbers, Dates and Blanks]].
+
+**Dates along the bottom.** Only a column of whole days goes on a scale of
+dates. Months, quarters, times, and days with a `TBC` or `Total` among them
+stand side by side as they are written. With **Group and total** they are in
+order of time, a quarter after its months, and other names come last. Months
+written `2024-01` and nothing else are the exception: Plotly puts them on a
+scale and writes *Jan 2024*.
+
+Days held as text, such as 20/04/2026, have a place each instead, in order of
+time, in a histogram or density chart without **Bins**, and where a setting
+goes by places: a sorted axis, a range from -0.5 to 2.5, a line at 2. Real dates
+and days written 2026-04-20 stay on the scale.
+
+With **Y columns** left empty, every column of numbers is drawn. Pick a
+true/false column there to draw it as well.
 
 On **Chart per Value**, every panel gets the rules. A compare table holding the
 **Split by** column is cut to each panel; one without it is used whole, so a

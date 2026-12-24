@@ -72,7 +72,7 @@ from flograph.core.story import MAX_SCENES
 NODE = {
     "label": "Story",
     "category": "Viz",
-    "version": "1.0",
+    "version": "1.1",
     "card": "webview",
     "inputs": ([("steps", "dataframe", {"optional": True}),
                 ("style", "object",
@@ -143,7 +143,20 @@ _EMPTY = """
 """
 
 
-def _text_column(rows, params):
+def _named(steps, rows, params, key):
+    """The column that a setting names, as the rows have it."""
+    from types import SimpleNamespace
+
+    from flograph.core.headings import find
+
+    name = str(params.get(key, "") or "").strip()
+    if not name or not rows:
+        return name
+    return str(find(steps if hasattr(steps, "columns")
+                    else SimpleNamespace(columns=list(rows[0])), name))
+
+
+def _text_column(rows, chosen):
     """Which column holds the prose.
 
     Named wins; otherwise the widest text column, because the prose is
@@ -151,11 +164,7 @@ def _text_column(rows, params):
     text column picks the label instead.
     """
     names = list(rows[0].keys()) if rows else []
-    chosen = str(params.get("text_column", "") or "").strip()
     if chosen:
-        if names and chosen not in names:
-            raise ValueError(f"Text column {chosen!r} is not in the table "
-                             f"(has: {', '.join(names)})")
         return chosen
 
     def length(name):
@@ -212,11 +221,8 @@ def run(ctx, steps=None, style=None, scene1=None, scene2=None, scene3=None,
         return out
 
     if rows:
-        column = _text_column(rows, params)
-        scene_column = str(params.get("scene_column", "") or "").strip()
-        if scene_column and scene_column not in rows[0]:
-            raise ValueError(f"Scene column {scene_column!r} is not in the "
-                             f"table (has: {', '.join(rows[0])})")
+        column = _text_column(rows, _named(steps, rows, params, "text_column"))
+        scene_column = _named(steps, rows, params, "scene_column")
         raw = story.steps_from_rows(rows, column, scene_column)
         written = [(fill(text, index), asked)
                    for index, (text, asked) in enumerate(raw)]
@@ -271,6 +277,7 @@ def run(ctx, steps=None, style=None, scene1=None, scene2=None, scene3=None,
     html = visual_style.page(markup, tok, title=params.get("title", ""),
                              extra_css=extra)
 
+    infographic.say_left_out(ctx, rows, bindings)
     if unresolved:
         ctx.log(f"left {len(set(unresolved))} token(s) unresolved: "
                 f"{', '.join(sorted(set(unresolved)))}")

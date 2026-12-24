@@ -37,8 +37,10 @@ undo like any other param.
 """
 from __future__ import annotations
 
+import weakref
 from typing import Optional
 
+import shiboken6
 from PySide6.QtCore import QDate, QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import QColor, QPainter, QPen
 from PySide6.QtWidgets import (
@@ -49,6 +51,7 @@ from PySide6.QtWidgets import (
 )
 
 from . import theme
+from flograph.core import dates
 from flograph.ui import theme as _theme  # noqa: E402
 
 ISO_FORMAT = "yyyy-MM-dd"
@@ -72,6 +75,50 @@ CHECK_ON = QColor("#3b82f6")
 PENDING = QColor("#f59e0b")
 # An editor holding a value the node will refuse
 INVALID = QColor("#ef4444")
+
+
+# ------------------------------------------------- the flow's date order
+
+def flow_of(widget):
+    """The flow that what `widget` shows comes from, or None (yet): of the
+    canvas or the page that its card is on, or of the window it belongs to."""
+    while isinstance(widget, QWidget):
+        window = widget.window()
+        proxy = window.graphicsProxyWidget()
+        flow = getattr(window if proxy is None else proxy.scene(), "graph",
+                       None)
+        if flow is not None:
+            return flow
+        widget = window.parentWidget()
+    return None
+
+
+def in_order(widget):
+    """`with in_order(widget):` — dates read as the flow does that it shows
+    something of (Graph.date_order)."""
+    flow = flow_of(widget)
+    return dates.using(dates.order() if flow is None else flow.date_order)
+
+
+#: {flow: what shows dates that were read in its order}
+_followers: "weakref.WeakKeyDictionary" = weakref.WeakKeyDictionary()
+
+
+def follow_order(flow, item) -> None:
+    """Call `item.date_order_changed()` when the flow's date order changes,
+    for as long as the widget or the model is there. A card has a new model
+    after every run, so they are not connected one by one: an event holds on
+    to all that is."""
+    items = _followers.get(flow)
+    if items is None:
+        items = _followers[flow] = weakref.WeakSet()
+
+        def changed(_order, items=items) -> None:
+            for each in list(items):
+                if shiboken6.isValid(each):
+                    each.date_order_changed()
+        flow.events.date_order_changed.connect(changed)
+    items.add(item)
 
 
 def _ink_on(colour: QColor) -> str:
@@ -1341,14 +1388,15 @@ class ChoiceControl(ControlWidget):
     def _entries(self, params: dict) -> list[tuple[str, str]]:
         """(label, value) for every option, in order: "(All)" first when it
         is on, then the options, then a stored pick no longer offered."""
-        from flograph.core.controls import ALL_LABEL
+        from flograph.core.controls import ALL_LABEL, as_offered
 
         options = self._upstream.get("options")
         if options is None:
             options = option_list(params.get("items"))
         entries = [(ALL_LABEL, "")] if params.get("all_option") else []
         entries += [(str(o), str(o)) for o in options]
-        current = str(params.get("value", "") or "")
+        current = as_offered(str(params.get("value", "") or ""),
+                             [v for _l, v in entries])
         if current and current not in [v for _l, v in entries]:
             # the stored pick is no longer offered (upstream changed, or the
             # author edited the list) — keep it visible rather than silently
@@ -1357,10 +1405,12 @@ class ChoiceControl(ControlWidget):
         return entries
 
     def _apply(self, params: dict) -> None:
+        from flograph.core.controls import as_offered
+
         style = params.get("style", "dropdown")
         entries = self._entries(params)
-        current = str(params.get("value", "") or "")
         values = [v for _l, v in entries]
+        current = as_offered(str(params.get("value", "") or ""), values)
         index = values.index(current) if current in values else 0
         dropdown = style not in ("buttons", "radio")
         self._combo.setVisible(dropdown)
@@ -1545,10 +1595,11 @@ class MultiControl(ControlWidget):
         return [str(o) for o in options]
 
     def _apply(self, params: dict) -> None:
-        from flograph.core.controls import selected_values
+        from flograph.core.controls import as_offered, selected_values
 
         options = self._options(params)
-        picked = selected_values(params.get("value"))
+        picked = [as_offered(p, options)
+                  for p in selected_values(params.get("value"))]
         # a stored pick no longer offered stays visible, as a Choice's does
         entries = options + [p for p in picked if p not in options]
         if self._built != tuple(entries):
@@ -1856,7 +1907,7 @@ class ListControl(ControlWidget):
         self._filling = False
 
     def _apply(self, params: dict) -> None:
-        from flograph.core.controls import selected_values
+        from flograph.core.controls import as_offered, selected_values
 
         self._layout.setStretch(self._layout.count() - 1, 0)
         options = self._upstream.get("options")
@@ -1864,7 +1915,8 @@ class ListControl(ControlWidget):
             options = option_list(params.get("items"))
         options = [str(o) for o in options]
         counts = params.get("counts") or {}
-        picked = selected_values(params.get("value"))
+        picked = [as_offered(p, options)
+                  for p in selected_values(params.get("value"))]
         # a ticked value the other fields have filtered away stays on show,
         # ticked, with a count of 0 — dropping it would untick it silently
         entries = tuple(options + [p for p in picked if p not in options])
@@ -2049,18 +2101,25 @@ class PanelControl(ControlWidget):
         if key != self._shape_key:
             self._rebuild(fields, layout)
             self._shape_key = key
+        flow = flow_of(self)
+        if flow is not None:
+            follow_order(flow, self)
         try:
-            _rows, _values, _filters, contexts = run_panel(
-                fields, self._stored, self._upstream.get("data"),
-                params.get("cascade", "each other"))
+            with in_order(self):
+                _rows, _values, _filters, contexts = run_panel(
+                    fields, self._stored, self._upstream.get("data"),
+                    params.get("cascade", "each other"))
         except Exception as exc:    # a column of odd types: say so, draw on
-            self._problem.setText(f"{type(exc).__name__}: {exc}")
+            self._problem.setText(str(exc) or type(exc).__name__)
             self._problem.show()
             contexts = {}
         for field in fields:
             sub = self._subs.get(field["name"])
             if sub is not None and field["name"] in contexts:
                 sub.sync(contexts[field["name"]][1])
+
+    def date_order_changed(self) -> None:
+        self.sync(self._params)
 
     def _rebuild(self, fields, layout: str) -> None:
         from PySide6.QtWidgets import QGridLayout

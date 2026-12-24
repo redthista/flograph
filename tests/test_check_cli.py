@@ -402,6 +402,9 @@ def test_the_text():
         finding("Card", "stops", because=["Card"], reason="now stops with an "
                 "error: ValueError: 'vat' is text"),
         finding("Quiet", "stops", reason="now stops with an error"),
+        finding("Types", "same", ran={"Types": {"lost": [
+            "2 of 9 values in 'due' can't be read as dates, such as 'soon'."],
+            "order": ""}, "Above": {"lost": ["Not its own."], "order": ""}}),
         finding("Below", "unchecked", kind="below",
                 reason="comes after Card, which now stops with an error"),
         *(finding(f"Mine {i}", "unchecked", kind="own-code",
@@ -431,6 +434,9 @@ What changes
 What now stops with an error
   Card: ValueError: 'vat' is text
   Quiet
+
+Left out by a step
+  Types: 2 of 9 values in 'due' can't be read as dates, such as 'soon'.
 
 Not checked
   Below: comes after Card, which now stops with an error

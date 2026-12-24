@@ -6,12 +6,21 @@ column -> {row -> value}.
 
 Flatten nested objects expands nested dicts into dotted columns
 (json_normalize) — records and lines layouts only. Column types take
-one `column = dtype` per line; lines starting with # are ignored.
+one `column = dtype` per line; lines starting with # are ignored. They are
+applied to what is written in the file, so the text "007" read as `string`
+stays 007.
+
+**Detect date columns** looks at the columns called `date`, `datetime` or
+`modified`, or with a name that ends in `_at` or `_time` or starts with
+`timestamp`. One in which every value is a date comes in as dates, read in the
+flow's date order; any other stays as it is in the file. Numbers as large as
+those of a clock are read as seconds, milliseconds, microseconds or
+nanoseconds since 1970, and the log says which.
 """
 NODE = {
     "label": "Read JSON",
     "category": "IO",
-    "version": "1.0",
+    "version": "1.1",
     "inputs": [],
     "outputs": [("table", "dataframe")],
 }
@@ -35,77 +44,21 @@ PARAMS = [
 ]
 
 
-def _mapping(text):
-    mapping = {}
-    for lineno, line in enumerate((text or "").splitlines(), 1):
-        line = line.strip()
-        if not line or line.startswith("#"):
-            continue
-        col, sep, dtype = line.partition("=")
-        col, dtype = col.strip(), dtype.strip()
-        if not sep or not col or not dtype:
-            raise ValueError(
-                f"column types line {lineno}: expected 'column = dtype', got {line!r}")
-        mapping[col] = dtype
-    return mapping
-
-
-def _read_flattened(path, layout, encoding, sep, nrows):
-    import json
-
-    import pandas as pd
-
-    with open(path, encoding=encoding or "utf-8") as fh:
-        if layout == "lines":
-            records = []
-            for line in fh:
-                line = line.strip()
-                if not line:
-                    continue
-                records.append(json.loads(line))
-                if nrows and len(records) >= nrows:
-                    break
-        else:
-            records = json.load(fh)
-            if not isinstance(records, list):
-                raise ValueError(
-                    "flatten expects the file to hold a list of objects "
-                    "(records layout)")
-    return pd.json_normalize(records, sep=sep or ".")
-
 
 def run(ctx):
-    import pandas as pd
+    from flograph import readers
 
     p = ctx.params
     path = p["path"]
     if not path:
         raise ValueError("no file selected — set 'JSON file' in the node's properties")
 
-    layout = p.get("layout", "records")
-    encoding = (p.get("encoding") or "").strip()
-    nrows = int(p.get("nrows", 0) or 0)
-    dtypes = _mapping(p.get("dtypes"))
-
-    if p.get("flatten", False):
-        if layout not in ("records", "lines"):
-            raise ValueError("flatten only works with the records or lines layout")
-        table = _read_flattened(path, layout, encoding,
-                                p.get("flatten_sep", "."), nrows)
-    else:
-        kwargs = {"convert_dates": p.get("convert_dates", True)}
-        if encoding:
-            kwargs["encoding"] = encoding
-        if layout == "lines":
-            kwargs["orient"] = "records"
-            kwargs["lines"] = True
-            if nrows:
-                kwargs["nrows"] = nrows
-        else:
-            kwargs["orient"] = layout
-        table = pd.read_json(path, **kwargs)
-
-    if dtypes:
-        table = table.astype(dtypes)
+    table = readers.read_json(
+        ctx, path, layout=p.get("layout", "records"),
+        encoding=(p.get("encoding") or "").strip(),
+        flatten=p.get("flatten", False), sep=p.get("flatten_sep") or ".",
+        nrows=int(p.get("nrows", 0) or 0),
+        detect_dates=p.get("convert_dates", True),
+        types=readers.column_types(p.get("dtypes")))
     ctx.log(f"loaded {len(table)} rows x {len(table.columns)} columns")
     return table

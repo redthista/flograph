@@ -48,18 +48,16 @@ BLANK = "(blank)"
 Path = tuple[str, ...]
 
 
-def slicer_columns(raw: Any) -> list[str]:
+def slicer_columns(raw: Any, table: Any = None) -> list:
     """The column(s) a slicer filters on, in level order. One name is the
-    ordinary case; a comma list makes it a hierarchy."""
-    text = str(raw or "")
-    seen: set[str] = set()
-    columns: list[str] = []
-    for part in text.split(","):
-        part = part.strip()
-        if part and part not in seen:
-            seen.add(part)
-            columns.append(part)
-    return columns
+    ordinary case; a comma list makes it a hierarchy. With the table they
+    are its own labels, found by how the headings read, and one that is
+    missing or there twice is a ValueError that says so."""
+    from .headings import find_all, split
+
+    if table is not None:
+        return find_all(table, raw)
+    return list(dict.fromkeys(split(raw)))
 
 
 def path_label(path: Sequence[str]) -> str:
@@ -135,21 +133,22 @@ def as_leaves(paths: Iterable[Sequence[str]], depth: int) -> list[Path]:
 
 
 def blank_mask(column):
-    """Which rows of a DataFrame column count as blank at their level.
+    """Which rows of a DataFrame column count as blank at their level."""
+    from .conditions import blank
 
-    Takes the column rather than importing pandas, so the one definition of
-    "blank" lives here with `is_blank` instead of once in the node's run()
-    and once in the engine's introspection, where they could drift.
-    """
-    return column.isna() | (column.astype(str).str.strip() == "")
+    return blank(column)
 
 
-def level_mask(column, value):
-    """Which rows of a column sit at `value` — the one place a path's level
-    is turned into a filter, blank levels included."""
-    if value == BLANK:
-        return blank_mask(column)
-    return column.astype(str) == value
+def level_mask(column, value, pick=None):
+    """Which rows of a column sit at `value`, or at one of several — the one
+    place a path's level is turned into a filter. `BLANK` is an empty cell,
+    never a text that reads "(blank)". `pick` is the column's
+    `conditions.picker`, for asking it again."""
+    from .conditions import picker
+
+    values = [value] if isinstance(value, str) else value
+    hits = (pick or picker(column))([v for v in values if v != BLANK])
+    return hits | blank_mask(column) if BLANK in values else hits
 
 
 def paths_mask(table, columns: Sequence[str],
@@ -161,17 +160,28 @@ def paths_mask(table, columns: Sequence[str],
     of it" without its children having to be listed. The Slicer filters
     its own table with this and Apply Filters filters a second one with it,
     so the two can't disagree about which rows a tick keeps.
+
+    A tick is matched by value in a column of numbers or dates — 2026 and
+    2026.0 are the same tick — and by its exact text in any other.
     """
     import pandas as pd
 
-    keep = pd.Series(False, index=table.index)
+    from .conditions import picker
+    from .headings import find
+
+    cells = [table[find(table, column)] for column in columns]
+    picks = [picker(level) for level in cells]
+    # Ticks under one parent are looked up together. A path is cut at the
+    # levels there are, and a ragged one tests only the levels it has.
+    under: dict[Path, list] = {}
     for path in paths:
-        mask = pd.Series(True, index=table.index)
-        # zip stops at the shorter, so a ragged path tests only the levels
-        # it has — and level_mask is what knows a "(blank)" level means an
-        # empty cell rather than a column whose text reads "(blank)"
-        for column, value in zip(columns, path):
-            mask &= level_mask(table[column], value)
+        path = tuple(path[:len(columns)])
+        under.setdefault(path[:-1], []).extend(path[-1:])
+    keep = pd.Series(False, index=table.index)
+    for parent, values in under.items():
+        mask = True
+        for level, pick, wanted in zip(cells, picks, [*parent, values]):
+            mask &= level_mask(level, wanted, pick)
         keep |= mask
     return keep
 
@@ -187,9 +197,9 @@ def as_filter(columns: Sequence[str],
     listed = [list(p) for p in paths if p]
     if not listed or not columns:
         return None
-    return {"field": f" {PATH_SEP} ".join(columns), "column": columns[0],
-            "columns": list(columns), "op": "in", "value": listed,
-            "kind": "path"}
+    names = [str(c) for c in columns]       # a heading may be the number 2025
+    return {"field": path_label(names), "column": names[0],
+            "columns": names, "op": "in", "value": listed, "kind": "path"}
 
 
 def selected_paths(raw: Any) -> list[Path]:
@@ -374,14 +384,23 @@ class SlicerOptions:
     would otherwise thread the same trio through by hand.
     """
 
-    __slots__ = ("columns", "paths", "counts")
+    __slots__ = ("columns", "paths", "counts", "_as_listed")
 
     def __init__(self, columns: Sequence[str],
                  paths: Iterable[Sequence[str]],
-                 counts: Optional[dict] = None) -> None:
+                 counts: Optional[dict] = None, as_listed: Sequence = ()
+                 ) -> None:
         self.columns = [str(c) for c in columns]
         self.paths = [tuple(str(v) for v in p) for p in paths]
         self.counts: dict = dict(counts or {})
+        self._as_listed = tuple(as_listed)      # conditions.listing, a level
+
+    def listed(self, ticks: Iterable[Sequence[str]]) -> list[Path]:
+        """Saved ticks the way this card lists them, so that an old 2026.0
+        ticks the row that now says 2026."""
+        return [tuple(path) if tuple(path) in self.counts else
+                tuple(say(value) for say, value in zip(self._as_listed, path))
+                + tuple(path[len(self._as_listed):]) for path in ticks]
 
     @property
     def depth(self) -> int:

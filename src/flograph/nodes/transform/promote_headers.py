@@ -10,11 +10,14 @@ to be the header. **Demote** does the opposite — pushes the current column
 names down into row 0 and replaces them with positional names (`Column1`,
 `Column2`, …), which is what you want before writing a headerless export or
 transposing.
+
+A year in the promoted row becomes the heading 2025, not 2025.0, and a date
+2026-01-01. A heading that is there twice gets a number: `a`, `a_1`.
 """
 NODE = {
     "label": "Headers",
     "category": "Transform",
-    "version": "1.0",
+    "version": "1.1",
     "inputs": [("table", "dataframe")],
     "outputs": [("table", "dataframe")],
 }
@@ -31,19 +34,21 @@ PARAMS = [
 
 
 def _dedupe(names):
-    seen, out = {}, []
-    for n in names:
-        if n in seen:
-            seen[n] += 1
-            out.append(f"{n}_{seen[n]}")
-        else:
-            seen[n] = 0
-            out.append(n)
+    given, used, out = set(names), set(), []
+    for name in names:
+        new, n = name, 0
+        while new in used or (n and new in given):
+            n += 1
+            new = f"{name}_{n}"
+        used.add(new)
+        out.append(new)
     return out
 
 
 def run(ctx, table):
     import pandas as pd
+
+    from flograph.core.headings import reads
 
     p = ctx.params
     prefix = p["name_prefix"]
@@ -56,8 +61,10 @@ def run(ctx, table):
                 f"after skipping {skip}")
         body = table.iloc[skip:]
         header = body.iloc[0].tolist()
-        names = _dedupe([str(h) if pd.notna(h) else f"{prefix}{i + 1}"
-                         for i, h in enumerate(header)])
+        names = _dedupe([
+            f"{prefix}{i + 1}" if pd.isna(h) or not str(h).strip()
+            else h if isinstance(h, str) else reads(str(h))
+            for i, h in enumerate(header)])
         result = body.iloc[1:].copy()
         result.columns = names
         result = result.reset_index(drop=True)

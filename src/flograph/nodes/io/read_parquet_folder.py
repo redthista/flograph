@@ -10,10 +10,17 @@ and flograph must be restarted before the node can use it.
 
 Row filters push down to the reader so filtered row groups are never loaded:
 one `column op value` per line (ops: == != < <= > >= in not in; `in` takes a
-comma-separated list), combined with AND. Values that look numeric are
-compared as numbers. Lines starting with # are ignored. Together with
-**Columns** these are what make the read itself cheaper, rather than merely
-making the result smaller.
+comma-separated list), combined with AND. A value is compared as what its
+column holds: numbers as numbers, dates as dates, and in a column of text as
+text, so `code == 00123` finds the code 00123. Lines starting with # are
+ignored. Together with **Columns** these are what make the read itself
+cheaper, rather than merely making the result smaller.
+
+**Columns are lined up by heading**, by how it reads: `region ` and `region`
+are one column. The log says what was matched, and which files lack a column
+that others have. Different capitals stay two columns. A column that holds
+text in one file and numbers in another comes in as text from all of them.
+Files that were saved with a column as their index keep it.
 
 Connect a string to **path_input** to supply the folder at run time — a
 non-empty value there wins over the *Folder* parameter.
@@ -47,7 +54,7 @@ row limit for Parquet, so there the file is read and then trimmed.
 NODE = {
     "label": "Read Parquet (Folder)",
     "category": "IO",
-    "version": "1.0",
+    "version": "1.1",
     "inputs": [("path_input", "string", {"optional": True})],
     "outputs": [("table", "dataframe")],
 }
@@ -85,51 +92,13 @@ PARAMS = [
 ]
 
 EXTENSIONS = (".parquet", ".pq")
-_FILTER_OPS = ("not in", "in", "==", "!=", "<=", ">=", "<", ">")
-
-
-def _value(raw):
-    raw = raw.strip().strip("'\"")
-    try:
-        return int(raw)
-    except ValueError:
-        pass
-    try:
-        return float(raw)
-    except ValueError:
-        return raw
-
-
-def _filters(text):
-    import re
-
-    pattern = re.compile(
-        r"^(?P<col>.+?)\s+(?P<op>not in|in|==|!=|<=|>=|<|>)\s+(?P<val>.+)$")
-    out = []
-    for lineno, line in enumerate((text or "").splitlines(), 1):
-        line = line.strip()
-        if not line or line.startswith("#"):
-            continue
-        match = pattern.match(line)
-        if not match:
-            raise ValueError(
-                f"row filters line {lineno}: expected 'column op value' "
-                f"(ops: {' '.join(_FILTER_OPS)}), got {line!r}")
-        op = match.group("op")
-        raw = match.group("val")
-        value = ([_value(v) for v in raw.split(",")] if op in ("in", "not in")
-                 else _value(raw))
-        out.append((match.group("col").strip(), op, value))
-    return out
 
 
 def run(ctx, path_input=None):
     import importlib.util
-    import os
 
-    import pandas as pd
-
-    from flograph import folders
+    from flograph import folders, readers
+    from flograph.packages import parquet_problem
 
     p = ctx.params
     folder = (path_input.strip() if isinstance(path_input, str) and path_input.strip()
@@ -156,8 +125,7 @@ def run(ctx, path_input=None):
         recursive)
 
     engine = p.get("engine", "auto")
-    columns = [c.strip() for c in (p.get("columns") or "").split(",") if c.strip()]
-    filters = _filters(p.get("filters"))
+    filters = readers.row_filters(p.get("filters"))
     nrows = int(p.get("nrows", 0) or 0)
     dtype_backend = p.get("dtype_backend", "default")
 
@@ -176,62 +144,33 @@ def run(ctx, path_input=None):
                 + ", ".join(repr(r) for r in refused)
                 + " when reading Parquet — clear the option(s), or set Engine "
                   "to pyarrow")
-
-        kwargs = {}
-        if columns:
-            kwargs["columns"] = columns
-        if nrows:
-            kwargs["n_rows"] = nrows
-
-        def read_one(path):
-            import polars as pl
-
-            return pl.read_parquet(path, **kwargs).to_pandas()
     else:
-        from flograph.packages import parquet_problem
-
         problem = parquet_problem(engine)
         if problem:
             raise RuntimeError(problem)
-
-        kwargs = {}
-        if columns:
-            kwargs["columns"] = columns
-        if filters:
-            kwargs["filters"] = filters
-        if engine != "auto":
-            kwargs["engine"] = engine
-        if dtype_backend != "default":
-            kwargs["dtype_backend"] = dtype_backend
-
-        def read_one(path):
-            return pd.read_parquet(path, **kwargs)
-
         if engine == "auto":
             # Name it for the log and for the parallelism decision —
             # fastparquet holds the GIL where pyarrow does not.
             engine = ("pyarrow" if importlib.util.find_spec("pyarrow")
                       else "fastparquet")
 
+    def read_one(ctx, path):
+        return readers.read_parquet(
+            ctx, path, columns=p.get("columns") or "", filters=filters,
+            engine=engine, dtype_backend=dtype_backend, nrows=nrows)
+
     workers = folders.worker_count(p.get("parallel_files", 0), engine, len(files))
     ctx.log(f"{len(files)} file(s), {engine} engine"
             + (f", {workers} at a time" if workers > 1 else "")
             + (" (subfolders included)" if recursive else ""))
 
-    add_source = p.get("add_source_file", False)
-    add_folder = p.get("add_folder_column", False)
-    frames = []
-    for path, frame in folders.read_files(ctx, files, read_one, workers):
-        at = 0
-        if add_folder:
-            frame.insert(at, "source_folder",
-                         folders.relative_folder(path, folder))
-            at += 1
-        if add_source:
-            frame.insert(at, "source_file", os.path.basename(path))
-        frames.append(folders.cap_rows(frame, nrows))
-
-    table = folders.stack(ctx, frames, files)
+    frames = [folders.cap_rows(frame, nrows) for _, frame
+              in readers.each_file(ctx, files, read_one, workers)]
+    table = readers.stack(
+        ctx, frames, folders.names(files),
+        added=folders.origins(files, folder, p.get("add_folder_column", False),
+                              p.get("add_source_file", False)))
+    ctx.progress(1.0)
     ctx.log(f"loaded {len(table)} rows x {len(table.columns)} columns "
             f"from {len(files)} file(s) via {engine}")
     return table

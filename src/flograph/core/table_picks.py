@@ -23,8 +23,9 @@ A pick is a small JSON object, any part of which may be absent:
 * **columns** — picked columns are the columns kept. They never touch
   which rows are kept.
 
-Values are compared as text, `astype(str)` on both sides, which is what
-Show Plotly does — a date or a float is matched by how it prints.
+A value is matched by what it is in a column of numbers or dates — 2026,
+2026.0 and a date printed with or without its midnight are one pick, however
+it was saved — and by its exact text in any other column.
 
 Qt-free, and pandas is imported by the functions that need it.
 """
@@ -112,9 +113,12 @@ def parse_picks(raw: Any) -> Picks:
 
 def _column_position(table, name: str) -> int | None:
     """The first column answering to `name` — a frame may hold two."""
-    for i, column in enumerate(table.columns):
-        if str(column) == name:
-            return i
+    from .headings import reads
+
+    for read in (str, reads):
+        for i, column in enumerate(table.columns):
+            if read(column) == read(name):
+                return i
     return None
 
 
@@ -129,6 +133,8 @@ def filter_frame(table, picks: Any) -> tuple[Any, list[str]]:
         return table, notes
     import pandas as pd
 
+    from .conditions import picker
+
     keep = None
     if picks.cells:
         keep = pd.Series(True, index=range(len(table)))
@@ -139,8 +145,8 @@ def filter_frame(table, picks: Any) -> tuple[Any, list[str]]:
                 notes.append(f"no column {name!r} to filter on")
                 continue
             matched_any = True
-            column = table.iloc[:, pos].astype(str)
-            keep &= column.isin(values).to_numpy()
+            keep &= picker(table.iloc[:, pos], missing=True)(
+                values).to_numpy()
         if not matched_any:
             keep = None
     if picks.rows:

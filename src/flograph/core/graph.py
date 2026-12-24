@@ -361,6 +361,12 @@ class Graph:
         # reference and wrong for offering one: a completion list holding
         # PATH, HOME and everything else the shell exported would be useless.
         self.env_keys: list[str] = []
+        # Which way round this flow reads a date like 03/04/2026: "day"
+        # (3 April) or "month" (4 March), the same in every step of it. ""
+        # is a flow that does not say, saved before there was a choice;
+        # whoever opens or runs it gives it this PC's (engine.date_order).
+        # See core.dates.
+        self.date_order: str = ""
         # What the Flo Assistant may see of this flow's data — its level and
         # the per-column Hidden / Name only / Name and values rules, as
         # `core.ai_disclosure.Privacy.to_dict()`. In the file on purpose: a
@@ -427,6 +433,7 @@ class Graph:
             # with its wires, and they must find the ports they left
             self.disconnect(conn.id, shrink=conn.dst_node != node_id)
         del self.nodes[node_id]
+        node.lost = ()      # that was its result's, which goes with it
         proposed = node_id in self.proposed_new or node_id in self.proposed_changed
         self.proposed_new.discard(node_id)
         self.proposed_changed.discard(node_id)
@@ -570,6 +577,15 @@ class Graph:
             return
         node.released = released
         self.events.released_changed.emit(node_id, released)
+
+    def set_lost(self, node_id: str, lines: Iterable[str]) -> None:
+        """What this node's result leaves out, as the step said it. Runtime
+        state, not undoable: it belongs to the result."""
+        node = self.node(node_id)
+        lines = tuple(lines)
+        if node.lost != lines:
+            node.lost = lines
+            self.events.lost_changed.emit(node_id, lines)
 
     def set_locked(self, node_id: str, locked: bool) -> None:
         """Freeze this node's params, code and position against editing."""
@@ -760,6 +776,17 @@ class Graph:
         for node_id in sorted(moved):
             if node_id in self.nodes:
                 self.mark_dirty(node_id)
+
+    # --------------------------------------------------------- date order
+
+    def set_date_order(self, order: str) -> None:
+        """Read this flow's dates "day" or "month" first. Which results that
+        makes out of date is for the engine to say: each one's record tells
+        whether it went by the order (`flograph.sources`)."""
+        order = order if order in ("day", "month") else ""
+        if order != self.date_order:
+            self.date_order = order
+            self.events.date_order_changed.emit(order)
 
     # ------------------------------------------------------------ secrets
 
@@ -1173,10 +1200,13 @@ class Graph:
             node.dirty = False
             self.events.dirty_changed.emit(node_id, False)
 
-    def set_status(self, node_id: str, status: NodeStatus, message: str = "") -> None:
+    def set_status(self, node_id: str, status: NodeStatus, message: str = "",
+                   error: Any = None) -> None:
+        """`error` is the engine's NodeError the message is of, if it has one."""
         node = self.node(node_id)
         node.status = status
         node.status_message = message
+        node.error = error
         # Leaving RUNNING — finished, failed, cancelled, re-queued — retires
         # whatever fraction the node last reported. Clearing it in the one
         # place every status change goes through beats resetting it at each

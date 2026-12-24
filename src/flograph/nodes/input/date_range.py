@@ -21,7 +21,7 @@ As a variable (Behaviour ▸ Variable name, say `period`) it publishes
 NODE = {
     "label": "Date Range",
     "category": "Input",
-    "version": "1.0",
+    "version": "1.1",
     "card": "control",
     "control": "date_range",
     "inputs": [("minimum", "any", {"optional": True}),
@@ -49,9 +49,9 @@ def run(ctx, minimum=None, maximum=None):
     from flograph.core.controls import (as_iso_date, date_range_values,
                                         reduce_bound)
 
-    low = as_iso_date(reduce_bound(minimum, high=False)) \
+    low = as_iso_date(reduce_bound(minimum, high=False, ctx=ctx)) \
         or as_iso_date(ctx.params.get("minimum"))
-    high = as_iso_date(reduce_bound(maximum, high=True)) \
+    high = as_iso_date(reduce_bound(maximum, high=True, ctx=ctx)) \
         or as_iso_date(ctx.params.get("maximum"))
     _preset, start, end = date_range_values(ctx.params.get("value"), low, high)
     return {"start": start, "end": end}

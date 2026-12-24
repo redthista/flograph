@@ -60,6 +60,39 @@ one row per page. **Table** is a real spreadsheet you edit on the canvas,
 with formulas, an Excel-style ribbon, dropdown lists, freeze panes and edits
 held until you Submit — see [[The Table Spreadsheet]].
 
+- A CSV file read with **Encoding** left blank is taken as UTF-8, or else as
+  Unicode (UTF-16) or Windows text. The Log says so if it wasn't UTF-8. If the
+  file isn't in the encoding you name, the step stops with "this isn't utf-8
+  text". Clear **Encoding** to have it worked out.
+- If every row of a CSV file has one value more than there are headings, the
+  values keep their places and the extra column is called *Unnamed: 2*, or
+  whatever its number is, with an amber triangle. A first column that only
+  counts 1, 2, 3, or holds the row names that R writes, is taken as row names
+  and not as a column. The Log says so. To keep it, give it a heading in the
+  file. For R's names in a folder of files, set **Index column** to 0 instead.
+- **Write CSV** with **If file exists** set to *append* puts the values under
+  the file's own headings, in whatever order your columns are. A title may
+  stand above the headings, which are looked for in the first 20 lines. If the
+  columns aren't the same it stops and writes nothing. For a file without
+  headings turn **Write header** off, and the rows are added in the order your
+  columns have. The step does that by itself, and says so in the Log, if your
+  columns only have the numbers 0, 1, 2 for headings, or if the first line of
+  the file holds a number or a date and none of your headings does. A year such
+  as 2024 may be a heading, so there it stops. Rows can be added to a
+  compressed `.csv.gz`, `.csv.bz2` or `.csv.xz`, but not to a `.zip` or `.tar`.
+- **Several branches can write to one file:** Write CSV and Write Text with
+  *append*, Write Excel with *add sheet* and Write SQLite take turns with it.
+  Which branch comes first can differ from run to run. To fix the order, wire the steps'
+  flow pins one after another.
+- **Read Excel (Folder)** keeps text cells as text: `007`, `1E5` and `NA` stay
+  as they are written. Read Excel itself takes text that looks like a number
+  for a number, unless **Column types** says otherwise.
+- **Dates in a JSON file** are often a count of seconds or milliseconds since
+  1970. Read JSON and Read File work out which from its size, and the Log says
+  what they took it for.
+- **A separator of several characters** in a CSV file, such as `||`, works, but
+  quotes round a value are not taken off then.
+
 **Connect** — SQL Query and SQL Write (any database SQLAlchemy reaches),
 DuckDB SQL (files named in its **Files** box are read again when they change,
 a path written in the SQL isn't noticed), HTTP Request and REST Paginate, and
@@ -71,7 +104,9 @@ add to an uploaded-files dataset — then pass the table on), and **Dataiku
 Action** (run a scenario, build a dataset or folder, or set a project
 variable, on an order edge after the upload). Each Dataiku node has one
 **Operation** dropdown that shows only the fields that operation needs; leave
-**API key** blank to read `$DKU_API_KEY`. Needs `dataiku-api-client`.
+**API key** blank to read `$DKU_API_KEY`. Needs `dataiku-api-client`. A CSV,
+JSON or Parquet file that Dataiku Source downloads is read as the same file
+would be from your disk.
 
 **Transform** — Select Columns, Filter Rows, Sort, Join, Group By,
 AsOf Join (match on the nearest timestamp), Expression, Concatenate,
@@ -80,7 +115,13 @@ Columns, Pivot, Unpivot, Row Sampling, Convert Types, String Manipulation,
 Statistics, Data Profile, Numeric Binning (fixed-width, quantile or
 hand-named buckets), Crosstab (a two-way frequency matrix), Period
 Comparison (prior period / year-ago deltas and change), Cohort Analysis
-(first-seen cohorts and the retention matrix).
+(first-seen cohorts and the retention matrix). What they do with numbers held
+as text, dates such as 03/04/2026 and blank cells is in
+[[Numbers Dates and Blanks|Numbers, Dates and Blanks]].
+
+Pivot and Crosstab put their rows and columns in the order in which the names
+first appear in the table, until you set the order to *sorted*. With several
+fields in a Pivot, the first one groups the others.
 
 **ML** — Train/Test Split, Feature Scaler, One-Hot Encode, Label Encode,
 Correlation Matrix, Train Model, Predict, Model Evaluation, Cross-Validation,
@@ -89,8 +130,14 @@ encoder flows on like any other value — wire it into a second node and the
 test rows are treated exactly as the training rows were. A typical chain:
 Train/Test Split → One-Hot Encode / Feature Scaler → Train Model on
 **train**, then Predict and Model Evaluation on **test**. Fitting a model
-needs scikit-learn (Manage Packages); the rest don't. **File ▸ Open Example
-▸ 38 Machine learning** walks through all of it as a tutorial.
+needs scikit-learn (Manage Packages); the rest don't. With no columns named,
+these steps use the columns of numbers. K-Means, Outlier Detection, Train
+Model and Cross-Validation then count true/false columns as 1 and 0.
+Correlation Matrix and Feature Scaler do so only if you name them. If the
+target holds amounts as text, such as `9.50`, Train Model and Cross-Validation
+stop, with the button to convert them. To take the values as classes instead,
+set **Task** to *classification*. **File ▸ Open Example ▸ 38 Machine learning**
+walks through all of it as a tutorial.
 
 **Viz** — Show Table, Show Plot (matplotlib), Show Plotly (an interactive
 plotly.js chart on the canvas, in any of the 28 Plotly Express chart types),

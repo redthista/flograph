@@ -1,10 +1,13 @@
 """The Show Plot card: Plot and Show Figure combined into a single on-canvas
 node — a dataframe wire in, a rendered figure preview out."""
+from types import SimpleNamespace
+
 import pandas as pd
 import pytest
 from PySide6.QtGui import QUndoStack
 
 from flograph.core import Graph, NodeRegistry, PortType, can_connect
+from flograph.core.script import compile_run
 from flograph.ui.canvas import NodeGraphScene
 from flograph.ui.mainwindow import MainWindow
 
@@ -22,6 +25,24 @@ def env(qtbot, registry):
     stack = QUndoStack()
     scene = NodeGraphScene(graph, stack, registry=registry)
     return graph, stack, scene
+
+
+@pytest.mark.parametrize("dtype", ["boolean", object, "bool[pyarrow]"])
+@pytest.mark.parametrize("kind", ["line", "scatter", "bar"])
+def test_a_blank_among_true_and_false_leaves_a_gap(registry, kind, dtype):
+    table = pd.DataFrame({"n": [1, 2, 3], "c": pd.Series(
+        [True, None, False], dtype=dtype)})
+    spec = registry.get("flograph.viz.show_plot")
+    ctx = SimpleNamespace(log=print, lost=print, params={
+        **spec.default_params(), "kind": kind, "x": "n", "y": "c"})
+    axes = compile_run(spec.source, "step")(ctx, table=table)["figure"].axes[0]
+    if kind == "scatter":
+        drawn = [y for _x, y in axes.collections[0].get_offsets().tolist()]
+    elif kind == "bar":
+        drawn = [bar.get_height() for bar in axes.patches]
+    else:
+        drawn = axes.lines[0].get_ydata(orig=False).tolist()
+    assert str([float(y) for y in drawn]) == "[1.0, nan, 0.0]"
 
 
 def test_show_plot_is_registered_with_a_dataframe_in_figure_out(registry):

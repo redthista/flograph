@@ -16,12 +16,14 @@ Auto labels are the interval (`(100, 250]`); give comma-separated
 **Labels** to name the buckets yourself (`low, medium, high`) — they must
 number the same as the bins. Rows that aren't numbers stay unlabelled
 (or take the **Missing label** when one is given). **Closed on the right**
-makes a bin own its top edge; turn it off for `[100, 250)`.
+makes a bin own its top edge; turn it off for `[100, 250)`, where the last
+bin still owns the very top. Amounts held as text are read if they are plain
+digits; ones written £1,250 or 12% need Convert Types in front.
 """
 NODE = {
     "label": "Numeric Binning",
     "category": "Transform",
-    "version": "1.0",
+    "version": "1.1",
     "inputs": [("table", "dataframe")],
     "outputs": [("table", "dataframe")],
 }
@@ -74,28 +76,50 @@ def _check_labels(labels, nbins):
             f"got {len(labels)} labels for {nbins} bins — one label per bin")
 
 
+def _cut(values, edges, labels, right):
+    import pandas as pd
+
+    binned = pd.cut(values, bins=edges, labels=labels, include_lowest=True,
+                    right=right)
+    if right:
+        return binned
+    # Nothing follows the last bin, so it has its top edge as well.
+    top = (values == edges[-1]).fillna(False).astype(bool)
+    return binned.where(~top, binned.cat.categories[-1])
+
+
 def run(ctx, table):
     import pandas as pd
+
+    from flograph.core.amounts import amounts
+    from flograph.core.headings import find
 
     p = ctx.params
     column = (p.get("column") or "").strip()
     if not column:
         raise ValueError("no column selected — set 'Value column'")
-    if column not in table.columns:
-        raise ValueError(f"column {column!r} not in table")
     method = p["method"]
     out_name = (p.get("output_column") or "").strip() or f"{column}.bin"
-
-    values = pd.to_numeric(table[column], errors="coerce")
-    if values.notna().sum() == 0:
-        raise ValueError(
-            f"column {column!r} has no values that read as numbers — "
-            "convert it to a number type first")
+    column = find(table, column)
     labels = _parse_labels(p.get("labels"))
     missing = (p.get("missing_label") or "").strip()
     right = bool(p.get("right", True))
 
-    if method == "fixed width":
+    # What the missing label is asked to stand for isn't lost.
+    values = amounts(table[column], column, "bins",
+                     None if missing else ctx, plain=True)
+    if pd.api.types.is_bool_dtype(values):      # pandas cuts no blank ones
+        values = values.astype("Float64")
+    if len(table) and values.notna().sum() == 0:
+        raise ValueError(
+            f"column {column!r} has no values that read as numbers — "
+            "convert it to a number type first")
+
+    if not len(table):
+        nbins = 0
+        binned = pd.Series(pd.Categorical([], categories=labels),
+                           index=table.index)
+    elif method == "fixed width":
         nbins = max(2, int(p.get("bins", 4) or 4))
         _check_labels(labels, nbins)
         binned = pd.cut(values, bins=nbins, labels=labels, right=right)
@@ -109,19 +133,22 @@ def run(ctx, table):
                 f"into {nbins} quantile bins")
         nbins = len(edges) - 1
         _check_labels(labels, nbins)
-        binned = pd.cut(values, bins=edges, labels=labels,
-                        include_lowest=True, right=right)
+        binned = _cut(values, edges, labels, right)
     elif method == "custom edges":
         edges = _parse_edges(p.get("edges"))
+        if values.dtype.kind == "M":
+            raise ValueError(f"{column!r} holds dates, and the edges are "
+                             f"numbers. Use fixed width or quantile.")
         mn, mx = values.min(), values.max()
         if mn < edges[0] or mx > edges[-1]:
-            raise ValueError(
-                f"values in {column!r} run from {mn} to {mx}, outside the "
-                f"edges {edges[0]}…{edges[-1]} — widen the edges")
+            from flograph.core.losses import mark, showing
+
+            raise showing(
+                f"values in {column!r} run from {mark(mn)} to {mark(mx)}, "
+                f"outside the edges {edges[0]}…{edges[-1]} — widen the edges")
         nbins = len(edges) - 1
         _check_labels(labels, nbins)
-        binned = pd.cut(values, bins=edges, labels=labels,
-                        include_lowest=True, right=right)
+        binned = _cut(values, edges, labels, right)
     else:  # pragma: no cover - guarded by the choice widget
         raise ValueError(f"unknown method {method!r}")
 

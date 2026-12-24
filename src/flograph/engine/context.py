@@ -5,6 +5,8 @@ import time
 from types import MappingProxyType
 from typing import Any, Callable, Mapping, Optional
 
+from flograph.core.losses import Lost
+
 # ctx.progress() is called from inside a node's own loop, so the node that
 # most wants it is also the one most able to drown the GUI: the callback ends
 # in a queued cross-thread signal, and one emit per row of a 200k-row frame
@@ -33,8 +35,8 @@ class CancellationToken:
 
 class RunContext:
     """What a node's run(ctx, ...) receives. The public node-facing API —
-    keep it small and stable: params, vars, log, check_cancelled, progress,
-    node_id."""
+    keep it small and stable: params, vars, log, lost, check_cancelled,
+    progress, node_id."""
 
     def __init__(
         self,
@@ -44,6 +46,7 @@ class RunContext:
         log: Callable[[str, str, str], None],
         progress: Optional[Callable[[str, float], None]] = None,
         variables: Optional[Mapping[str, Any]] = None,
+        lost: Optional[Lost] = None,
     ) -> None:
         self.node_id = node_id
         self.params = dict(params)
@@ -56,11 +59,23 @@ class RunContext:
         self._token = token
         self._log = log
         self._progress = progress
+        self._lost = lost if lost is not None else Lost()
         self._last_fraction = -1.0
         self._last_emit = 0.0
 
     def log(self, message: str) -> None:
         self._log(self.node_id, str(message), "log")
+
+    def lost(self, message: str) -> None:
+        """Say that something that came in is not in the result: how many of
+        how many, which column, an example, what to do about it.
+
+        The step still counts as done. Its light becomes a triangle, and the
+        line stays with the result. The same line again is only counted. Not
+        for what a setting asks to leave out, nor for cells that were blank.
+        """
+        if line := self._lost.add(message):
+            self._log(self.node_id, line, "lost")
 
     def check_cancelled(self) -> None:
         if self._token.cancelled:

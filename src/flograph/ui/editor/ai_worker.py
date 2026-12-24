@@ -14,7 +14,7 @@ live receiver at that moment, so its shutdown slot actually runs.
 """
 from __future__ import annotations
 
-from typing import Optional
+from typing import Iterable, Optional
 
 from PySide6.QtCore import QObject, QThread, Signal, Slot
 
@@ -25,11 +25,13 @@ class AiAssistantWorker(QObject):
     succeeded = Signal(int, str)   # request_id, updated source
     failed = Signal(int, str)      # request_id, error message
 
-    @Slot(int, str, str, str, object)
+    @Slot(int, str, str, str, object, object)
     def suggest(self, request_id: int, source: str, instruction: str,
-                type_id: str, config: Optional[ai.LLMConfig]) -> None:
+                type_id: str, config: Optional[ai.LLMConfig],
+                known: Iterable[str]) -> None:
         try:
-            code = ai.suggest_node_update(source, instruction, type_id, config)
+            code = ai.suggest_node_update(
+                source, instruction, type_id, config, known)
         except (ai.LLMError, ValueError) as exc:
             self.failed.emit(request_id, str(exc))
             return
@@ -44,7 +46,7 @@ class AiAssistantController(QObject):
 
     succeeded = Signal(int, str)   # request_id, updated source
     failed = Signal(int, str)      # request_id, error message
-    _request_suggestion = Signal(int, str, str, str, object)
+    _request_suggestion = Signal(int, str, str, str, object, object)
 
     def __init__(self, editor: QObject) -> None:
         super().__init__(editor)
@@ -60,9 +62,11 @@ class AiAssistantController(QObject):
 
     def request_suggestion(self, request_id: int, source: str,
                             instruction: str, type_id: str,
-                            config: Optional[ai.LLMConfig] = None) -> None:
+                            config: Optional[ai.LLMConfig] = None,
+                            known: Iterable[str] = ()) -> None:
+        """`known` are the flow's passwords and keys, to keep from the AI."""
         self._request_suggestion.emit(
-            request_id, source, instruction, type_id, config)
+            request_id, source, instruction, type_id, config, known)
 
     def shutdown(self) -> None:
         if self._thread.isRunning():

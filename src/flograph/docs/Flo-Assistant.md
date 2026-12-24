@@ -37,8 +37,7 @@ send someone carries its rules with it.
   like (emails, IDs…).
 - **All my data** — the data itself: the first rows of each table, more
   rows when it asks (up to 200 at a time), the values of every category
-  column, and error messages as they are. The most useful for analysing
-  your data, and the one to think about before choosing it for an online
+  column, and error messages. The most useful for analysing your data, and the one to think about before choosing it for an online
   server.
 
 Only **All my data** sends rows. Changing the level is an edit to the
@@ -58,8 +57,27 @@ The level is enforced by what Flo is *able* to ask for, not by asking it
 nicely: at Nothing it is not given the tool that reads columns at all.
 
 Whatever the settings, a **Hidden** column stays hidden (rows included),
-and the path in a file setting goes as its file name only. Below All my
-data, quoted values in an error message go as `'<value>'`.
+and the path in a file setting goes as its file name only. **Hidden** goes by
+the column's name. A column made from a hidden one under another name, by a
+formula, a rename or a Pivot, has to be hidden as well.
+
+From **Column names** up, what you type into a setting, such as a filter's
+value, goes as you typed it. Only passwords, keys and the names of hidden
+columns are replaced.
+
+At **All my data** an error message goes as it is, unless it may show a value
+of a hidden column or of one named like a password. Then its values go as
+`<value>`. An error from a library or from your own code doesn't say which
+column it is about, so there this holds for every step that such a column comes
+into. In a chart made from such a table, a series is named to Flo only if the
+name is a column's.
+
+Below All my data, the values that an error message of flograph shows go as
+`<value>`. In an error from a library or from your own code, so does
+everything in quotes and every number and date, unless it is a column's name
+or one of the step's settings. A value that stands there as a bare word, with
+no quotes round it, can't be told from the message and is sent. The series of
+a chart are named to Flo only if the name is a column's.
 
 ### Passwords and keys
 
@@ -95,6 +113,10 @@ an ordinary name, or one shorter than six characters. A password that is an
 ordinary word, a name like `order_date`, or a number is replaced where you
 typed it and nowhere else. With `invoices` replaced everywhere, Flo could not
 read about your invoices either.
+
+A key that flograph knows is also hidden when an error message has cut it
+short. **Ask AI** in the code editor hides the passwords and keys of the flow
+in the same way, in the code and in what you type.
 
 The safe way is to keep a password in **Tools ▸ Secrets…** under a name that
 says what it is and write `${env:DB_PASSWORD}` in the setting: Flo sees that
@@ -162,8 +184,8 @@ Flo**:
 - **Explain This**, **Add a Chart From This** and **Suggest a Next Step**
   send that request straight away.
 - **Why Did It Fail?** appears when one of them has failed. Error messages
-  often quote the data they choked on, so quoted values in an error go to
-  the AI as `'<value>'`; column names in it follow the usual rules.
+  often quote the data they choked on, so below All my data the values in an
+  error go to the AI as `<value>`; column names in it follow the usual rules.
 
 ## How it works on your flow
 

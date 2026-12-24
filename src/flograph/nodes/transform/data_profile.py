@@ -7,7 +7,7 @@ Outputs a DataFrame ready to wire into Show Table (or export).
 NODE = {
     "label": "Data Profile",
     "category": "Transform",
-    "version": "1.0",
+    "version": "1.1",
     "inputs": [("table", "dataframe")],
     "outputs": [("profile", "dataframe")],
 }
@@ -23,7 +23,13 @@ PARAMS = [
 def run(ctx, table):
     import pandas as pd
 
-    col_list = _resolve_columns(table, ctx.params["columns"])
+    from flograph.core.amounts import amounts, is_number
+    from flograph.core.headings import find_all
+
+    chosen = find_all(table, ctx.params["columns"], ctx, each=True)
+    # By position, as two columns may have the same heading.
+    col_list = [at for name in chosen for at, label in enumerate(table.columns)
+                if label == name] or list(range(len(table.columns)))
     if not col_list:
         raise ValueError("no columns to profile — table has no columns or selection mismatch")
 
@@ -31,13 +37,13 @@ def run(ctx, table):
     total_rows = len(table)
     rows: list[dict] = []
 
-    for index, col in enumerate(col_list):
+    for index, at in enumerate(col_list):
         # nunique() alone is a full pass per column, so a wide frame spends
         # real time in here — long enough to be worth both reporting and
         # being able to stop.
         ctx.check_cancelled()
         ctx.progress(index / len(col_list))
-        series = table[col]
+        col, series = table.columns[at], table.iloc[:, at]
         dtype_name = str(series.dtype)
         non_null = int(series.count())
         missing_count = total_rows - non_null
@@ -63,8 +69,8 @@ def run(ctx, table):
             flag += "U"
         row["flags"] = flag or ""
 
-        if series.dtype.kind in "biufc":
-            desc = series.describe()
+        if is_number(series):
+            desc = amounts(series, col, "std").describe()
             row["mean"] = _round_val(desc.get("mean"))
             row["std"] = _round_val(desc.get("std"))
             row["min"] = _round_val(desc.get("min"))
@@ -86,19 +92,6 @@ def run(ctx, table):
         f"{int((profile['flags'] != '').sum())} column(s) flagged"
     )
     return {"profile": profile}
-
-
-def _resolve_columns(table, raw: str) -> list[str]:
-    import pandas as pd
-    candidates = (
-        [c.strip() for c in raw.split(",") if c.strip()]
-        if raw.strip()
-        else list(table.columns)
-    )
-    missing = [c for c in candidates if c not in table.columns]
-    if missing:
-        raise ValueError(f"columns not found in table: {missing}")
-    return candidates
 
 
 def _round_val(val):

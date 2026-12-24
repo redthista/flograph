@@ -46,6 +46,70 @@ class TestSheetModel:
         assert model.index(0, 1).data(Qt.BackgroundRole) is None
         assert "whole number" in model.index(0, 0).data(Qt.ToolTipRole)
 
+    @pytest.mark.parametrize("order,texts", [
+        ("day", ["25/04/2026", "03/05/2026", "01/06/2026", ""]),
+        ("month", ["04/25/2026", "05/03/2026", "06/01/2026", ""]),
+        ("day", ["2026-04-25", "3 May 2026", "20260601"]),
+        ("month", ["12/31/2025", "01/02/2026", "02/01/2026"]),
+    ])
+    @pytest.mark.parametrize("col_type", ["date", "auto"])
+    def test_the_total_row_goes_by_date(self, qtbot, order, texts, col_type):
+        import pandas as pd
+        from flograph.core import dates
+        from flograph.core.table_totals import aggregate
+
+        if col_type == "auto" and "20260601" in texts:
+            texts = texts[:2]
+        model = make_model(["Due"], [[t] for t in texts], [col_type])
+        model.set_date_order(order)
+        filled = [t for t in texts if t]
+        shown = {"20260601": "2026-06-01"}
+        for how, cell in (("min", filled[0]), ("max", filled[-1])):
+            model.set_column_total([0], how)
+            if col_type == "auto":      # as the shared totals have it
+                with dates.using(order):
+                    cell = aggregate(pd.Series(filled), how)
+            assert model.total_text(0) == shown.get(cell, cell)
+        model.set_column_total([0], "min")
+        assert model.total_text(0, rows=[1]) == texts[1]
+        if col_type == "date" and order == "day":
+            model.set_column_format([0], {"kind": "date",
+                                          "pattern": "%Y%m%d"})
+            assert model.total_text(0) == "20260425"
+
+    def test_a_date_the_other_way_round_leaves_no_total(self, qtbot):
+        model = make_model(["Due"], [["01/15/2027"], ["02/01/2027"]],
+                           ["date"])
+        model.set_column_total([0], "max")
+        assert model.total_text(0) == ""        # and paints without a word
+
+    def test_a_ticked_box_is_what_goes_out_as_true(self, qtbot):
+        model = make_model(["Paid"], [["yes"], ["1"], ["no"], [""], ["y"]],
+                           ["bool"])
+        index = [model.index(r, 0) for r in range(5)]
+        assert [i.data(Qt.CheckStateRole) == Qt.Checked for i in index] == [
+            True, True, False, False, False]
+        assert [bool(i.data(Qt.BackgroundRole)) for i in index] == [
+            False, False, False, False, True]
+
+    def test_sorting_takes_formulas_along_and_goes_by_their_answers(
+            self, qtbot):
+        rows = [["pen", "10", "2", "=B1*C1"], ["desk", "1", "150", "=B2*C2"],
+                ["lamp", "4", "20", "=B3*C3"]]
+        model = make_model(["Item", "Units", "Price", "Total"], rows)
+
+        def shown():
+            return [(model.value_text(r, 0), model.value_text(r, 3))
+                    for r in range(3)]
+        model.sort_by(0)
+        assert shown() == [("desk", "150"), ("lamp", "80"), ("pen", "20")]
+        model.sort_by(3)
+        assert shown() == [("pen", "20"), ("lamp", "80"), ("desk", "150")]
+        model.move_rows([0], 2)
+        assert shown() == [("lamp", "80"), ("desk", "150"), ("pen", "20")]
+        model.restore_order(rows)
+        assert [list(row) for row in model.sheet.rows] == rows
+
     def test_roles_answer_the_same_as_plain_ints(self, qtbot):
         """data() compares int(role) against ints rather than against
         Qt.DisplayRole and friends, because resolving those enum attributes
@@ -138,6 +202,21 @@ class TestSheetModel:
         assert model.cell_source(1, 0) == "2026-07-05"
         assert model.cell_source(2, 0) == "gibberish"   # stays, flagged red
         assert model.index(2, 0).data(Qt.BackgroundRole) is not None
+
+    def test_a_month_is_not_written_over_with_its_first_day(self, qtbot):
+        model = make_model(rows=[["2026-04", ""], ["Q1 2026", ""],
+                                 ["12-05-26", ""], ["", ""]])
+        model.set_column_type(0, "date")
+        assert [row[0] for row in model.sheet.rows] == [
+            "2026-04", "Q1 2026", "2026-05-12", ""]
+        assert model.cell_problem(1, 0)
+
+    def test_a_code_in_a_date_column_counts_on_by_the_day(self, qtbot):
+        for col_type, after in (("date", "2026-05-13"), ("auto", "12-05-27")):
+            model = make_model(types=[col_type, "auto"],
+                               rows=[["12-05-26", ""], ["", ""]])
+            model.fill_range((0, 0, 0, 0), (0, 0, 1, 0))
+            assert model.cell_source(1, 0) == after
 
     def test_set_column_widths_emits_once_and_skips_no_ops(self, qtbot):
         model = make_model()
@@ -389,14 +468,15 @@ class TestSpreadsheetView:
         assert model.sheet.columns[0].width in (None, 0)   # not persisted
 
     def test_date_formats_setting_reaches_the_core(self):
-        from flograph.core.sheet import extra_date_formats, normalize_date
+        from flograph.core.sheet import extra_date_formats
+        from flograph.core.sheet.schema import typed_date
         from flograph.ui.spreadsheet import (date_formats_setting,
                                              set_date_formats_setting)
         previous = date_formats_setting()
         try:
             set_date_formats_setting("%Y.%m.%d, %d|%m|%Y")
             assert extra_date_formats() == ("%Y.%m.%d", "%d|%m|%Y")
-            assert normalize_date("23|07|2026") == "2026-07-23"
+            assert typed_date("23|07|2026") == "2026-07-23"
         finally:
             set_date_formats_setting(previous)
 

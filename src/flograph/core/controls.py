@@ -9,7 +9,7 @@ something the node then rejects, so both go through here.
 """
 from __future__ import annotations
 
-from typing import Any, Optional
+from typing import Any, Collection, Optional
 
 from . import clock
 
@@ -30,9 +30,20 @@ def lines_to_values(raw: Any) -> list[str]:
     return values
 
 
+def _listed(cells) -> list[str]:
+    """The different values of a column as a card lists them, sorted."""
+    from .conditions import shown_text
+
+    cells = cells.dropna()
+    if str(cells.dtype).lower() == "float32":   # 0.1, not 0.10000000149011612
+        cells = cells.astype(str).astype(float)
+    return sorted(shown_text(cells).unique())
+
+
 def values_from_source(source: Any,
                        column: str = "") -> Optional[list[str]]:
-    """The options a connected upstream value offers, as sorted strings.
+    """The options a connected upstream value offers, as sorted strings, the
+    way a card lists them: 2026 where a blank beside it made it 2026.0.
 
     Handles what actually turns up on a wire: a DataFrame (the named column,
     or its first), a Series, or any plain sequence — which is what a
@@ -42,6 +53,8 @@ def values_from_source(source: Any,
     Duck-typed rather than isinstance-checked so this stays free of a pandas
     import: core is loaded on every startup and pandas is not cheap.
     """
+    from .conditions import shown
+
     if source is None:
         return None
     column = str(column or "").strip()
@@ -50,14 +63,24 @@ def values_from_source(source: Any,
         if not columns:
             return []
         picked = column if column in columns else columns[0]
-        return sorted(source[picked].dropna().astype(str).unique())
+        return _listed(source[picked])
     if hasattr(source, "dropna") and hasattr(source, "unique"):   # Series
-        return sorted(source.dropna().astype(str).unique())
-    if isinstance(source, (list, tuple, set, frozenset)):
-        return sorted({str(v) for v in source})
-    if isinstance(source, dict):
-        return sorted(str(k) for k in source)
-    return [str(source)]
+        return _listed(source)
+    if isinstance(source, (list, tuple, set, frozenset, dict)):
+        return sorted({shown(v) for v in source})
+    return [shown(source)]
+
+
+def as_offered(pick: str, options: Optional[Collection[str]]) -> str:
+    """A stored pick the way the options have it: one saved as 2026.0, or as
+    2026-01-01 00:00:00, is now listed without the end."""
+    import re
+
+    if options and pick not in options:
+        short = re.sub(r"(?<=\d)\.0$| 00:00:00$", "", pick)
+        if short in options:
+            return short
+    return pick
 
 
 # What a Date control's blank value means. "fixed" is the old behaviour:
@@ -186,7 +209,7 @@ def pattern_problem(value: Any, pattern: str, message: str = "") -> Optional[str
     return str(message or "").strip() or f"{text!r} does not match {pattern!r}"
 
 
-def reduce_bound(source: Any, high: bool) -> Any:
+def reduce_bound(source: Any, high: bool, ctx: Any = None) -> Any:
     """One end of a range, from whatever came down a wire.
 
     A bare number or string is itself. A Series or DataFrame column is
@@ -195,6 +218,11 @@ def reduce_bound(source: Any, high: bool) -> Any:
     pins its calendar to exactly the period the data covers, which is the
     whole point of letting bounds come from upstream. None when there is
     nothing usable.
+
+    By size, not by alphabet: plain digits held as text are read as numbers,
+    and dates as dates. Amounts with marks (£1,200), and dates that can't be
+    in the flow's order, are nothing usable, so the control keeps its own
+    bound, and `ctx.log` says why.
     """
     if source is None:
         return None
@@ -207,13 +235,44 @@ def reduce_bound(source: Any, high: bool) -> Any:
         series = source.dropna()
         if series.empty:
             return None
+        series = _by_size(series, high, ctx)
+        if series is None or series.empty:
+            return None
         return series.max() if high else series.min()
     if isinstance(source, (list, tuple, set, frozenset)):
         values = [v for v in source if v is not None]
         if not values:
             return None
+        if any(isinstance(v, str) for v in values):     # ticked in a slicer
+            import pandas as pd
+
+            return reduce_bound(pd.Series(values, dtype=object), high, ctx)
         return max(values) if high else min(values)
     return source
+
+
+def _by_size(series, high: bool, ctx: Any):
+    """A column as something to take the largest of: numbers held as text as
+    numbers and dates as dates, words as they are. None for what a person has
+    to settle first."""
+    from .amounts import NotNumbers, amounts, look
+    from .dates import as_time
+
+    end = "Maximum" if high else "Minimum"
+    name = end if series.name is None else series.name
+    try:
+        # The canvas asks as well, and words are known by the first ones.
+        if look(series.iloc[:1000]).kind == "words":
+            times = as_time(series, name, ctx)
+            return series if times is None else times.dropna()
+        return amounts(series, name, "max", ctx, plain=True).dropna()
+    except ValueError as why:
+        if isinstance(why, NotNumbers) and why.look.kind == "words":
+            return series
+        if ctx is not None:
+            why.fix = None              # there is no button in the log
+            ctx.log(f"{end} is taken from this step's own setting. {why}")
+        return None
 
 
 def as_number(value: Any, fallback: float) -> float:
@@ -408,7 +467,8 @@ def multi_values(raw: Any, options: Optional[list[str]],
     if not picked:
         return list(options or []) if none_means == "all" else []
     order = {v: i for i, v in enumerate(options or [])}
-    return sorted(picked, key=lambda v: (v not in order, order.get(v, 0)))
+    return sorted(picked, key=lambda v: order.get(
+        as_offered(v, order), len(order)))
 
 
 # ------------------------------------------------------------ time, colour

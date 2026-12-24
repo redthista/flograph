@@ -1648,6 +1648,41 @@ def _spans(text: str, known: Iterable[str], code: bool, strict: bool
     return out
 
 
+def spelt(known: Iterable[str]) -> frozenset[str]:
+    """These secrets as a message may have them: as they are, on one line, and
+    as Python writes them in a list or an error."""
+    return frozenset(way for value in known for way in (
+        value, " ".join(value.split()), value.replace("\n", " "),
+        repr(value)[1:-1]) if way)
+
+
+#: How much of the beginning of a secret is taken for one: before the "…" of
+#: a text that was cut short, and anywhere else. (Less, and a password like
+#: London2024! would hide London.)
+_CUT, _BEGUN = 4, 2 * SHORTEST
+
+
+def hide_cut(text: str, known: Iterable[str], least: int = _CUT) -> str:
+    """`hide`, for a text in which one of the `known` may be cut short.
+    `least` is how much of one before the "…" is taken for it."""
+    known, pieces = set(known), set()
+    if "…" in text:
+        for size in range(_CUT - 1, least - 1, -1):
+            for value in {v[:size]: v for v in known if len(v) > size}.values():
+                text = re.sub(rf"(?<![^\W_]){re.escape(value[:size])}(?=…)",
+                              mark(value), text)
+    for value in known:
+        at = text.find(value[:_CUT])
+        while at >= 0:
+            size = len(os.path.commonprefix(
+                [value, text[at:at + len(value)]]))
+            if size >= _BEGUN or size >= _CUT and text.startswith(
+                    ("…", "..."), at + size):
+                pieces.add(text[at:at + size])
+            at = text.find(value[:_CUT], at + 1)
+    return hide(text, known | pieces)
+
+
 def _put_in(held: str, values: list[str]) -> str:
     parts = held.split(_HELD)
     return "".join(a + b for a, b in zip(parts, [*values, ""]))

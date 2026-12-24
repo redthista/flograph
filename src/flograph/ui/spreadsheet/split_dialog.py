@@ -283,4 +283,6 @@ def text_to_columns(view) -> None:
         if isinstance(parts, str):
             return
         names = dialog.chosen_names(len(parts[0]))
+        if not view.own_names(names):
+            return
         model.split_column(col, parts, names, dialog.keep.isChecked())

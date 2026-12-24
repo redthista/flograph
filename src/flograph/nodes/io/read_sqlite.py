@@ -7,6 +7,11 @@ In table mode a blank table name fails with the list of tables in the
 database. Column types take one `column = dtype` per line; lines
 starting with # are ignored.
 
+**Parse dates** reads the columns you name in the flow's date order, the whole
+column one way. Whole numbers like 20261005 are the days they spell, and other
+numbers are seconds since 1970. A cell that is no date is left blank, and a
+date that can't be in that order stops the step.
+
 **Max rows** keeps the first N, for building a flow against a slice of
 something large. In table mode it becomes a `LIMIT` and the rest is never
 fetched; in query mode the SQL is yours, so the rows are trimmed after it
@@ -15,7 +20,7 @@ runs — put a `LIMIT` in the query itself to make the query cheaper too.
 NODE = {
     "label": "Read SQLite",
     "category": "IO",
-    "version": "1.0",
+    "version": "1.1",
     "inputs": [],
     "outputs": [("table", "dataframe")],
 }
@@ -38,29 +43,10 @@ PARAMS = [
 ]
 
 
-def _list(raw):
-    return [c.strip() for c in (raw or "").split(",") if c.strip()]
-
-
-def _mapping(text):
-    mapping = {}
-    for lineno, line in enumerate((text or "").splitlines(), 1):
-        line = line.strip()
-        if not line or line.startswith("#"):
-            continue
-        col, sep, dtype = line.partition("=")
-        col, dtype = col.strip(), dtype.strip()
-        if not sep or not col or not dtype:
-            raise ValueError(
-                f"column types line {lineno}: expected 'column = dtype', got {line!r}")
-        mapping[col] = dtype
-    return mapping
-
-
 def run(ctx):
     import sqlite3
 
-    import pandas as pd
+    from flograph import readers
 
     p = ctx.params
     path = p["path"]
@@ -89,17 +75,12 @@ def run(ctx):
             if not query:
                 raise ValueError("no SQL query given")
 
-        kwargs = {}
-        index_col = (p.get("index_col") or "").strip()
-        if index_col:
-            kwargs["index_col"] = index_col
-        parse_dates = _list(p.get("parse_dates"))
-        if parse_dates:
-            kwargs["parse_dates"] = parse_dates
-        dtypes = _mapping(p.get("dtypes"))
-        if dtypes:
-            kwargs["dtype"] = dtypes
-        table = pd.read_sql_query(query, conn, **kwargs)
+        cursor = conn.execute(query)
+        if cursor.description is None:
+            raise ValueError("this SQL gives no table back — start it with "
+                             "SELECT")
+        table = readers.from_rows(cursor.fetchall(),
+                                  [column[0] for column in cursor.description])
     if nrows and len(table) > nrows:
         # Query mode: the SQL is the user's, and wrapping somebody else's
         # statement in a subquery to bolt a LIMIT on breaks as soon as it is
@@ -107,5 +88,8 @@ def run(ctx):
         # your own LIMIT to make the query itself cheaper.
         table = table.head(nrows).copy()
         ctx.log(f"trimmed to the first {nrows} rows")
+    table = readers.set_types(ctx, table, readers.column_types(p.get("dtypes")))
+    table = readers.dates(ctx, table, p.get("parse_dates"), since_1970=True)
+    table = readers.set_index(ctx, table, p.get("index_col"))
     ctx.log(f"loaded {len(table)} rows x {len(table.columns)} columns")
     return table

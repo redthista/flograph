@@ -18,6 +18,9 @@ Documentation** or **F1**.
   setting does and which one wins.
 - **[[Nodes and the Library]]** — finding nodes, the standard library,
   optional-extra packages.
+- **[[Numbers Dates and Blanks|Numbers, Dates and Blanks]]** — numbers held
+  as text, the order of dates such as 03/04/2026, blank cells, and what an
+  amber triangle means.
 - **[[Writing a Node]]** — the full node contract: `NODE`, params, the `run`
   context, cards, where node files live.
 - **[[Node Cookbook]]** — complete nodes to copy, what `run` may return, and

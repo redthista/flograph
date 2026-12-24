@@ -14,6 +14,7 @@ flograph.engine.introspect).
 from __future__ import annotations
 
 import re
+from types import SimpleNamespace
 from typing import Any, Callable, Optional
 
 from PySide6.QtCore import QEvent, QPoint, QSettings, QSize, Qt, QTimer, Signal
@@ -29,13 +30,14 @@ from PySide6.QtWidgets import (
     QVBoxLayout, QWidget,
 )
 
-from flograph.core import Graph, ParamSpec, varlinks
+from flograph.core import Graph, ParamSpec, dates, headings, varlinks
 from flograph.core.params import controllers
 
 from . import var_completion
 from .colour_row import ColourRow
+from .flow_panel import FlowPanel
 from ..canvas.node_item import card_kind
-from ..controls import UNCAPPED_TEXT
+from ..controls import UNCAPPED_TEXT, follow_order
 from ..number_box import NumberBox
 from ..commands import SetDescriptionCommand, SetLabelCommand, SetParamCommand
 from flograph.ui import theme as _theme  # noqa: E402
@@ -199,11 +201,33 @@ def _mapping_key(line: str) -> str:
     are carried through every edit untouched. A line still being typed
     (`revenue = `, or just `revenue`) keys the same as a finished one, so
     the tick is right the moment it is made rather than once the value
-    arrives."""
+    arrives. A name in backticks is the name inside them, as Rename Columns
+    reads it."""
     stripped = line.strip()
     if not stripped or stripped.startswith("#"):
         return ""
+    if named := re.match(r"`([^`]+)`\s*(?:=|$)", stripped):
+        return named[1]
     return stripped.partition("=")[0].strip()
+
+
+def _mapping_column(line: str, columns: list[str]) -> str:
+    """The column of the table that a line is about, found the way a step
+    does, or the name as it is typed."""
+    key = _mapping_key(line)
+    try:
+        return key and headings.find(SimpleNamespace(columns=columns), key,
+                                     each=True)
+    except ValueError:
+        return key
+
+
+def _mapping_line(column: str) -> str:
+    """The start of a line for a column: in backticks where the = or the #
+    in its name would be read as the line's own."""
+    if "=" in column or column.lstrip().startswith("#"):
+        column = f"`{column}`"
+    return f"{column} = "
 
 
 class _ColumnTextEdit(QPlainTextEdit):
@@ -283,11 +307,30 @@ class _ColumnsMenu(QMenu):
         super().keyPressEvent(event)
 
 
+def named_columns(columns: list[str], setting: str) -> list[str]:
+    """The columns a comma list names, read as the step will read it. While
+    one of them is not in the table the step will stop: then each name by
+    itself, and the missing one as it is typed."""
+    table = SimpleNamespace(columns=columns)
+    try:
+        return headings.find_all(table, setting, each=True)
+    except ValueError:
+        found: dict[str, None] = {}
+        for name in headings.split(setting):
+            try:
+                name = headings.find(table, name, each=True)
+            except ValueError:
+                pass
+            found.setdefault(name)
+        return list(found)
+
+
 class ParamsPanel(QWidget):
     def __init__(self, graph: Graph, undo_stack: QUndoStack, parent=None,
-                 cache=None) -> None:
+                 cache=None, this_flow: bool = False) -> None:
         super().__init__(parent)
-        self._graph = graph
+        self._this_flow = this_flow     # what is set for the flow, with no
+        self._graph = graph             # node selected: the main window's
         self._undo_stack = undo_stack
         self._cache = cache  # engine's OutputCache; enables column pickers
         self._node_id: Optional[str] = None
@@ -349,6 +392,9 @@ class ParamsPanel(QWidget):
         self._placeholder.setContentsMargins(4, 8, 4, 0)
         _theme.set_qss(self._placeholder, "color: palette(mid);")
         layout.addWidget(self._placeholder, 0, Qt.AlignTop)
+        # under it, what is set for the whole flow. Made when it is first to
+        # be seen: a node's own window never shows it.
+        self.flow_panel: Optional[FlowPanel] = None
 
         self._locked_label = QLabel(
             "\N{LOCK} Locked — right-click the node and choose Unlock to edit.")
@@ -444,6 +490,7 @@ class ParamsPanel(QWidget):
         self._typing.timeout.connect(self.flush_pending)
 
         graph.events.param_changed.connect(self._on_param_changed)
+        follow_order(graph, self)
         graph.events.code_changed.connect(self._on_code_changed)
         graph.events.locked_changed.connect(self._on_locked_changed)
         graph.events.label_changed.connect(self._on_label_changed)
@@ -503,10 +550,19 @@ class ParamsPanel(QWidget):
             self._filter_bar.hide()
             self._no_match.hide()
             self._placeholder.show()
+            if self.flow_panel is None and self._this_flow:
+                self.flow_panel = FlowPanel(self._graph, self._undo_stack)
+                layout = self.layout()
+                layout.insertWidget(layout.indexOf(self._placeholder) + 1,
+                                    self.flow_panel, 1)
+            if self.flow_panel is not None:
+                self.flow_panel.show()
             self.tree.hide()
             return
         node = self._graph.node(self._node_id)
         self._placeholder.hide()
+        if self.flow_panel is not None:
+            self.flow_panel.hide()
         self._filter_bar.show()
         self.tree.show()
         self._apply_locked(node.locked)
@@ -1353,7 +1409,8 @@ class ParamsPanel(QWidget):
             action = menu.addAction("run upstream nodes to list columns")
             action.setEnabled(False)
             return
-        mapped = ({_mapping_key(line) for line in text.toPlainText().split("\n")}
+        mapped = ({_mapping_column(line, columns)
+                   for line in text.toPlainText().split("\n")}
                   if mode == "mapping" else set())
         for column in columns:
             action = menu.addAction(column)
@@ -1381,15 +1438,17 @@ class ParamsPanel(QWidget):
         the half you have to supply is the new name. Unticking takes the
         whole line away — the point of a tick is that it undoes itself."""
         body = text.toPlainText()
-        lines = body.split("\n")
-        kept = [line for line in lines if _mapping_key(line) != column]
+        lines, columns = body.split("\n"), self._upstream_columns()
+        kept = [line for line in lines
+                if _mapping_column(line, columns) != column]
         if len(kept) != len(lines):
             new = "\n".join(kept)
         else:
             # a trailing newline is where the user is about to type, not a
             # line to preserve — otherwise the gap grows with every tick
             head = body.rstrip("\n")
-            new = f"{head}\n{column} = " if head.strip() else f"{column} = "
+            line = _mapping_line(column)
+            new = f"{head}\n{line}" if head.strip() else line
         self._silently(text.setPlainText, new)
         self._commit(spec.name, new, merge=False)
         cursor = text.textCursor()
@@ -1496,6 +1555,12 @@ class ParamsPanel(QWidget):
             return
         self._commit(spec.name, new if accepted else original, merge=visit)
 
+    def date_order_changed(self) -> None:
+        """What a box says of a date depends on it (_attach_assist)."""
+        for text in self.findChildren(QPlainTextEdit):
+            if hasattr(text, "run_lint"):
+                text.run_lint()
+
     def _attach_assist(self, spec: ParamSpec, text: QPlainTextEdit) -> None:
         """The pop-out's help, in the box itself: completion of the box's
         own words and the columns coming in, and the lint's wavy underlines
@@ -1564,8 +1629,9 @@ class ParamsPanel(QWidget):
 
         def run_lint() -> None:
             try:
-                found = list(assist.lint(text.toPlainText(),
-                                         self._resident_sample(node_id)))
+                with dates.using(self._graph.date_order):
+                    found = list(assist.lint(text.toPlainText(),
+                                             self._resident_sample(node_id)))
             except Exception:   # a lint must never cost the user the box
                 found = []
             text.diagnostics = found
@@ -1654,7 +1720,7 @@ class ParamsPanel(QWidget):
         for column in columns:
             menu.addAction(column).triggered.connect(
                 lambda _checked=False, c=column: self._insert_column(
-                    editor, f"{c} = " if mapping else c, raw=mapping,
+                    editor, _mapping_line(c) if mapping else c, raw=mapping,
                     quote=quote))
 
     def _quote_for(self, spec: Optional[ParamSpec]):
@@ -1965,12 +2031,15 @@ class ParamsPanel(QWidget):
         show(value)
         return button, show
 
+    def _upstream_columns(self) -> list[str]:
+        from flograph.engine import upstream_columns
+        return (upstream_columns(self._graph, self._cache, self._node_id)
+                if self._cache is not None and self._node_id else [])
+
     def _fill_columns_menu(self, menu: QMenu, edit: QLineEdit,
                            spec: ParamSpec) -> None:
-        from flograph.engine import upstream_columns
         menu.clear()
-        columns = (upstream_columns(self._graph, self._cache, self._node_id)
-                   if self._cache is not None and self._node_id else [])
+        columns = self._upstream_columns()
         if not columns:
             action = menu.addAction("run upstream nodes to list columns")
             action.setEnabled(False)
@@ -1986,7 +2055,7 @@ class ParamsPanel(QWidget):
                     lambda _checked=False, cols=wanted:
                     self._set_columns(menu, edit, spec, cols))
             menu.addSeparator()
-        chosen = [c.strip() for c in edit.text().split(",") if c.strip()]
+        chosen = named_columns(columns, edit.text()) if spec.multi else []
         for column in columns:
             action = menu.addAction(column)
             action.setData(column)
@@ -2003,7 +2072,7 @@ class ParamsPanel(QWidget):
         """Select all / select none. The menu is still up, so its ticks have
         to be brought back in line with the value by hand — nothing is going
         to rebuild them until it is next opened."""
-        text = ", ".join(columns)
+        text = headings.join(columns)
         edit.setText(text)
         self._commit(spec.name, text, merge=False)
         wanted = set(columns)
@@ -2014,12 +2083,12 @@ class ParamsPanel(QWidget):
 
     def _pick_column(self, edit: QLineEdit, spec: ParamSpec, column: str) -> None:
         if spec.multi:
-            chosen = [c.strip() for c in edit.text().split(",") if c.strip()]
+            chosen = named_columns(self._upstream_columns(), edit.text())
             if column in chosen:
                 chosen.remove(column)
             else:
                 chosen.append(column)
-            text = ", ".join(chosen)
+            text = headings.join(chosen)
         else:
             text = column
         edit.setText(text)

@@ -8,18 +8,21 @@ a second time with a plain cell reader — no shared ranges, so no indexes —
 over deliberately awkward data, and expect the same value everywhere."""
 import random
 import time
+from datetime import date, timedelta
 
 import pytest
 
+from flograph.core import dates
 from flograph.core.sheet import SheetEvaluator, evaluate_sheet, parse_sheet
 from flograph.core.sheet.formula import (bind_column_refs, evaluate,
                                          parse_formula)
-from flograph.core.sheet.schema import set_extra_date_formats
-from flograph.core.sheet.values import FormulaError
+from flograph.core.sheet.values import FormulaError, WrongOrder
 
 KEYS = ["North", "north", "NORTH ", "South", "5", "5.0", "05", "", "TRUE",
         "2026-10-07", "7 Oct 2026", "07/10/2026", "N*", "So?th", "x~*y",
-        "x*y", "=North", "<>South", ">3", "<=2026-10-07", "0", "-0"]
+        "x*y", "=North", "<>South", ">3", "<=2026-10-07", "0", "-0",
+        "2026-10", "07-10-26", "1,000", "£1,000", "2026-10-07 09:30"]
+LONG = ["9007199254740993", "9007199254740992", "10/13/2026", "12-13-26"]
 NUMBERS = ["1", "2.5", "", "abc", "-3", "1e2", "TRUE", "0", "7"]
 
 FORMULAS = [
@@ -39,14 +42,24 @@ FORMULAS = [
     "=IFERROR(XLOOKUP([@Key], [Key], [Grp], \"-\", 0, -1), \"none\")",
     "=IFERROR(VLOOKUP([@Key], A1:C40, 3, FALSE), \"none\")",
     "=IFERROR(MATCH([@Num], [Num], 0), \"none\")",
+    "=IFERROR(MATCH([@Key], [Key], 1), \"none\")",
+    "=IFERROR(XLOOKUP([@Key], [Key], [Grp], \"-\", -1), \"none\")",
+    "=IFERROR(XLOOKUP([@Key], [Key], [Grp], \"-\", 1), \"none\")",
+    "=COUNTIF([Key], \"<=\"&[@Key])",
+    "=COUNTIF([Key], \">\"&[@Key])",
+    "=SUMIF([Key], \"<>\"&[@Key], [Num])",
+    "=SUMIF([Key], \"=\"&[@Key], [Num])",
+    "=MAX([Num])",
 ]
 
 
 def _sheet(n_rows=40, seed=7):
     rnd = random.Random(seed)
+    # a date the other way round stops most formulas, so only some have one
+    keys = KEYS + LONG[:2 if seed < 7 else 4]
     rows = []
     for i in range(n_rows):
-        rows.append([rnd.choice(KEYS), rnd.choice(NUMBERS),
+        rows.append([rnd.choice(keys), rnd.choice(NUMBERS),
                      rnd.choice(["a", "b", "c", "B"]),
                      FORMULAS[i % len(FORMULAS)]])
     columns = [{"name": "Key", "type": "text" if seed % 2 else "auto"},
@@ -63,7 +76,10 @@ def _plain(sheet, result, row, col):
     def get_cell(r, c):
         return result.values[r][c]
 
-    return evaluate(ast, get_cell, (sheet.n_rows, sheet.n_cols))
+    try:
+        return evaluate(ast, get_cell, (sheet.n_rows, sheet.n_cols))
+    except WrongOrder:
+        return FormulaError("#VALUE!")
 
 
 def _same(a, b):
@@ -72,9 +88,9 @@ def _same(a, b):
     return a == b
 
 
-@pytest.mark.parametrize("seed", [1, 2, 3, 4, 5, 6])
+@pytest.mark.parametrize("seed", range(1, 11))
 def test_shortcuts_agree_with_the_plain_scan(seed):
-    sheet = _sheet(seed=seed)
+    sheet = _sheet(48, seed)
     result = evaluate_sheet(sheet)
     for row in range(sheet.n_rows):
         fast = result.values[row][3]
@@ -82,18 +98,16 @@ def test_shortcuts_agree_with_the_plain_scan(seed):
         assert _same(fast, plain), (sheet.rows[row], fast, plain)
 
 
-def test_extra_date_formats_take_effect_at_once():
-    """Dates are remembered; changing the formats must forget them."""
+def test_another_date_order_takes_effect_at_once():
+    """Dates are remembered; the order they are read in is not one of the
+    things remembered with them."""
     sheet = parse_sheet({"version": 2, "columns": [{"name": "D"},
                                                    {"name": "Next"}],
-                         "rows": [["2026.10.07", "=[@D]+1"]]})
-    assert evaluate_sheet(sheet).values[0][1] != "2026-10-08"
-    try:
-        set_extra_date_formats(["%Y.%m.%d"])
-        assert evaluate_sheet(sheet).values[0][1] == "2026-10-08"
-    finally:
-        set_extra_date_formats([])
-    assert evaluate_sheet(sheet).values[0][1] != "2026-10-08"
+                         "rows": [["07/10/2026", "=[@D]+1"]]})
+    for order, after in (("day", "2026-10-08"), ("month", "2026-07-11"),
+                         ("day", "2026-10-08")):
+        with dates.using(order):
+            assert evaluate_sheet(sheet).values[0][1] == after
 
 
 def test_a_formula_inside_the_range_it_reads_is_a_cycle():
@@ -135,12 +149,34 @@ def test_a_big_sheet_with_a_conditional_column_is_quick():
     assert result.values[0][3] == north
 
 
+@pytest.mark.parametrize("key", [
+    "{0:%d/%m/%Y}", "{0:%Y-%m-%d}", "{0:%Y-%m-%d} 09:30", "{0:%d.%m.%y}",
+    "{1:,}", "No. {1}"])
+def test_every_kind_of_key_is_looked_up_once(key):
+    """One row's SUMIF or MATCH costs a look in an index, whatever the
+    column holds: 3,000 different dates took 16 s when each row went
+    through them all. The bound is loose, as above."""
+    first = date(2018, 1, 1)
+    rows = [[key.format(first + timedelta(i % 2_990), i % 2_990), "1",
+             "=SUMIF([Key], [@Key], [N])", "=MATCH([@Key], [Key], 0)"]
+            for i in range(3_000)]
+    sheet = parse_sheet({"version": 2, "columns": [
+        {"name": "Key"}, {"name": "N"}, {"name": "Total"},
+        {"name": "First"}], "rows": rows})
+    start = time.perf_counter()
+    result = evaluate_sheet(sheet)
+    assert time.perf_counter() - start < 4.0
+    assert result.values[2_999][2:] == [2, 10]
+    assert result.values[1_000][2:] == [1, 1_001]
+
+
 # ---------------------------------------------------------- incremental
 
 EDITS = ["", "1", "2.5", "abc", "North", "=A1+1", "=B2*2", "=SUM([A])",
          "=SUM(A1:B3)", "=C1", "=C2+C3", "=A1+", "=[@A]+[@B]",
          "=SUMIF([B], [@B], [A])", "=COUNTIF([D], \"x\")", "x", "=D1",
-         "=IF(A1>1, B1, C1)", "=A4", "TRUE", "2026-10-07", "=[@A]+7"]
+         "=IF(A1>1, B1, C1)", "=A4", "TRUE", "2026-10-07", "=[@A]+7",
+         "10/13/2026", "=IFERROR(A2+1, 0)", "=[@B]<\"2026-12-23\""]
 
 
 def _values_equal(a, b):
@@ -175,6 +211,7 @@ def test_incremental_matches_a_full_pass_after_every_edit(seed):
                     step, (r, c), sheet.rows, got.values[r][c],
                     want.values[r][c])
         assert set(got.errors) == set(want.errors), step
+        assert got.wrong_dates == want.wrong_dates, step
 
 
 def test_a_shape_change_falls_back_to_a_full_pass():

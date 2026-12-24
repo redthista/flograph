@@ -59,6 +59,7 @@ class TestHelpers:
     def test_the_picker_types_names_bare_where_they_can_be(self):
         assert as_typed("qty") == "qty"
         assert as_typed("unit price") == "unit price"
+        assert as_typed("a = b") == "`a = b`"
         assert as_typed("price ($)") == "price ($)"
         assert as_typed("price($)") == "`price($)`"
         assert as_typed("class") == "`class`"
@@ -176,7 +177,7 @@ class TestConditionalColumn:
         assert self._run(registry, df, 'code = "007" => bond\n=> -') \
             == ["bond", "-"]
         assert self._run(registry, df, "code = 007 => bond\n=> -") \
-            == ["bond", "bond"]
+            == ["bond", "-"]
 
     def test_columns_with_spaces_bare_or_backticked(self, registry):
         df = pd.DataFrame({"unit price": [1, 9], "Profit and Loss": [-1, 5]})

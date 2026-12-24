@@ -162,7 +162,7 @@ class TestChartPerValue:
             self.run_node(registry, table, y="revenue")
 
     def test_it_refuses_an_unknown_split_column(self, registry, table):
-        with pytest.raises(ValueError, match="no column 'nope'"):
+        with pytest.raises(ValueError, match="No column called 'nope'"):
             self.run_node(registry, table, split_by="nope")
 
     def test_numeric_columns_are_picked_when_y_is_blank(self, registry, table):
@@ -252,7 +252,7 @@ class TestChartPerValuePlotly:
             self.run_node(registry, table, y="revenue")
 
     def test_it_refuses_an_unknown_split_column(self, registry, table):
-        with pytest.raises(ValueError, match="no column 'nope'"):
+        with pytest.raises(ValueError, match="No column called 'nope'"):
             self.run_node(registry, table, split_by="nope")
 
     def test_it_refuses_an_unknown_y_column(self, registry, table):

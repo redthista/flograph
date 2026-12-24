@@ -12,6 +12,9 @@ Wire this period's number into **value** and the one to compare with into
 * `{change}` — the change as a percentage, without a sign
 * `{direction}` — the **Up** / **Down** / **Flat** word for which way it went
 
+Plain digits held as text are read. An amount with marks in it, £1,234.50 or
+12%, stops the step: put a **Convert Types** in front to make it a number.
+
 A change smaller than **Flat within** (0.01 = 1%) reads as flat. **text** is
 the sentence on its own — wire it into a Report card, a Notify message or a
 chart title.
@@ -19,7 +22,7 @@ chart title.
 NODE = {
     "label": "Plain-English Summary",
     "category": "Viz",
-    "version": "1.1",
+    "version": "1.2",
     "card": "webview",
     "inputs": [("value", "any", {"optional": True}),
                ("previous", "any", {"optional": True}),
@@ -74,9 +77,17 @@ def run(ctx, value=None, previous=None, style=None):
     from flograph.core.infographic import format_value
     from flograph.core.svgplot import escape
 
+    def number_in(port, given):
+        try:
+            return sc.to_float(given)
+        except ValueError as exc:
+            if getattr(exc, "fix", None):   # which of the two inputs
+                exc.fix["port"] = port
+            raise
+
     p = ctx.params
-    now = sc.to_float(value) if value is not None else None
-    before = sc.to_float(previous) if previous is not None else None
+    now = number_in("value", value) if value is not None else None
+    before = number_in("previous", previous) if previous is not None else None
     template = str(p["template"])
     spec = str(p["value_format"])
 

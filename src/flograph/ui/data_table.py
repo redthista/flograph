@@ -30,7 +30,7 @@ from PySide6.QtGui import (
     QFont, QFontMetrics, QGuiApplication, QKeySequence, QPainter,
 )
 from PySide6.QtWidgets import (
-    QHeaderView, QMenu, QMessageBox, QStyle, QStyleOptionHeader,
+    QHeaderView, QLabel, QMenu, QMessageBox, QStyle, QStyleOptionHeader,
     QStyleOptionViewItem, QTableView, QToolTip,
 )
 
@@ -89,6 +89,8 @@ ROW_PADDING = 5
 #: How long a selection has to sit still before it is committed as a pick.
 #: Long enough that Ctrl+clicking three cells is one re-run, not three.
 PICK_SETTLE_MS = 200
+#: How long the rows may wait for a sort before the table says so.
+SORT_SAID_AFTER_MS = 200
 
 
 class _TextSizeNotifier(QObject):
@@ -462,6 +464,20 @@ class DataTableView(QTableView):
         self._sort_cycler = HeaderSortCycler(self.horizontalHeader())
         self._sort_cycler.sortRequested.connect(self._sort_requested)
 
+        # On the view, not its viewport, which scrolls its children along
+        from . import theme
+        note = self._sort_note = QLabel("Putting the rows in order…", self)
+        theme.set_qss(note, f"background: {theme.dark_hex('NODE_HEADER')};"
+                            f" color: {theme.dark_hex('NODE_TEXT')};"
+                            f" border-radius: 9px; padding: 3px 9px;")
+        note.setAttribute(Qt.WA_TransparentForMouseEvents)
+        note.hide()
+        self._fit_once_sorted = False      # the model's own first order
+        self._sort_note_timer = QTimer(self)
+        self._sort_note_timer.setSingleShot(True)
+        self._sort_note_timer.setInterval(SORT_SAID_AFTER_MS)
+        self._sort_note_timer.timeout.connect(self._say_it_sorts)
+
         # Click to filter. Off until a Show Table's card turns it on, so the
         # inspector's and every other data table keep a plain selection.
         self._pick_mode = "nothing"
@@ -561,6 +577,32 @@ class DataTableView(QTableView):
                    else (Qt.AscendingOrder if mode == "asc"
                          else Qt.DescendingOrder))
 
+    def _sorting_changed(self) -> None:
+        """The rows of a big table wait for their order, or have it now."""
+        is_sorting = getattr(self.model(), "is_sorting", None)
+        if is_sorting is not None and is_sorting():
+            if self._sort_note.isHidden() \
+                    and not self._sort_note_timer.isActive():
+                self._sort_note_timer.start()
+            return
+        self._sort_note_timer.stop()
+        self._sort_note.hide()
+        if self._fit_once_sorted:
+            self._fit_once_sorted = False
+            self.fit_columns_to_data()
+
+    def _say_it_sorts(self) -> None:
+        self._sort_note.show()
+        self._sort_note.raise_()
+        self._place_sort_note()
+
+    def _place_sort_note(self) -> None:
+        """In the middle, just above the foot of the rows."""
+        note, rows = self._sort_note, self.viewport().geometry()
+        note.resize(note.sizeHint().boundedTo(rows.size()))
+        note.move(rows.center().x() - note.width() // 2,
+                  max(rows.top(), rows.bottom() - note.height() - 8))
+
     # ----------------------------------------------------- column widths
 
     def setModel(self, model) -> None:
@@ -596,6 +638,11 @@ class DataTableView(QTableView):
                 lambda _p, first, last: self.fit_columns_to_data(
                     range(first, last + 1)))
             self._show_picks()
+        sorting = getattr(model, "sortingChanged", None)
+        if sorting is not None:
+            sorting.connect(self._sorting_changed)
+        self._fit_once_sorted = sorting is not None and model.is_sorting()
+        self._sorting_changed()
 
     def _apply_wrapping(self, model) -> None:
         """A `wrap` rule lets a row grow to fit its text.
@@ -661,6 +708,8 @@ class DataTableView(QTableView):
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
+        if not self._sort_note.isHidden():
+            self._place_sort_note()
         # a wider view is wider columns only if they stretch; either way a
         # taller one shows rows nobody measured yet
         self._size_rows_in_view()

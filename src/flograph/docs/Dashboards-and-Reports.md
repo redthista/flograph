@@ -39,7 +39,9 @@ you are looking into is two copies of flograph open at once.
 Click **+** on the page bar to add a dashboard page. Drag nodes onto it and
 each becomes a **tile** — the same widget as the canvas card, resizable and
 arrangeable, showing STALE when its node is out of date (a Table only when a
-wire feeds it: what you typed yourself can't be). Tiles maximise to
+wire feeds it: what you typed yourself can't be), and STOPPED in red when the
+node stopped with an error. A tile with nothing to show names the step that
+stopped; the Model tab has the rest. Tiles maximise to
 fullscreen; pages can be renamed, recoloured, reordered by dragging, and
 duplicated.
 
@@ -83,7 +85,7 @@ own face and take no format.
 
 A tile with no title bar still moves while the page is being arranged: a
 grip appears along its top under the pointer, beside its maximize button,
-and STALE shows in that corner. A frameless tile shows a faint dashed
+and STALE or STOPPED shows in that corner. A frameless tile shows a faint dashed
 edge only while the pointer is over it, so it can still be found without
 the page being covered in boxes, and locking the page puts the Format pane
 and its arrow away with the rest of the arranging tools. Every change is one
@@ -255,6 +257,10 @@ everything under it. Where some rows have a value at a level and others do
 not, the empty ones become their own **(blank)** branch you can tick on its
 own, rather than disappearing into their parent.
 
+If you take a column out of **Column(s)**, a tick made deeper down keeps
+everything under the level that is left, and an amber triangle says so. Tick
+again to put it right.
+
 A slicer on a page can also drop what it does not need: **Show search box**
 and **Show All / None** take either row away, and turning off both leaves
 just the values. **Accent colour** gives one slicer its own colour for
@@ -279,7 +285,13 @@ Leave columns out with **Exclude columns**, make a checklist pick one value
 with **Single-select columns**, and set **Update mode** to *apply* if you
 would rather make several changes and then press **Apply** than re-run on
 each. What the page has picked shows in its **Filters** box, and clearing
-that box clears every filter.
+that box clears every filter. The *contains* box looks for the text as you type
+it, so `.` and `?` are ordinary characters. A column with dates that can't be in
+the [[Numbers Dates and Blanks#The date order of a flow|flow's date order]]
+shows a message in place of its control. If the column of a saved filter is
+gone, or holds something else now, the filter isn't used: every row passes it,
+and an amber triangle says so. Choose again on the page, which drops the old
+filter.
 
 A visual can be the filter too. Set a **Show Plotly** or a **Show Table** to
 **On click ▸ select one** (or *select many*) and clicking it filters what it
@@ -290,7 +302,10 @@ header click still sorts. Set the table's **Select** to *row* and a click
 takes the whole row instead; with *select many*, a drag down the table
 picks every row it covered. Wire the table's **filtered** output onwards, not
 **table**, which stays whole so there is always every row to pick from.
-Click the pick again, or press Esc, to let everything back through.
+Click the pick again, or press Esc, to let everything back through. If what
+you clicked on a **Waffle**, **Tile Map**, **Slope Chart** or **Bump Chart**
+is no longer in the picture, every row goes through as well, and an amber
+triangle says so.
 
 The result is a dashboard you hand to someone who never opens the model: they
 turn the knobs, the charts answer. Controls often read a
@@ -315,6 +330,8 @@ Revenue came to ![[Total Revenue]] across ![[Region Count]] regions.
 string — resolved by node label; `![[Label|port]]` picks a specific output
 port. Scalars render inline mid-sentence, charts and tables as blocks. Embeds
 update when the flow re-runs and warn visibly when a name does not resolve.
+A **Card** with nothing to work out, such as the largest of no rows, says
+**No value**, here as on its page and on the canvas.
 
 **An out-of-date figure says so.** When newer data was asked for and hasn't
 come, because a node failed or has yet to run, the report goes on showing the

@@ -55,11 +55,19 @@ smaller, or in two columns, would be absurd.
 "Max charts" is a guard, not a preference: splitting on a high-cardinality
 column by accident would otherwise build thousands of figures and hang the
 run. It logs when it trims.
+
+The charts come in the order of the values: by number and by date, also when
+those are held as text. Rows with nothing in the Split by column are on no
+chart, and the step says how many.
+
+Amounts held as text are drawn as the numbers they are when they are plain
+digits. A cell like 1,234.50 or £5 stops the step, which then offers to put
+a Convert Types step in front.
 """
 NODE = {
     "label": "Chart per Value",
     "category": "Viz",
-    "version": "1.0",
+    "version": "1.1",
     "card": "figure",
     # matplotlib is not thread-safe, so this node runs on its own rather than
     # beside whatever else the flow could otherwise overlap it with.
@@ -159,25 +167,40 @@ def run(ctx, table):
 
     from matplotlib.figure import Figure   # OO API only — never pyplot
 
+    from flograph.core.amounts import amounts
+    from flograph.core.chart_rules import (headed, measured, number_columns,
+                                           placed, value_order)
     from flograph.core.chart_scale import as_bound, data_extent, y_limits
 
-    split_by = (ctx.params.get("split_by") or "").strip()
-    if not split_by:
+    if not (ctx.params.get("split_by") or "").strip():
         raise ValueError("set 'Split by' to the column to make one chart per")
-    if split_by not in table.columns:
-        raise ValueError(f"no column {split_by!r} in the input")
-
-    x = (ctx.params.get("x") or "").strip()
-    y = [c.strip() for c in (ctx.params.get("y") or "").split(",") if c.strip()]
-    if not y:
-        y = [c for c in table.select_dtypes("number").columns if c != split_by]
-    if not y:
+    table, named = headed(table, {
+        "split_by": (ctx.params["split_by"], False),
+        "x": (ctx.params.get("x"), False), "y": (ctx.params.get("y"), True),
+    }, ctx)
+    (split_by,), x = named["split_by"], (named["x"] or [""])[0]
+    y = named["y"] or number_columns(table, [split_by], ctx)
+    if not y and len(table):
         raise ValueError("no numeric columns to plot")
 
     kind = ctx.params.get("kind", "line")
+    by = table[split_by]            # as it came: X may be the same column
+    # The bars stand in the order of the rows, so theirs stay as written.
+    table = measured(table, {"y": y, "x": "" if kind in ("bar", "hist")
+                             else x, "orientation": "v"},
+                     "line" if kind == "hist" else kind, ctx)
+    if kind not in ("bar", "hist"):
+        table = placed(table, x, ctx)
     barmode = ctx.params.get("barmode", "group")
     limit = int(ctx.params.get("max_charts", 40))
-    groups = list(table.groupby(split_by, sort=True, observed=True))
+    blank = int(by.isna().sum())
+    if blank:
+        ctx.lost(f"{blank:,} of {len(table):,} rows are on no chart, because "
+                 f"{split_by!r} is blank there. Fill it in with Missing "
+                 f"Values to give them one.")
+    groups = list(table.groupby(by, sort=True, observed=True))
+    groups = [groups[at] for at in value_order([v for v, _ in groups],
+                                               split_by)]
     if len(groups) > limit:
         ctx.log(f"{len(groups)} values in {split_by!r} — charting the first "
                 f"{limit}. Raise 'Max charts' or filter upstream.")
@@ -192,6 +215,9 @@ def run(ctx, table):
     # bounds it, and that is the only way to make counts comparable
     scalable = kind != "hist"
     shared = bool(ctx.params.get("shared_scale", True)) and scalable
+    if stacked or scalable and (shared or pinned):
+        for column in y:        # words have no scale to share, nor a height
+            amounts(table[column], column, "chart")
 
     # one scale across every chart, so the panels can be compared by eye —
     # which is usually the entire reason for splitting a chart up
@@ -233,4 +259,10 @@ def run(ctx, table):
         figures.append(figure)
 
     ctx.log(f"{len(figures)} chart(s), one per value of {split_by!r}")
+    if not figures:
+        figure = Figure(figsize=(7, 3.2), layout="tight")
+        axes = figure.add_subplot()
+        axes.text(0.5, 0.5, "No rows to draw", ha="center", va="center",
+                  transform=axes.transAxes)
+        figures = [figure]
     return {"figures": figures}

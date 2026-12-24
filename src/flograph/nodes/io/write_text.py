@@ -17,7 +17,7 @@ failing, which is what you want when the path has a dated folder in it.
 NODE = {
     "label": "Write Text",
     "category": "IO",
-    "version": "1.0",
+    "version": "1.1",
     "inputs": [("text", "any")],
     "outputs": [("text", "string")],
 }
@@ -38,6 +38,8 @@ PARAMS = [
 def run(ctx, text):
     import os
 
+    from flograph.core.turns import alone_with
+
     p = ctx.params
     path = p["path"]
     if not path:
@@ -55,12 +57,13 @@ def run(ctx, text):
     if p.get("create_dirs"):
         parent = os.path.dirname(os.path.abspath(path))
         os.makedirs(parent, exist_ok=True)
-    appending = (p.get("mode", "overwrite") == "append"
-                 and os.path.exists(path) and os.path.getsize(path) > 0)
     encoding = (p.get("encoding") or "").strip() or "utf-8"
-    with open(path, "a" if appending else "w", encoding=encoding,
-              newline="") as handle:
-        handle.write(body)
+    with alone_with(path, ctx):
+        appending = (p.get("mode", "overwrite") == "append"
+                     and os.path.exists(path) and os.path.getsize(path) > 0)
+        with open(path, "a" if appending else "w", encoding=encoding,
+                  newline="") as handle:
+            handle.write(body)
 
     verb = "appended" if appending else "wrote"
     size = len(body.encode(encoding, errors="replace"))

@@ -16,7 +16,7 @@ nothing.
 NODE = {
     "label": "Checklist",
     "category": "Input",
-    "version": "1.0",
+    "version": "1.1",
     "card": "control",
     "control": "list",
     "inputs": [("options", "any", {"optional": True})],
@@ -43,10 +43,14 @@ PARAMS = [
 
 
 def run(ctx, options=None):
-    from flograph.core.controls import (lines_to_values, multi_values,
-                                        values_from_source)
+    from flograph.core.controls import (as_offered, lines_to_values,
+                                        multi_values, values_from_source)
 
     available = values_from_source(options, ctx.params.get("column", "")) \
         if options is not None else lines_to_values(ctx.params.get("items"))
-    return {"value": multi_values(ctx.params.get("value"), available,
-                                  ctx.params.get("none_means", "all"))}
+    picked = multi_values(ctx.params.get("value"), available,
+                          ctx.params.get("none_means", "all"))
+    # as the card shows them: 2026 for a tick that was saved as 2026.0
+    offered = set(available)
+    return {"value": list(dict.fromkeys(
+        as_offered(pick, offered) for pick in picked))}

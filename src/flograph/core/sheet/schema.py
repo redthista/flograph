@@ -21,70 +21,74 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Optional
 
+from .. import dates
+from .values import (format_value, is_code, is_label, read_number,
+                     wrong_order)
+
 COLUMN_TYPES = ("auto", "text", "number", "integer", "date", "bool")
 
-_DATE_FORMATS = ("%Y-%m-%d", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%d %H:%M",
-                 "%Y-%m-%d %H:%M:%S", "%d/%m/%Y", "%m/%d/%Y", "%d.%m.%Y",
-                 "%Y/%m/%d", "%d-%m-%Y", "%d/%m/%y", "%m/%d/%y",
-                 "%d %b %Y", "%d %B %Y", "%b %d %Y", "%B %d %Y",
-                 "%b %d, %Y", "%B %d, %Y",
-                 "%d-%b-%y", "%d-%b-%Y", "%d-%B-%y", "%d-%B-%Y")
-
-# user-supplied strptime patterns (Settings > Table Node), tried first so
-# they win over the built-ins for ambiguous input
+# This PC's own ways of writing a date (Settings > Table Node), as strptime
+# patterns: for what is typed or pasted here, and stored as ISO there and
+# then. Never for reading what is stored, or the same flow would work out
+# differently on the next PC.
 _extra_date_formats: tuple[str, ...] = ()
-
 
 def set_extra_date_formats(formats) -> None:
     global _extra_date_formats
     _extra_date_formats = tuple(
         str(f).strip() for f in formats if str(f).strip())
-    # what reads as a date has changed: forget what was worked out
-    _date_cache.clear()
-    from .values import clear_date_cache
-    clear_date_cache()
-
-
-# text -> its ISO date (or None). Reading a date tries up to two dozen
-# strptime patterns, and a big sheet asks about the same few texts over
-# and over, every recalculation. Cleared when the formats change.
-_date_cache: dict = {}
-_DATE_CACHE_MAX = 50_000
 
 
 def extra_date_formats() -> tuple[str, ...]:
     return _extra_date_formats
 
 
-def normalize_date(text) -> Optional[str]:
-    """Recognised date text normalized to ISO (YYYY-MM-DD, keeping a time
-    part when present), or None when it isn't a date we can read.
-    Custom formats are tried before the built-ins; day-first formats win
-    over month-first for ambiguous dates."""
-    text = ("" if text is None else str(text)).strip()
-    if not text:
+def _iso(moment: "Optional[datetime]") -> Optional[str]:
+    """YYYY-MM-DD, with the time behind it where there is one."""
+    if moment is None:
         return None
-    try:
-        return _date_cache[text]
-    except KeyError:
-        pass
-    result = _normalize_date(text)
-    if len(_date_cache) >= _DATE_CACHE_MAX:
-        _date_cache.clear()
-    _date_cache[text] = result
-    return result
+    if moment.hour or moment.minute or moment.second:
+        return moment.replace(tzinfo=None).isoformat(" ", "seconds")
+    return moment.date().isoformat()
 
 
-def _normalize_date(text: str) -> Optional[str]:
-    for fmt in (*_extra_date_formats, *_DATE_FORMATS):
+def date_cell(text) -> Optional[str]:
+    """What a cell of a Date column holds, in ISO, or None when it isn't a
+    date: read as the node reads the column (core/dates.py), in the order
+    this thread reads dates in."""
+    return _iso(dates.moment(text))
+
+
+def normalize_date(text) -> Optional[str]:
+    """`date_cell`, for text in any column. A label (values.is_label) is none
+    there: after 2026-04 comes the next month, after 1.10.12 comes 1.10.13."""
+    if isinstance(text, str) and is_label(text):
+        return None
+    return date_cell(text)
+
+
+def day_cell(text: str, col_type: str) -> str:
+    """A cell's text, or the day it is if only a Date column reads one in it:
+    12-05-26 and 20260403 are a code and a number anywhere else."""
+    if col_type == "date" and (is_code(word := text.strip())
+                               or word.isdigit()):
+        return date_cell(word) or text
+    return text
+
+
+def typed_date(text: str, copied: bool = False) -> str:
+    """What to store when `text` is typed or pasted into a Date column. One
+    of this PC's own formats becomes ISO at once, unless it is a cell
+    `copied` within flograph, which already means what the grid reads in it.
+    So does 20260403, which a formula would take for a number. Anything else
+    stays as typed, and is read in the flow's order."""
+    word = text.strip()
+    for pattern in () if copied else _extra_date_formats:
         try:
-            parsed = datetime.strptime(text, fmt)
+            return _iso(datetime.strptime(word, pattern))
         except ValueError:
             continue
-        if parsed.hour or parsed.minute or parsed.second:
-            return parsed.strftime("%Y-%m-%d %H:%M:%S")
-        return parsed.strftime("%Y-%m-%d")
-    return None
+    return (date_cell(word) or text) if word.isdigit() else text
 
 
 _TRUEISH = {"true", "1", "yes", "y", "t"}
@@ -97,8 +101,8 @@ def _finite_float(text: str) -> float:
     A non-finite sort key breaks ``list.sort``'s total ordering and scrambles
     the whole column, so those cells are treated like any other non-number.
     """
-    value = float(text)  # raises ValueError on non-numeric text
-    if not math.isfinite(value):
+    value = read_number(text)
+    if value is None or not math.isfinite(value):
         raise ValueError(text)
     return value
 
@@ -126,7 +130,7 @@ def _sort_key(text: str, col_type: str) -> tuple[bool, int, float, str]:
             return (True, 0, 0.0, "")
         return (False, 0, 0.0, "")
     if col_type == "date":
-        iso = normalize_date(text)
+        iso = date_cell(text)
         return (True, 0, 0.0, iso) if iso else (False, 0, 0.0, "")
     if col_type == "text":
         return (True, 0, 0.0, text.casefold())
@@ -140,6 +144,12 @@ def _sort_key(text: str, col_type: str) -> tuple[bool, int, float, str]:
     if iso:
         return (True, 1, 0.0, iso)
     return (True, 2, 0.0, text.casefold())
+
+
+def _any_formula(texts: list) -> bool:
+    """Has a column of cells a formula? Asked of whole columns at a sort, so
+    not cell by cell."""
+    return "\0=" in "\0" + "\0".join(texts)
 
 
 def is_formula(text) -> bool:
@@ -223,6 +233,24 @@ class Sheet:
     # a formula can say =SUM(Sales). Unlike the look of the sheet, a name
     # changes what formulas work out.
     names: dict = field(default_factory=dict)
+    # The columns that came in from the node's input when this sheet was
+    # last edited, which tells them from the user's own ones: the input may
+    # have others by now (engine.merge_linked_sheet). Empty for one that was
+    # edited without an input, and None where it isn't known.
+    wired: Optional[list] = None
+    # Whether it was edited after the wire was cut: all of it is the user's.
+    unplugged: bool = False
+    # The sheet as the user left it, if the wire was cut with nothing typed
+    # since the input got other columns or rows (engine.cut_off).
+    before: Optional["Sheet"] = None
+    # Found by the merge with the input, never saved. {a column that the input
+    # has no more: the user's one whose formulas read it}: such a column stays,
+    # with #REF! in its cells, and the node stops. And {a column that formulas
+    # read: the one of another name that the input now has in its place}. And
+    # columns of an earlier input that stayed as the user's own.
+    gone: dict = field(default_factory=dict)
+    instead: dict = field(default_factory=dict)
+    kept: list = field(default_factory=list)
     # The helper tables wired into the node, for the Dropdown List dialog:
     # [{"input": "in2", "label": "Regions", "columns": [...]}]. Runtime
     # only — filled in when a grid is shown, never saved.
@@ -298,9 +326,25 @@ class Sheet:
         else:
             self.styles.pop((row, col), None)
 
+    def _rows_moved(self, before: list) -> None:
+        """After the row lists were reordered (a sort, a move): formulas go
+        on reading what they read (formula.follow_rows), and the notes go
+        along — rows are the same list objects."""
+        from .formula import follow_rows
+        came = None
+        for c in range(self.n_cols):
+            texts = [row[c] for row in before]
+            if not _any_formula(texts):
+                continue
+            if came is None:
+                was = {id(row): i for i, row in enumerate(before)}
+                came = [was[id(row)] for row in self.rows]
+            for row, text in zip(self.rows, follow_rows(texts, came)):
+                row[c] = text
+        self._notes_follow_rows(before)
+
     def _notes_follow_rows(self, before: list) -> None:
-        """After the row lists were reordered (a sort, a move), send each
-        note to wherever its row went — rows are the same list objects."""
+        """Send each note to wherever its row went."""
         if not (self.notes or self.styles or self.hidden_rows
                 or self.row_heights):
             return
@@ -384,8 +428,9 @@ class Sheet:
 
     def move_rows(self, indices, to: int) -> None:
         """Move rows as a block (in their order) so they start at ``to`` in
-        the sheet that results. Formulas keep their addresses, like a sort:
-        moving data is not inserting and deleting it."""
+        the sheet that results. A formula's references to its own row go
+        along, as in a sort; others keep their addresses: moving data is not
+        inserting and deleting it."""
         picked = sorted({i for i in indices if 0 <= i < self.n_rows})
         if not picked:
             return
@@ -395,23 +440,47 @@ class Sheet:
         to = max(0, min(to, len(rest)))
         before = self.rows
         self.rows = rest[:to] + block + rest[to:]
-        self._notes_follow_rows(before)
+        self._rows_moved(before)
 
-    def move_columns(self, indices, to: int) -> None:
+    def move_columns(self, indices, to: int, first=()) -> tuple[list, str]:
         """Move columns as a block to start at ``to`` — header, type, width
-        and cells together. Column-name references follow by themselves."""
+        and cells together, and the references to them in the formulas and
+        the names (formula.follow_columns). The columns named in `first`
+        come from the table's input: they stay in front in that order, where
+        the next run puts them back (engine.merge_linked_sheet).
+
+        Gives where the columns are now, and which formula or name has
+        something else to read ("E2", "Sales"), or ""."""
         picked = sorted({i for i in indices if 0 <= i < self.n_cols})
-        if not picked:
-            return
+        names = self.column_names()
+        ahead = [names.index(name) for name in dict.fromkeys(first)
+                 if name in names]
         chosen = set(picked)
         keep = [i for i in range(self.n_cols) if i not in chosen]
         to = max(0, min(to, len(keep)))
-        order = keep[:to] + picked + keep[to:]
+        order = ahead + [i for i in keep[:to] + picked + keep[to:]
+                         if i not in ahead]
+        now = {old: new for new, old in enumerate(order)}
+        landed = sorted(now[i] for i in picked)
+        if not picked or order == sorted(order):
+            return landed, ""
         self.columns = [self.columns[i] for i in order]
         self.rows = [[row[i] for i in order] for row in self.rows]
-        new_col = {old: new for new, old in enumerate(order)}
-        self._remap_notes(lambda r, c: (r, new_col[c]) if c in new_col
+        self._remap_notes(lambda r, c: (r, now[c]) if c in now
                           else None, rows_move=False)
+        from .formula import cell_name, follow_columns
+        from .names import columns_of
+        check, cells = "", columns_of(self.names)
+        for r, row in enumerate(self.rows):
+            for c, text in enumerate(row):
+                if is_formula(text):
+                    row[c], other = follow_columns(text, now, chosen, cells)
+                    check = check or (cell_name(r, c) if other else "")
+        for name, target in self.names.items():
+            moved, other = follow_columns("=" + target, now, chosen)
+            self.names[name] = moved[1:]
+            check = check or (name if other else "")
+        return landed, check
 
     def rename_column(self, index: int, name: str) -> None:
         self.columns[index].name = str(name)
@@ -439,12 +508,15 @@ class Sheet:
         if not (self.notes or self.styles or self.hidden_rows
                 or self.row_heights):
             return
+
+        def typed(row: list) -> tuple:      # =B2*C2 is =B5*C5 further down
+            return tuple("=" if is_formula(text) else text for text in row)
         waiting: dict[tuple, list[int]] = {}
         for j, row in enumerate(self.rows):
-            waiting.setdefault(tuple(row), []).append(j)
+            waiting.setdefault(typed(row), []).append(j)
         new_of = {}
         for i, row in enumerate(old):
-            spots = waiting.get(tuple(row))
+            spots = waiting.get(typed(row))
             if spots:
                 new_of[i] = spots.pop(0)
         self._remap_notes(lambda r, c: (new_of[r], c) if r in new_of
@@ -459,36 +531,37 @@ class Sheet:
         (numbers, then dates, then text). Blank and unparseable cells sort
         last in either direction.
 
-        Formula references are NOT rewritten — like a plain Excel sort,
-        formulas keep pointing at the same cell addresses.
+        A row's formulas go on reading their own row; other references, and
+        "$" ones, keep their addresses (formula.follow_rows).
         """
-        if not 0 <= col < self.n_cols:
-            return
+        self.sort_levels([(col, ascending, False)])
+
+    def _sort(self, col: int, ascending: bool, shown: dict) -> None:
         col_type = self.columns[col].type
 
         def key(row: list[str]):
-            present, rank, number, text = _sort_key(row[col].strip(), col_type)
+            present, rank, number, text = _sort_key(
+                shown.get(id(row), row[col]).strip(), col_type)
             # `present != ascending` keeps blanks/unparseable at the bottom
             # whichever way round the list gets reversed.
             return (present != ascending, rank, number, text)
 
-        before = list(self.rows)
         self.rows.sort(key=key, reverse=not ascending)
-        self._notes_follow_rows(before)
 
     def sort_by_list(self, col: int, ascending: bool = True) -> None:
         """Reorder rows by where each value sits in the column's dropdown
         list (Excel's custom-list sort): North, South, East, West rather
         than alphabetical. Values not on the list follow the listed ones,
         then blanks — in either direction."""
-        if not 0 <= col < self.n_cols:
-            return
+        self.sort_levels([(col, ascending, True)])
+
+    def _sort_by_list(self, col: int, ascending: bool, shown: dict) -> None:
         order: dict[str, int] = {}
         for i, choice in enumerate(self.columns[col].choices):
             order.setdefault(choice.casefold(), i)
 
         def key(row: list[str]):
-            text = row[col].strip()
+            text = shown.get(id(row), row[col]).strip()
             if text == "":
                 return (2, 0, "")
             place = order.get(text.casefold())
@@ -496,11 +569,9 @@ class Sheet:
                 return (1, 0, text.casefold())
             return (0, place if ascending else -place, "")
 
-        before = list(self.rows)
         self.rows.sort(key=key)
-        self._notes_follow_rows(before)
 
-    def sort_levels(self, levels) -> None:
+    def sort_levels(self, levels, values=None) -> None:
         """Sort by several columns at once — Excel's Sort dialog.
 
         ``levels`` is ``[(col, ascending, by_list), ...]``, the most
@@ -508,16 +579,24 @@ class Sheet:
         on it by the second, and so on. Python's sort is stable, so sorting
         by the last level first and the first level last gives exactly
         that. ``by_list`` sorts by the column's dropdown order (see
-        :meth:`sort_by_list`) when it has one.
+        :meth:`sort_by_list`) when it has one. ``values`` are the computed
+        rows: a formula sorts by its answer, as the grid shows it.
         """
         valid = [(int(col), bool(asc), bool(by_list))
                  for col, asc, by_list in levels
                  if 0 <= int(col) < self.n_cols]
+        before = list(self.rows)
         for col, ascending, by_list in reversed(valid):
+            shown = {}
+            if values and _any_formula([row[col] for row in before]):
+                shown = {id(row): format_value(line[col])
+                         for row, line in zip(before, values)
+                         if is_formula(row[col])}
             if by_list and self.columns[col].choices:
-                self.sort_by_list(col, ascending)
+                self._sort_by_list(col, ascending, shown)
             else:
-                self.sort_by(col, ascending)
+                self._sort(col, ascending, shown)
+        self._rows_moved(before)
 
     def copy(self) -> "Sheet":
         return Sheet(
@@ -539,6 +618,10 @@ class Sheet:
             hidden_rows=set(self.hidden_rows),
             row_heights=dict(self.row_heights),
             names=dict(self.names),
+            wired=None if self.wired is None else list(self.wired),
+            unplugged=self.unplugged, gone=dict(self.gone),
+            instead=dict(self.instead), kept=list(self.kept),
+            before=self.before.copy() if self.before else None,
             helpers=[dict(h) for h in self.helpers],
         )
 
@@ -657,6 +740,11 @@ def parse_sheet(raw) -> Sheet:
             if text:
                 notes[(entry[0], entry[1])] = text
 
+    wired = parsed.get("wired")
+    wired = [str(name) for name in wired] if isinstance(wired, list) else None
+    before = parsed.get("before")
+    before = parse_sheet(before) if isinstance(before, dict) else None
+
     from .cellfmt import clean as clean_format
     styles = {}
     styles_raw = parsed.get("styles")
@@ -680,7 +768,8 @@ def parse_sheet(raw) -> Sheet:
                                                 len(rows)),
                  row_heights=_parse_row_heights(parsed.get("row_heights"),
                                                 len(rows)),
-                 names=_parse_names(parsed.get("names")))
+                 names=_parse_names(parsed.get("names")), wired=wired,
+                 unplugged=parsed.get("unplugged") is True, before=before)
 
 
 def sheet_to_dict(sheet: Sheet) -> dict:
@@ -725,6 +814,12 @@ def sheet_to_dict(sheet: Sheet) -> dict:
     if sheet.names:
         out["names"] = dict(sorted(sheet.names.items(),
                                    key=lambda kv: kv[0].casefold()))
+    if sheet.wired is not None:
+        out["wired"] = list(sheet.wired)
+    if sheet.unplugged:
+        out["unplugged"] = True
+    if sheet.before:
+        out["before"] = sheet_to_dict(sheet.before)
     if sheet.row_heights:
         out["row_heights"] = [[r, int(h)] for r, h in
                               sorted(sheet.row_heights.items())]
@@ -739,9 +834,20 @@ def sheet_to_json(sheet: Sheet) -> str:
     return json.dumps(sheet_to_dict(sheet))
 
 
+_TRUTHS = {"true": True, "yes": True, "1": True, "1.0": True,
+           "false": False, "no": False, "0": False, "0.0": False}
+
+
+def truth(text) -> Optional[bool]:
+    """What a cell of a TRUE/FALSE column says, or None: the box the grid
+    ticks and the value the node sends on."""
+    return _TRUTHS.get(str(text).strip().lower())
+
+
 def validate_cell(text, col_type: str, choices=(),
                   strict: bool = False) -> Optional[str]:
-    """Why a literal cell doesn't fit its column, or None when it does.
+    """Why a literal cell doesn't fit its column and won't go out as it
+    stands (nodes/io/table.py), or None when it does.
     Blank cells and formulas always pass (formulas are checked at eval).
     A strict dropdown list turns away anything not on it."""
     text = ("" if text is None else str(text)).strip()
@@ -751,24 +857,30 @@ def validate_cell(text, col_type: str, choices=(),
             return f"{text!r} is not on this column's list"
     if not text or is_formula(text) or col_type in ("auto", "text"):
         return None
+    number = (read_number(text) if col_type in ("number", "integer")
+              else None)
     if col_type == "number":
-        try:
-            float(text)
-            return None
-        except ValueError:
+        if number is None or number != number:
             return f"{text!r} is not a number"
+        if type(number) is int and int(float(number)) != number:
+            return (f"{text!r} is too long for a Number column, which would "
+                    f"change its last digits. Make the column Integer or Text")
+        return None
     if col_type == "integer":
-        try:
-            int(text)
-            return None
-        except ValueError:
+        if number is None or number % 1 != 0:       # inf % 1 is no number
             return f"{text!r} is not a whole number"
+        if not -2 ** 63 <= number < 2 ** 63:
+            return (f"{text!r} is too long for an Integer column. Make the "
+                    f"column Text")
+        return None
     if col_type == "date":
-        if normalize_date(text) is not None:
+        if date_cell(text) is not None:
             return None
+        if dates.other_way(text):
+            return wrong_order(text)
         return f"{text!r} is not a recognised date (try YYYY-MM-DD)"
     if col_type == "bool":
-        if text.upper() in ("TRUE", "FALSE"):
+        if truth(text) is not None:
             return None
         return f"{text!r} is not TRUE/FALSE"
     return None

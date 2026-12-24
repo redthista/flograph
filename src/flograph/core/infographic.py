@@ -46,6 +46,9 @@ from __future__ import annotations
 import re
 from typing import Any, Iterable, Optional
 
+from . import amounts
+from .ranks import places_of
+
 TOKEN = re.compile(
     r"\{\{\{\s*(?P<rawname>[\w.\- ]+?)\s*(?::(?P<rawspec>[^}]+?))?\s*\}\}\}"
     r"|\{\{\s*(?P<name>[\w.\- ]+?)\s*(?::(?P<spec>[^}]+?))?\s*\}\}")
@@ -87,20 +90,18 @@ def escape(text: Any) -> str:
 
 
 def to_number(value: Any) -> Optional[float]:
-    """A number if the value can honestly be read as one, else None."""
+    """A number if the value can honestly be read as one, else None. The marks
+    are read as every step reads them (`amounts.cell`), but 12% is 12: here it
+    is a figure to show, and stands beside its % sign."""
     if value is None or isinstance(value, bool):
         return None
     if isinstance(value, (int, float)):
         return None if value != value else value      # NaN
-    text = str(value).strip().replace(",", "")
-    for symbol in _CURRENCY:
-        text = text.replace(symbol, "")
-    text = text.strip()
-    if text.endswith("%"):
-        text = text[:-1].strip()
-    try:
-        number = float(text)
-    except (TypeError, ValueError):
+    number = amounts.cell(value)
+    if number is not None and "%" in str(value):
+        number = amounts.cell(str(value).replace("%", ""),
+                              isinstance(value, amounts.CommaText))
+    if number is None:
         return None
     return int(number) if number.is_integer() else number
 
@@ -202,10 +203,6 @@ def _column(rows: list[dict], name: str) -> list:
     return [row.get(name) for row in rows]
 
 
-def _numbers(rows: list[dict], name: str) -> list[Optional[float]]:
-    return [to_number(v) for v in _column(rows, name)]
-
-
 def aggregate(fn: str, values: list) -> Any:
     fn = fn.lower()
     if fn == "count":
@@ -214,7 +211,7 @@ def aggregate(fn: str, values: list) -> Any:
         return values[0] if values else None
     if fn == "last":
         return values[-1] if values else None
-    numbers = [v for v in (to_number(x) for x in values) if v is not None]
+    numbers = [v for v in map(to_number, values) if v is not None]
     if not numbers:
         return None
     if fn == "sum":
@@ -238,7 +235,7 @@ def per_row(fn: str, rows: list[dict], column: str) -> list:
     fn = fn.lower()
     if fn == "index":
         return list(range(1, len(rows) + 1))
-    numbers = _numbers(rows, column)
+    numbers = [to_number(v) for v in _column(rows, column)]
     known = [n for n in numbers if n is not None]
     if fn == "pct":
         top = max((abs(n) for n in known), default=0) or 0
@@ -250,13 +247,7 @@ def per_row(fn: str, rows: list[dict], column: str) -> list:
                                         else 100.0 * n / total)
                 for n in numbers]
     if fn == "rank":
-        order = sorted(range(len(numbers)),
-                       key=lambda i: (numbers[i] is None,
-                                      -(numbers[i] or 0)))
-        places: list[Any] = [None] * len(numbers)
-        for place, index in enumerate(order, 1):
-            places[index] = None if numbers[index] is None else place
-        return places
+        return places_of(numbers)
     raise TemplateError(f"unknown function {fn!r}")
 
 
@@ -309,6 +300,46 @@ def evaluate_bindings(bindings: Iterable[tuple[str, str]],
         else:
             scalars[name] = expression          # a literal
     return scalars, series
+
+
+def say_left_out(ctx, rows: list[dict], raw: str,
+                 columns: Iterable[str] = ()) -> None:
+    """Say which cells of `columns`, and of those that the bindings `raw` add
+    up or compare, have something in them that is no number."""
+    import pandas as pd
+
+    from .losses import blanked, examples
+
+    calls = [_CALL.match(expression) for _, expression in parse_bindings(raw)]
+    columns = [*columns, *(call["arg"] for call in calls if call and call[
+        "fn"].lower() not in ("count", "first", "last", "index"))]
+    for name in dict.fromkeys(columns):
+        cells = pd.Series([row.get(name) for row in rows], dtype=object)
+        read = cells.map(to_number)
+        gone = blanked(cells, read)
+        if len(gone) and read.notna().any():
+            ctx.lost(f"{len(gone):,} of {int(cells.notna().sum()):,} values "
+                     f"in '{name}' aren't numbers, so no total has them, such "
+                     f"as {examples(gone)}. Put a number there, or leave the "
+                     f"cell empty.")
+
+
+def still_drawn(ctx, picked: list[str], names) -> list[str]:
+    """The names clicked on a picture that it still shows, as it shows them.
+    A click on nothing it shows would dim all of it and look like a broken
+    picture, so that is no click; it then holds no row back, and says so."""
+    from .controls import as_offered
+    from .headings import some
+
+    found = [name for name in (as_offered(p, names) for p in picked)
+             if name in names]
+    if picked and not found:
+        ctx.lost(f"{some([repr(p) for p in picked])} "
+                 f"{'was' if len(picked) == 1 else 'were'} clicked, but this "
+                 f"picture doesn't show that any more, so every row goes "
+                 f"through. Click something it shows, or empty Selected "
+                 f"values.")
+    return found
 
 
 # --- rendering --------------------------------------------------------------
@@ -416,7 +447,8 @@ def render(template: str, rows: Optional[list[dict]] = None, *,
 
 
 def rows_from_frame(data) -> list[dict]:
-    """A DataFrame to the list of dicts this module works on.
+    """A DataFrame to the list of dicts this module works on. A blank is None,
+    however the table holds it: str(nan) would be a label called "nan".
 
     Kept here so the pandas import stays in one place and the node script
     does not have to know the shape.
@@ -424,12 +456,18 @@ def rows_from_frame(data) -> list[dict]:
     if data is None:
         return []
     try:
-        records = data.to_dict("records")
+        records = data.astype(object).where(data.notna(), None).to_dict(
+            "records")
     except AttributeError:
         return list(data)
     out = []
     for record in records:
         out.append({str(k): _plain(v) for k, v in record.items()})
+    for name in out[0] if out else ():
+        if amounts.decimal_commas(row[name] for row in out):
+            for row in out:
+                if isinstance(row[name], str):
+                    row[name] = amounts.CommaText(row[name])
     return out
 
 

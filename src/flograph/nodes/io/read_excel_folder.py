@@ -9,6 +9,30 @@ leading `sheet` column. Columns takes names or Excel letter ranges (e.g.
 `A:C,F`). Column types take one `column = dtype` per line; lines starting
 with # are ignored.
 
+**Columns are lined up by heading**, by how it reads: `region ` and `region`
+are one column, and so are the number 2025 and the text 2025. The log says
+what was matched, and which workbooks lack a column that others have.
+Different capitals stay two columns. A column that holds text in one workbook
+and numbers in another comes in as text from all of them.
+
+**Parse dates** reads the columns you name in the flow's date order, the whole
+column one way; cells that are dates in the workbook stay as they are. A cell
+that is no date is left blank, and a date that can't be in that order stops
+the step. **Columns**, **Parse dates** and **Index column** find a heading by
+how it reads, so spaces round it don't matter, and nor does it whether 2025 is
+a number or text. Put a heading that has a comma in it in quotes:
+`region, "Net, GBP"`.
+
+A code that is a number in some cells and the same digits as text in others is
+text in all of them, so that 4000 is one code.
+
+**Text stays text.** A code typed as text, such as 007 or 1E5, comes in as it
+is written, and so does NA, unless it stands among numbers. Amounts held as
+text stay text as well: name them in *Column types* (`price = float64`), or put
+Convert Types behind this step. A *Decimal mark* other than a point, or a
+*Thousands mark*, has such text read as numbers. Read Excel always takes text
+that looks like a number for one.
+
 Connect a string to **path_input** to supply the folder at run time — a
 non-empty value there wins over the *Folder* parameter, so one flow can be
 pointed at a different folder per run.
@@ -38,15 +62,16 @@ names the 0-based row that does; leave it blank for no header at all.
 
 **Engine** is where the time goes on a folder of any size. *calamine* is a
 Rust reader that produces the same frame as *openpyxl* roughly 6x quicker.
-*polars* is quicker still and releases the GIL, so whole workbooks overlap.
-*auto* picks the fastest one installed. **Parallel file reads** is how many
+*auto* uses it where it is installed, and otherwise openpyxl. *polars* left
+out text that first appears far down a column, so a step set to it reads with
+calamine too. **Parallel file reads** is how many
 are parsed at once — 0 lets the engine decide, and openpyxl stays at one
 because it is pure Python and gains nothing from threads.
 """
 NODE = {
     "label": "Read Excel (Folder)",
     "category": "IO",
-    "version": "1.0",
+    "version": "1.1",
     # Optional: a required input that nobody has wired up blocks the node
     # from ever running, which is not what a fallback port wants.
     "inputs": [("path_input", "string", {"optional": True})],
@@ -104,74 +129,13 @@ PARAMS = [
 
 EXTENSIONS = (".xlsx", ".xlsm", ".xls", ".xlsb", ".ods")
 
-# engine -> the third-party module that has to be importable. NOT the pandas
-# shim: `pandas.io.excel._calamine` imports cleanly whether or not
-# python-calamine is installed (it names it only under TYPE_CHECKING, and
-# asks for it at call time), so probing the shim reports every engine as
-# present and picks one that fails halfway through the read.
-_ENGINE_MODULE = {
-    "calamine": "python_calamine", "openpyxl": "openpyxl", "xlrd": "xlrd",
-    "pyxlsb": "pyxlsb", "odf": "odf", "polars": "polars",
-}
-_ENGINE_ORDER = ["polars", "calamine", "openpyxl", "xlrd", "pyxlsb", "odf"]
-
-
-def _list(raw):
-    return [c.strip() for c in (raw or "").split(",") if c.strip()]
-
-
-def _mapping(text):
-    mapping = {}
-    for lineno, line in enumerate((text or "").splitlines(), 1):
-        line = line.strip()
-        if not line or line.startswith("#"):
-            continue
-        col, sep, dtype = line.partition("=")
-        col, dtype = col.strip(), dtype.strip()
-        if not sep or not col or not dtype:
-            raise ValueError(
-                f"column types line {lineno}: expected 'column = dtype', got {line!r}")
-        mapping[col] = dtype
-    return mapping
-
-
-def _have(module):
-    import importlib.util
-
-    return importlib.util.find_spec(module) is not None
-
-
-def _resolve_engine(requested):
-    if requested and requested != "auto":
-        module = _ENGINE_MODULE.get(requested)
-        if module and not _have(module):
-            raise RuntimeError(
-                f"the {requested} engine needs the {module} package — install "
-                f"it from Tools > Manage Packages, then restart flograph")
-        if requested == "polars" and not _have("fastexcel"):
-            raise RuntimeError(
-                "the polars engine reads Excel through fastexcel — install "
-                "fastexcel from Tools > Manage Packages, then restart flograph")
-        return requested
-    for engine in _ENGINE_ORDER:
-        if not _have(_ENGINE_MODULE[engine]):
-            continue
-        if engine == "polars" and not _have("fastexcel"):
-            continue
-        return engine
-    raise RuntimeError(
-        "no Excel engine is installed — install one of "
-        + ", ".join(_ENGINE_MODULE[e] for e in _ENGINE_ORDER)
-        + " from Tools > Manage Packages")
-
 
 def _header(p):
-    """(header for pandas, header row for polars)."""
     if p.get("header", True):
-        return 0, None
+        return 0
     raw = (p.get("header_row") or "").strip()
     if not raw:
-        return None, None
+        return None
     try:
         row = int(raw)
     except ValueError:
@@ -179,22 +143,11 @@ def _header(p):
             f"header row must be a whole 0-based row number, got {raw!r}")
     if row < 0:
         raise ValueError("header row cannot be negative")
-    return row, row
-
-
-def _sheet(p):
-    raw = (p.get("sheet_name") or "0").strip() or "0"
-    if raw == "*":
-        return raw, None
-    if raw.lstrip("-").isdigit():
-        return raw, int(raw)
-    return raw, raw
+    return row
 
 
 def run(ctx, path_input=None):
-    import pandas as pd
-
-    from flograph import folders
+    from flograph import folders, readers
 
     p = ctx.params
     # An empty string on the port means "nothing to say", not "read the
@@ -222,135 +175,44 @@ def run(ctx, path_input=None):
             for raw in (include, exclude, include_dirs, exclude_dirs)),
         recursive)
 
-    label, sheet_arg = _sheet(p)
-    header_arg, header_row = _header(p)
-    dtypes = _mapping(p.get("dtypes"))
-    engine = _resolve_engine(p.get("engine", "auto"))
-    add_source = p.get("add_source_file", False)
-    add_folder = p.get("add_folder_column", False)
+    sheet = readers.sheet_of(p.get("sheet_name"))
+    settings = {**readers.excel_settings(p), "header": _header(p)}
+    chosen = p.get("engine", "auto")
+    # Asked before a file is read, in case the package isn't there.
+    engine = readers.excel_engine(readers.Notes(), chosen, files[0])
     nrows = int(p.get("nrows", 0) or 0)
-    skiprows = int(p.get("skiprows", 0) or 0)
-    columns_raw = (p.get("columns") or "").strip()
-    na_values = _list(p.get("na_values"))
-    parse_dates = _list(p.get("parse_dates"))
-    decimal = p.get("decimal") or "."
-    thousands = p.get("thousands") or ""
-    index_col = (p.get("index_col") or "").strip()
 
-    if engine == "polars":
-        refused = sorted(label_ for label_, was_set in {
-            "Extra missing values": bool(na_values),
-            "Decimal mark": decimal != ".",
-            "Thousands mark": bool(thousands),
-        }.items() if was_set)
-        if refused:
-            raise ValueError(
-                "the polars engine cannot apply "
-                + ", ".join(repr(r) for r in refused)
-                + " when reading Excel — clear the option(s), or pick the "
-                  "calamine engine, which honours them and is still fast")
-
-        read_options = {}
-        kwargs = {}
-        if header_row is not None:
-            # polars raises ParameterCollisionError if has_header is given
-            # beside read_options["header_row"], so it is one or the other.
-            read_options["header_row"] = header_row
-        else:
-            kwargs["has_header"] = header_arg == 0
-        if skiprows:
-            read_options["skip_rows"] = skiprows
-        if nrows:
-            read_options["n_rows"] = nrows
-        if columns_raw:
-            if ":" in columns_raw:
-                read_options["use_columns"] = folders.normalise_letter_range(columns_raw)
-            else:
-                kwargs["columns"] = _list(columns_raw)
-        if read_options:
-            kwargs["read_options"] = read_options
-
-        def read_one(path):
-            import polars as pl
-
-            if sheet_arg is None:
-                return [(name, frame.to_pandas()) for name, frame
-                        in pl.read_excel(path, sheet_id=0, **kwargs).items()]
-            # polars numbers sheets from 1; this node counts from 0, as pandas does
-            extra = ({"sheet_id": sheet_arg + 1} if isinstance(sheet_arg, int)
-                     else {"sheet_name": sheet_arg})
-            return [(None, pl.read_excel(path, **kwargs, **extra).to_pandas())]
-    else:
-        kwargs = {"header": header_arg}
-        if skiprows:
-            kwargs["skiprows"] = skiprows
-        if nrows:
-            kwargs["nrows"] = nrows
-        if columns_raw:
-            kwargs["usecols"] = (columns_raw if ":" in columns_raw
-                                 else _list(columns_raw))
-        if index_col:
-            kwargs["index_col"] = int(index_col) if index_col.isdigit() else index_col
-        if na_values:
-            kwargs["na_values"] = na_values
-        if parse_dates:
-            kwargs["parse_dates"] = parse_dates
-        if dtypes:
-            kwargs["dtype"] = dtypes
-        if decimal != ".":
-            kwargs["decimal"] = decimal
-        if thousands:
-            kwargs["thousands"] = thousands
-
-        def read_one(path):
-            if sheet_arg is None:
-                with pd.ExcelFile(path, engine=engine) as workbook:
-                    return [(name, workbook.parse(name, **kwargs))
-                            for name in workbook.sheet_names]
-            return [(None, pd.read_excel(path, sheet_name=sheet_arg,
-                                         engine=engine, **kwargs))]
+    def read_one(ctx, path):
+        return readers.read_excel(ctx, path, sheet=sheet, engine=chosen,
+                                  keep_text=True, **settings)
 
     workers = folders.worker_count(p.get("parallel_files", 0), engine, len(files))
-    ctx.log(f"{len(files)} workbook(s), sheet {label!r}, {engine} engine"
+    ctx.log(f"{len(files)} workbook(s), sheet "
+            f"{'*' if sheet is None else str(sheet)!r}, {engine} engine"
             + (f", {workers} at a time" if workers > 1 else "")
             + (" (subfolders included)" if recursive else ""))
 
-    frames = []
-    import os
-
-    for path, sheets in folders.read_files(ctx, files, read_one, workers):
-        name = os.path.basename(path)
-        where = folders.relative_folder(path, folder)
+    frames, names, of = [], [], []      # of: the file, one per table
+    for (path, sheets), name in zip(
+            readers.each_file(ctx, files, read_one, workers),
+            folders.names(files)):
         for sheet_name, frame in sheets:
-            at = 0
-            if sheet_name is not None:
-                frame.insert(at, "sheet", sheet_name)
-                at += 1
-            if add_folder:
-                frame.insert(at, "source_folder", where)
-                at += 1
-            if add_source:
-                frame.insert(at, "source_file", name)
-            # Per sheet rather than per file: a sheet is the unit that
-            # becomes a table here, and it is what both engines already push
-            # the limit into when they read.
+            # Per sheet rather than per file: a sheet is what becomes a
+            # table here.
             frames.append(folders.cap_rows(frame, nrows))
+            names.append(name if sheet_name is None
+                         else f"{name} sheet {sheet_name}")
+            of.append((path, sheet_name))
 
-    table = folders.stack(ctx, frames, files)
-
-    # What the polars path could not push into the read, applied once at the
-    # end so both engines look the same from outside.
-    if engine == "polars":
-        missing = [c for c in parse_dates if c not in table.columns]
-        if missing:
-            raise ValueError(f"parse dates: no such column(s): {', '.join(missing)}")
-        for column in parse_dates:
-            table[column] = pd.to_datetime(table[column])
-        if dtypes:
-            table = table.astype(dtypes)
-        if index_col:
-            table = table.set_index(
-                table.columns[int(index_col)] if index_col.isdigit() else index_col)
+    origins = folders.origins([path for path, _ in of], folder,
+                              p.get("add_folder_column", False),
+                              p.get("add_source_file", False))
+    if sheet is None:
+        origins = {"sheet": [name for _, name in of], **origins}
+    table = readers.stack(ctx, frames, names, added=origins,
+                          parse_dates=p.get("parse_dates"),
+                          index=p.get("index_col"))
+    ctx.progress(1.0)
 
     ctx.log(f"loaded {len(table)} rows x {len(table.columns)} columns "
             f"from {len(files)} workbook(s) via {engine}")

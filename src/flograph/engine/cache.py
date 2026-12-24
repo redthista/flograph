@@ -219,7 +219,8 @@ class OutputCache:
         # results that were made before an update and may not be what the node
         # would give now. Something to look at, not something to work from: it
         # is on show, marked out of date, and for a run it is not there at all
-        # (`has`). A save writes it back under this same fingerprint.
+        # (`has`). A save writes it back as such, until its step has run:
+        # under this same fingerprint, as long as nothing above it has.
         self.before: dict[str, str] = {}
         # {node id: the same as CacheEntry.made}, for the nodes that have no
         # result here to say it: Drop Output let go of it, or it could not go

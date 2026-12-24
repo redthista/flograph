@@ -286,9 +286,11 @@ class TestBuildSettings:
     def test_rename_axes_lines_become_a_mapping(self, ps, table):
         kwargs, _ = ps.build(
             defaults(ps, kind="bar", x="region", y="units",
-                     labels="units = Units sold\n# a comment\n\n"),
+                     labels="units = Units sold\n# a comment\n\n"
+                            "`a=b` = Label\n`# n`=N\nx = y = z"),
             table, px)
-        assert kwargs["labels"] == {"units": "Units sold"}
+        assert kwargs["labels"] == {"units": "Units sold", "a=b": "Label",
+                                    "# n": "N", "x": "y = z"}
 
     def test_a_trendline_window_becomes_trendline_options(self, ps, table):
         kwargs, _ = ps.build(
@@ -311,11 +313,13 @@ class TestBuildSettings:
 
     def test_a_range_on_a_log_axis_is_converted_to_exponents(self, ps, table):
         """Plotly reads a log axis range as powers of ten. The boxes take
-        the values you want to read off the axis, so they are converted."""
+        the values you want to read off the axis, and Plotly Express
+        converts them: doing it here too made 10 to 1000 1 to 3."""
         kwargs, _ = ps.build(
             defaults(ps, kind="line", x="year", y="units", log_y=True,
                      min_y="10", max_y="1000"), table, px)
-        assert kwargs["range_y"] == [1.0, 3.0]
+        assert px.line(table, **kwargs).layout.yaxis.range == pytest.approx(
+            (1.0, 3.0))
 
     def test_a_log_axis_pinned_at_zero_is_refused_by_name(self, ps, table):
         with pytest.raises(ValueError, match="Min Y is 0"):

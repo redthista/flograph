@@ -39,6 +39,7 @@ from ..core.ports import PortType, is_flow
 from ..core.script import NodeScriptError, UnreadableSpec, parse_spec, read_spec
 from ..llm.toolcall import ToolCall, ToolSpec
 from ..secrets import count_marks, put_back, typed, values
+from ..sources import tracks
 
 ADVISE, PROPOSE, ACT = "advise", "propose", "act"
 # the levels that change the flow: Propose makes the same changes as Act,
@@ -693,8 +694,47 @@ class Toolbox:
         out = {"status": "error" if status == "error" else
                ("out of date" if node.dirty else "up to date")}
         if status == "error" and node.status_message:
-            out["error"] = self.disclosure.error_text(node.status_message)[:500]
+            said, unseen, error = node.status_message, "", node.error
+            if error is not None:       # by hand: a chat has no button
+                said, unseen = error.by_hand or said, error.without_cells
+            out["error"] = self.disclosure.error_text(
+                said, unseen, self._own_words(node),
+                self._kept_comes_in(node))[:500]
         return out
+
+    def _kept_comes_in(self, node) -> Optional[bool]:
+        """Whether a column whose cells the model never sees comes into this
+        step, None where that can't be told: it reads something itself, or is
+        given what is no table. A table that is no longer here, or has yet to
+        be made, may have had one."""
+        told = False
+        for conn in self.graph.in_connections(node.id):
+            if is_flow(conn.dst_port):
+                continue
+            value = self._outputs(conn.src_node).get(conn.src_port)
+            names = disc.column_names(value)
+            if value is None:
+                entry = getattr(self.cache, "get", lambda _: None)(conn.src_node)
+                if entry is None:
+                    return True
+                names = (getattr(entry, "column_names", None) or {}).get(
+                    conn.src_port, ())
+            if any(map(self.disclosure.keeps, names)):
+                return True
+            if not names:
+                return None
+            told = True
+        return False if told and not tracks(node) else None
+
+    def _own_words(self, node) -> list:
+        """What an error of a step may quote that is no cell: its settings,
+        as they are told here, and what it calls its ports and settings."""
+        spec = node.spec
+        return [self._changed_params(node),
+                [port.name for port in (*spec.inputs, *spec.outputs)],
+                [(p.name, p.label, p.options, p.default if p.type !=
+                  "password" and isinstance(p.default, str) else "")
+                 for p in spec.params]]
 
     def _changed_params(self, node) -> dict:
         out = {}
@@ -943,7 +983,8 @@ class Toolbox:
                 note += "; run_nodes runs it"
             return {"node": self.handle(inst.id), "port": port, "note": note}
         return {"node": self.handle(inst.id), "port": port,
-                **self.disclosure.describe(outputs[port])}
+                **self.disclosure.describe(outputs[port],
+                                           self._kept_comes_in(inst))}
 
     def _tool_get_rows(self, node, port=None, start=0, count=50) -> dict:
         inst = self._node(node)
@@ -1693,7 +1734,8 @@ def _run_result(box: "Toolbox", node_ids: list, outcome: str) -> dict:
             outputs = box._outputs(node_id, load=True)
             shown = {}
             for name, value in list(outputs.items())[:4]:
-                shown[name] = box.disclosure.describe(value)
+                shown[name] = box.disclosure.describe(
+                    value, box._kept_comes_in(inst))
             if shown:
                 entry["outputs"] = shown
         nodes.append(entry)

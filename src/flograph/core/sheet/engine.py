@@ -20,31 +20,40 @@ two to the same answers. What keeps a pass itself quick:
 """
 from __future__ import annotations
 
+import math
+import re
 from bisect import bisect_left, bisect_right
 from collections import deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields, replace
+from functools import lru_cache
 
 from .formula import (FormulaSyntaxError, bind_column_refs, cell_name,
-                      evaluate, parse_formula_cached, refs_and_ranges,
+                      col_letters, evaluate, parse_formula_cached, refs_and_ranges,
                       translate)
-from .schema import ColumnSpec, Sheet, is_formula
-from .values import (ERR_CYCLE, ERR_REF, ERR_SYNTAX, FormulaError,
-                     RangeValue, format_number)
+from .schema import ColumnSpec, Sheet, day_cell, is_formula
+from .values import (ERR_CYCLE, ERR_REF, ERR_SYNTAX, ERR_VALUE, LONG,
+                     FormulaError, RangeValue, WrongOrder, format_number,
+                     read_number)
 
 
 @dataclass
 class EvalResult:
     """values[r][c] is the computed cell value (float | str | bool | None,
     or a FormulaError); errors maps (row, col) -> human-readable message
-    for every errored cell."""
+    for every errored cell. wrong_dates has the formulas that went by a date
+    the flow's order can't be right for, and that date: whatever another
+    formula made of the error, no figure of the sheet is safe."""
     values: list
     errors: dict = field(default_factory=dict)
+    wrong_dates: dict = field(default_factory=dict)
 
 
 def literal_value(text, col_type: str = "auto"):
     """The value a non-formula cell contributes to formulas: blank -> None,
-    numeric text -> float, TRUE/FALSE -> bool, everything else (or any cell
-    of a text-typed column) -> the string itself."""
+    numeric text -> float (or int: values.read_number), TRUE/FALSE -> bool,
+    everything else (or any cell of a text-typed column) -> the string itself.
+    20260403 and 12-05-26 in a date column are the dates the grid shows and
+    the node sends."""
     if text is None:
         return None
     text = str(text)
@@ -53,20 +62,37 @@ def literal_value(text, col_type: str = "auto"):
         return None
     if col_type == "text":
         return text
+    if col_type == "date" and (iso := day_cell(text, col_type)) != text:
+        return iso
     try:
         number = float(stripped)
     except ValueError:
         pass
     else:
-        # float() also accepts "nan"/"inf" words; keep those as plain text
-        if number == number and number not in (float("inf"), float("-inf")):
+        if -LONG < number < LONG:
             return number
-        return text
+        # float() also accepts "nan"/"inf" words; keep those as plain text
+        return read_number(stripped) if math.isfinite(number) else text
     if stripped.upper() == "TRUE":
         return True
     if stripped.upper() == "FALSE":
         return False
     return text
+
+
+def exact_whole(values):
+    """A column of numbers as Int64 where some are too long for a float
+    (values.read_number), which is what pandas makes of whole numbers beside
+    blanks. None where none is, or where Int64 can't hold them all."""
+    if (not any(type(v) is int and abs(v) >= LONG for v in values)
+            or all(type(v) is int for v in values)):
+        return None
+    if any(v is not None and v == v
+           and (v % 1 or not -2 ** 63 <= v < 2 ** 63) for v in values):
+        return None
+    import pandas as pd
+    return pd.array([None if v is None or v != v else int(v)
+                     for v in values], dtype="Int64")
 
 
 def _dtype_to_column_type(dtype: str) -> str:
@@ -133,15 +159,290 @@ def sheet_from_dataframe(frame) -> Sheet:
     return Sheet(columns, rows)
 
 
+#: What counts on in a heading: Feb after Jan, 2027 after 2026, Week 9 after
+#: Week 8. A year behind a month belongs to it: Dec is followed by Jan 27.
+_COUNTS = re.compile(
+    r"(\d+)(?:(?:st|nd|rd|th)(?![a-z]))?|(?<![a-z])(?:"
+    r"(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?"
+    r"|aug(?:ust)?|sept?(?:ember)?|oct(?:ober)?|nov(?:ember)?"
+    r"|dec(?:ember)?)(?![a-z])(?:[ '/-]?(\d{1,4})(?![a-z\d]))?"
+    r"|(mon(?:day)?|tue(?:s(?:day)?)?|wed(?:nesday)?|thu(?:rs(?:day)?)?"
+    r"|fri(?:day)?|sat(?:urday)?|sun(?:day)?)(?![a-z]))")
+_AS_ONE = re.compile(
+    r"((?:19|20)\d\d)(?:(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])"
+    r"|(0[1-9]|[1-4]\d|5[0-3]))")
+_ROUNDS = ("jan feb mar apr may jun jul aug sep oct nov dec".split(),
+           "mon tue wed thu fri sat sun".split())
+
+
+@lru_cache(maxsize=4096)
+def _counted(name: str) -> tuple[str, list]:
+    """A heading without what counts on in it, and those: [(count, how many
+    make a round, or 0)]."""
+    counts: list = []
+
+    def take(match) -> str:
+        number, month, year, day = match.groups()
+        if number:
+            day = _AS_ONE.fullmatch(number)     # 20260131, 202601 or week 53
+            parts = list(filter(None, day.groups())) if day else [number]
+            counts.extend((int(part), 0) for part in parts)
+            return "\0" * len(parts)
+        of = _ROUNDS[0 if month else 1]
+        counts.append((of.index((month or day)[:3]) + 1, len(of)))
+        if month:
+            counts.append((int(year) if year else None, 0))
+        return "\1" if month else "\2"
+
+    words = re.sub(r"(?<=[a-z])(?=[A-Z])", "\3", name)     # JanSales
+    kind = _COUNTS.sub(take, words.casefold())
+    if len(counts) > 2 and "\2" in kind:        # Mon 01.09.: the date will do
+        counts = [each for each in counts if each[1] != 7]
+        kind = kind.replace("\2", "\3")
+    return kind, counts
+
+
+def _ways(kind: str, pairs: list, was: list, names: list) -> set:
+    """The ways headings of one kind went, 1 for on and -1 for back. `pairs`
+    is what counts in each that changed, before and after, `was` and `names`
+    the same for all of the kind that there were and are now."""
+    ways = set()
+    # Dates: 2026-12-31, 31.12.2026, 12/31/2026, 31.12., 12/26, Q1/26, Mon.
+    n, counts = len(was[0]), was + names
+    short = re.fullmatch(
+        "[^\0\1]*\0([./ -]|q|h| q| fy)\0(\\1\0?)?[^\0\1]*", kind) and all(
+        1 <= min(a, b) <= 12 and max(a, b) <= 31
+        for (a, _), (b, _), *_year in counts)
+    years = [i for i in range(n) if all(
+        1900 <= (each[i][0] or 0) <= 2100 for each in counts)]
+    dated = short or "\1" in kind or "\2" in kind or n > 1 and years
+
+    def starts_again(old: int, new: int, step: int, of: int) -> bool:
+        # quarters are the shortest round, seconds the longest
+        return ((of or not dated) and new <= step
+                and (of or 4) - step < old <= (of or 60)
+                and 2 * step <= (of or old))
+
+    for at in range(len(pairs[0][0])):          # 101, 103, 105: by one step
+        steps = [(old[at][0], new[at][0], old[at][1]) for old, new in pairs]
+        steps = [s for s in steps if None not in s]
+        for step in {new - old for old, new, _of in steps} - {0}:
+            if all(new - old == step or (
+                    starts_again(old, new, step, of) if step > 0
+                    else starts_again(new, old, -step, of))
+                    for old, new, of in steps):
+                ways.add(1 if step > 0 else -1)
+
+    if not dated:
+        return ways
+
+    def went(steps, order) -> set:
+        """The ways all these steps went, each from one date to another."""
+        found = {1, -1}
+        for old, new in steps:
+            way = set()
+            for i in order:
+                (a, of), b = old[i], new[i][0]
+                if a is None or b is None or a == b:
+                    continue
+                half = of // 2 + 1              # Thursday and then Monday
+                if n == 2 and short and i == order[0] and not year:
+                    of, half = 12, 3            # October and then January
+                way = {go for go in (1, -1) if (
+                    (b - a) * go % of <= half if of and not years
+                    else (b - a) * go > 0)}
+                break
+            found &= way
+        return found
+
+    # Dates that stand in their order go by any step, as from Friday to Monday.
+    for order in [range(n), range(n)[::-1]] + [(2, 0, 1)] * (n == 3):
+        # What goes beyond 12 is no month, but it can be a year.
+        year = short and any(each[order[n - 2]][0] > 12 for each in counts)
+        if year and n > 2 or years and order[0] not in years:
+            continue
+        if went(zip(was, was[1:]), order) & went(zip(names, names[1:]), order):
+            ways |= went(pairs, order)
+    return ways
+
+
+def _on(pairs: list, was: list, names: list) -> set:
+    """The ways these columns all went, each the one that was and the one
+    that is now in its place: 1 for on, -1 for back, or neither."""
+    kinds: dict = {}
+    for old, new in pairs:
+        (kind, before), (other, after) = _counted(old), _counted(new)
+        if kind != other or not before:
+            return set()
+        kinds.setdefault(kind, []).append((before, after))
+    every = [[_counted(name) for name in side] for side in (was, names)]
+    return set.intersection({1, -1}, *(_ways(kind, both, *(
+        [counts for its, counts in side if its == kind] for side in every))
+        for kind, both in kinds.items()))
+
+
+def _same_places(was: list, names: list) -> bool:
+    """Do the input's columns stand for those it had, place by place? They
+    do where only some have other names, as Rename Columns has it, and where
+    they have counted on, as in a table of the last three months."""
+    if len(names) != len(was):
+        return False
+    at = {name: i for i, name in enumerate(names)}
+    moved = {at[name] - i for i, name in enumerate(was) if name in at} - {0}
+    if not moved:
+        return True
+    had = set(was)
+    places = [i for i, (old, new) in enumerate(zip(was, names))
+              if old != new and (old in at or new in had)]
+    pairs = [(was[i], names[i]) for i in places]
+    # all of them went the same way, in a round where none is new: Mon to
+    # Sun and then Tue to Mon
+    if len(moved) > 2 or len(moved) == 2 \
+            and max(moved) - min(moved) != len(pairs):
+        return False
+    ways, far = _on(pairs, was, names), min(map(abs, moved))
+    # Where none is new, it has to be the next one's turn, or it is another
+    # order, such as April to March and then January to December.
+    if not ways or had == set(names) and (
+            far > 1 or 1 not in ways or len(pairs) < 3):
+        return False
+    # 101, 102, 103 and then 101, 103, 104 has lost 102: the others would
+    # have taken 101 along
+    beside = [(was[i], was[at]) for at in places for i in (at - far, at + far)
+              if 0 <= i < len(was) and was[i] == names[i]]
+    return not any(_on([*pairs, pair], was, names) for pair in beside)
+
+
+_ROW = re.compile(r"\"[^\"]*\"|\[[^\]]*\]"
+                  r"|(?<![\w.$])(\$?[A-Za-z]{1,3})(\d+)(?![\w(.])")
+
+
+def _masked(src: str, row: int) -> str:
+    """The formula with how far off a row is, in place of its number, so that
+    one filled down is the same text in every row."""
+    return _ROW.sub(lambda m: m[0] if m[1] is None
+                    else f"{m[1]}\0{int(m[2]) - row}\0", src)
+
+
+def _followed(texts: list, now: dict) -> list:
+    """A column's cells after the columns got the places in `now`
+    (formula.follow_layout). Most are one formula filled down, which is
+    read once."""
+    from .formula import follow_layout
+
+    out, known = [], {}
+    for row, src in enumerate(texts, 1):
+        if now and src[:1] == "=":
+            shape = _masked(src, row)
+            if shape not in known:
+                known[shape] = _masked(follow_layout(src, now), row)
+            src = re.sub("\0(-?\\d+)\0", lambda m: str(int(m[1]) + row),
+                         known[shape])
+        out.append(src)
+    return out
+
+
+def _reads(stored: Sheet, own: list) -> tuple[dict, list]:
+    """{place of a column: the heading of one whose formulas read it} for the
+    user's `own` columns, and those formulas, each once, with what the names
+    in them stand for."""
+    from .formula import columns_read
+    from .names import columns_of
+
+    places = {name.casefold(): i
+              for i, name in enumerate(stored.column_names())}
+    names = {name.casefold(): target for name, target in stored.names.items()}
+    cells = columns_of(stored.names)
+    read, formulas = {}, set()
+    for i in own:
+        shapes = {_masked(row[i], r): row[i]
+                  for r, row in enumerate(stored.rows, 1) if row[i][:1] == "="}
+        for src in shapes.values():
+            for col in columns_read(src, places, names, cells):
+                read.setdefault(col, stored.columns[i].name)
+        formulas.update(shapes.values())
+    formulas.update("=" + target for name, target in names.items()
+                    if any(name in src.casefold() for src in formulas))
+    return read, list(formulas)
+
+
+def _laid_out(merged: Sheet, stored: Sheet) -> tuple[list, list, dict]:
+    """How the table stands once the columns of its input, those of `merged`,
+    are in again: the places in `stored` of the columns that aren't the
+    input's, all the names in their new order, and {old place: new place} for
+    the formulas. The order is the input's, with the user's own columns
+    behind, unless formulas couldn't go on reading what they read. Then the
+    table keeps the order it has."""
+    names = merged.column_names()
+    have, was = stored.column_names(), stored.wired
+    known = (len(set(have)) == len(have) and len(set(names)) == len(names)
+             and (was is not None or have[:len(names)] == names))
+    its_own = not was or stored.unplugged       # nothing in it is the input's
+    given, came = set(names), () if its_own else set(was)
+    own = [i for i, name in enumerate(have)
+           if name not in given and name not in came]
+    blank = [i for i in own if its_own and (
+        was is None or have[i] == col_letters(i))
+        and not any(row[i].strip() for row in stored.rows)]
+    if blank:
+        # It goes, as a fresh grid's A and B, unless a formula reads it: 0 is
+        # right there.
+        read = _reads(stored, own)[0] if known else {}
+        own = [i for i in own if i not in blank or i in read]
+    if its_own and was:
+        merged.kept = [have[i] for i in own if have[i] in was]
+    order = names + [have[i] for i in own]
+    if not known or have == order:
+        return own, order, {}
+
+    def moved(order: list) -> dict:
+        at = {name: i for i, name in enumerate(order)}
+        return {i: at.get(name) for i, name in enumerate(have)}
+
+    now = moved(order)
+    read, formulas = _reads(stored, own)
+    if was and have[:len(was)] == was:
+        # not if one of them was out: it only kept its place
+        if "=#REF!" not in [cell for row in stored.rows[:1]
+                            for cell in row[:len(was)]] \
+                and _same_places(was, names):
+            merged.instead = {have[i]: names[i] for i in sorted(read)
+                              if i < len(was) and have[i] != names[i]}
+            return own, order, now | {i: i for i in range(len(was))}
+    lost = [i for i in sorted(read) if i < len(have) and now[i] is None]
+    merged.gone = {have[i]: read[i] for i in lost}
+    places = {*own, *lost}
+    stay = [name for i, name in enumerate(have) if i in places or name in given]
+    had = set(have)
+    new = [name for name in names if name not in had]
+    # Behind all that is or was the input's: one that is only out for a while
+    # may be the end of a range, which would take the new ones in.
+    end = 1 + max((i for i, name in enumerate(stay) if name in given
+                   or name in merged.gone or name in (was or ())), default=-1)
+    for order in ([order] * (not lost) + [
+            stay[:end] + new + stay[end:], stay + new]):
+        now = moved(order)
+        if not any("#REF!" in after and "#REF!" not in before
+                   for before, after in zip(formulas,
+                                            _followed(formulas, now))):
+            break
+    return own + lost, order, now
+
+
 def merge_linked_sheet(base: Sheet, stored: Sheet) -> Sheet:
     """Refresh semantics for a Table fed by its input, like an Excel table
     with custom columns beside a Power Query load: input columns replace
-    stored columns of the same name (keeping any stored width), while
-    stored columns the input doesn't have — the user's additions — survive
-    at the end, stretched to the new row count. When rows grow, a trailing
-    formula fills down with shifted references; literals leave new rows
-    blank. When rows shrink, extra cells drop off."""
+    stored columns of the same name (keeping any stored width), while the
+    user's additions survive at the end, stretched to the new row count,
+    their formulas reading the columns they read before (_same_places). What
+    the input had and has no more goes, but stays with #REF! in its cells if
+    a formula reads it (Sheet.gone). When rows grow, a trailing formula
+    fills down with shifted references; literals leave new rows blank. When
+    rows shrink, extra cells drop off."""
+    stored = stored.before or stored
     merged = base.copy()
+    given = set(merged.column_names())
+    own, order, now = _laid_out(merged, stored)
     stored_by_name = {c.name: c for c in stored.columns}
     for col in merged.columns:
         mine = stored_by_name.get(col.name)
@@ -161,7 +462,8 @@ def merge_linked_sheet(base: Sheet, stored: Sheet) -> Sheet:
     merged.freeze_rows, merged.freeze_cols = (stored.freeze_rows,
                                               stored.freeze_cols)
     merged.show_totals = stored.show_totals
-    merged.names = dict(stored.names)
+    merged.names = {name: _followed(["=" + target], now)[0][1:]
+                    for name, target in stored.names.items()}
     merged.hidden_rows = {r for r in stored.hidden_rows
                           if r < merged.n_rows}
     merged.row_heights = {r: h for r, h in stored.row_heights.items()
@@ -172,15 +474,12 @@ def merge_linked_sheet(base: Sheet, stored: Sheet) -> Sheet:
             [type(g)(g.start, g.end, g.collapsed) for g in stored.groups],
             merged.n_rows)
 
-    base_names = {c.name for c in merged.columns}
     n_rows = merged.n_rows
-    for idx, col in enumerate(stored.columns):
-        if col.name in base_names:
-            continue
-        values = [stored.rows[r][idx] for r in range(stored.n_rows)]
-        if not any(v.strip() for v in values):
-            continue   # an all-blank column holds no work worth carrying
-                       # (this also sheds a fresh grid's default A/B columns)
+    for idx in own:
+        col = stored.columns[idx]
+        values = _followed([row[idx] for row in stored.rows], now)
+        if col.name in merged.gone:
+            values = ["=#REF!"]
         cells = values[:n_rows]
         template = values[-1] if values else ""
         template_row = len(values) - 1
@@ -197,6 +496,13 @@ def merge_linked_sheet(base: Sheet, stored: Sheet) -> Sheet:
         for row in range(n_rows):
             merged.rows[row].append(cells[row])
 
+    stand = merged.column_names()
+    if order != stand:
+        at = [stand.index(name) for name in order]
+        merged.columns = [merged.columns[i] for i in at]
+        merged.rows = [[row[i] for i in at] for row in merged.rows]
+    merged.wired = [name for name in order
+                    if name in given or name in merged.gone]
     # notes stay on their column (by name) and row, as long as both remain
     by_name = {c.name: i for i, c in enumerate(merged.columns)}
     for attr in ("notes", "styles"):
@@ -206,6 +512,79 @@ def merge_linked_sheet(base: Sheet, stored: Sheet) -> Sheet:
                 if col is not None:
                     getattr(merged, attr)[(r, col)] = value
     return merged
+
+
+def _look(col: ColumnSpec) -> dict:
+    return {f.name: getattr(col, f.name) for f in fields(ColumnSpec)
+            if f.name not in ("name", "type")}
+
+
+def cut_off(shown: Sheet, stored: Sheet) -> None:
+    """Before the wire goes, and `shown` is stored in place of `stored`: keep
+    the sheet as the user left it (Sheet.before), if more than the figures of
+    the input are others by now. The next input is merged with that one, so
+    that a step that was only tried leaves no trace, such as notes lost beside
+    the rows that a filter took out."""
+    left = stored.before or stored
+    theirs = set() if left.unplugged else set(left.wired or ())
+
+    def users(sheet: Sheet) -> dict:
+        """What the user put on it, each by the name of its column."""
+        names, plain = sheet.column_names(), _look(ColumnSpec(""))
+        found: dict = {("cell", r, names[i]): cell
+                       for r, row in enumerate(sheet.rows)
+                       for i, cell in enumerate(row) if cell.strip()
+                       and (names[i] not in theirs or cell == "=#REF!")}
+        for kind in ("notes", "styles"):
+            found |= {(kind, r, names[c]): value for (r, c), value
+                      in getattr(sheet, kind).items() if c < len(names)}
+        for kind in ("names", "row_heights"):
+            found |= {(kind, key): value
+                      for key, value in getattr(sheet, kind).items()}
+        found |= {("look", col.name): look for col in sheet.columns
+                  if (look := _look(col)) != plain}
+        found |= {("hidden", r): True for r in sheet.hidden_rows}
+        found |= {("group", g.start, g.end): True for g in sheet.groups}
+        if sheet.freeze_rows or sheet.freeze_cols:
+            found["freeze"] = sheet.freeze_rows, sheet.freeze_cols
+        return found
+
+    mine = users(left)
+    if not mine or (mine == users(shown)
+                    and left.column_names() == shown.column_names()):
+        return
+    shown.before = left = left.copy()
+    for i, col in enumerate(left.columns):
+        if col.name in theirs:                  # those come with the input
+            for row in left.rows:
+                row[i] = row[i] if row[i] == "=#REF!" else ""
+
+
+def look_on(sheet: Sheet) -> None:
+    """The user has changed how the sheet looks and typed nothing: have that
+    in Sheet.before as well, beside what `sheet` has no rows or columns for."""
+    left, looks = sheet.before, {col.name: _look(col) for col in sheet.columns}
+    left.columns = [replace(col, **looks.get(col.name, {}))
+                    for col in left.columns]
+    for name in ("freeze_rows", "freeze_cols", "show_totals"):
+        setattr(left, name, getattr(sheet, name))
+    at = {name: i for i, name in enumerate(left.column_names())}
+    n_rows, seen = sheet.n_rows, {at[name] for name in looks if name in at}
+    for name in ("notes", "styles"):
+        setattr(left, name, {
+            (r, c): value for (r, c), value in getattr(left, name).items()
+            if r >= n_rows or c not in seen} | {
+            (r, at[sheet.columns[c].name]): value
+            for (r, c), value in getattr(sheet, name).items()
+            if c < sheet.n_cols and sheet.columns[c].name in at})
+    left.hidden_rows = sheet.hidden_rows | {
+        r for r in left.hidden_rows if r >= n_rows}
+    left.row_heights = sheet.row_heights | {
+        r: height for r, height in left.row_heights.items() if r >= n_rows}
+    longer = [g for g in left.groups if g.end >= n_rows]
+    cut = {(g.start, n_rows - 1) for g in longer}
+    left.groups = [g for g in sheet.groups
+                   if (g.start, g.end) not in cut] + longer
 
 
 class _Cells:
@@ -279,6 +658,7 @@ class SheetEvaluator:
         text = sheet.rows[r][c]
         key = (r, c)
         self._forget(key)
+        self.wrong_dates.pop(key, None)
         if is_formula(text) and self._defined:
             from .names import expand_names
             text = expand_names(text, self._defined)
@@ -330,6 +710,7 @@ class SheetEvaluator:
         self._cell_readers: dict = {}
         self._box_readers: dict = {}
         self._stuck: set = set()     # formula cells left in a cycle
+        self.wrong_dates: dict = {}
         for r in range(n_rows):
             for c in range(n_cols):
                 self._compile(sheet, r, c)
@@ -340,7 +721,7 @@ class SheetEvaluator:
                 value = self.values[r][c]
                 if isinstance(value, FormulaError):
                     self.errors[(r, c)] = _error_text(value)
-        self.result = EvalResult(self.values, self.errors)
+        self.result = EvalResult(self.values, self.errors, self.wrong_dates)
         return self.result
 
     # ------------------------------------------------------- evaluating
@@ -408,14 +789,20 @@ class SheetEvaluator:
             key = queue.popleft()
             if key[0] != "range":
                 done.add(key)
-                values[key[0]][key[1]] = evaluate(asts[key], get_cell,
-                                                  self._bounds)
+                self.wrong_dates.pop(key, None)
+                try:
+                    value = evaluate(asts[key], get_cell, self._bounds)
+                except WrongOrder as wrong:
+                    value = FormulaError(ERR_VALUE, str(wrong))
+                    self.wrong_dates[key] = wrong.cell
+                values[key[0]][key[1]] = value
             for dependent in dependents[key]:
                 indegree[dependent] -= 1
                 if indegree[dependent] == 0:
                     queue.append(dependent)
         left = wanted - done
         for key in left:
+            self.wrong_dates.pop(key, None)
             values[key[0]][key[1]] = FormulaError(
                 ERR_CYCLE, "circular reference")
         self._stuck = stuck_outside | left
@@ -481,5 +868,5 @@ class SheetEvaluator:
                 self.errors[cell] = _error_text(value)
             else:
                 self.errors.pop(cell, None)
-        self.result = EvalResult(self.values, self.errors)
+        self.result = EvalResult(self.values, self.errors, self.wrong_dates)
         return self.result

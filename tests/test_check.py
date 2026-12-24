@@ -5,9 +5,15 @@ The update is played: a flow is run and saved with one library of steps, and
 checked with another in which some of them are corrected.
 """
 import contextlib
+import http.server
 import json
+import os
+import re
+import sqlite3
+import threading
 import zipfile
 from pathlib import Path
+from types import SimpleNamespace
 
 import pandas as pd
 import pytest
@@ -177,11 +183,14 @@ class Flow:
             registry.register(spec)
         for kind in updated:
             kind, was, now = kind if isinstance(kind, tuple) else (kind, *MORE)
-            source = STEPS[kind]
+            if "." not in kind:
+                kind = f"flograph.test.{kind}"
+            source = self.library.get(kind).source
             assert was in source
             registry.register(parse_spec(
-                source.replace(was, now).replace('"1.0"', version) + "\n#",
-                f"flograph.test.{kind}", builtin=True))
+                re.sub('"version": "[^"]*"', f'"version": {version}',
+                       source.replace(was, now)) + "\n#",
+                kind, builtin=True))
         return registry
 
     def on_record(self, release="0.1.32"):
@@ -807,6 +816,26 @@ class TestLeftAlone:
         assert set(flow.states().values()) == {"same"}
         assert report.exit_code() == 0
 
+    @pytest.mark.parametrize("more, mode, state", [
+        (False, "append", "same"),
+        # what is given to it is another table by now: that is to be added
+        (True, "append", "moved"),
+        # the file is as the step before the update wrote it
+        (False, "overwrite", "unchecked"),
+    ])
+    def test_an_updated_step_that_adds_to_a_file(self, flow, tmp_path, more,
+                                                 mode, state):
+        """That it was updated is no reason to have the rows there twice."""
+        log = tmp_path / "log.csv"
+        flow.add("Text", "says", flow.add("A", "table"))
+        flow.add("Write", WRITE, "Text", path=str(log), mode=mode)
+        flow.save()
+        report = flow.check((WRITE, 'verb = "appended"', 'verb = "added"'),
+                            *[("table", "[1, 2, 3]", "[1, 2, 4]")] * more,
+                            version='"99.0"')
+        assert flow["Write"].state == state
+        assert ("Write" in report.same()) is (state == "same")
+
     def test_a_log_that_is_read_and_added_to(self, flow, tmp_path):
         """Round in a circle by way of a file, which must not be the end."""
         log = tmp_path / "log.csv"
@@ -943,6 +972,281 @@ class TestLeftAlone:
         assert report.exit_code() == 2
 
 
+# ------------------------------------------------- the files behind a result
+
+#: {the steps that only read files: what they are given}
+READERS = {
+    "read_csv": "one.csv", "read_file": "one.csv", "read_csv_dict": "folder",
+    "read_csv_folder": "folder", "read_excel": "one.xlsx",
+    "read_excel_folder": "books", "read_html": "page.html",
+    "read_json": "one.json", "read_parquet": "one.parquet",
+    "read_parquet_folder": "parquet"}
+
+#: An update of a reader that gives twice what is in the file.
+TWICE = ("def run(ctx):", "def run(ctx):\n    import pandas as pd\n"
+         "    return {'table': pd.read_csv(ctx.params['path']) * 2}\n\n"
+         "def before(ctx):")
+
+
+@pytest.fixture
+def web():
+    """A server on this computer that writes down what it is asked for."""
+    class Page(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            asked.append(self.path)
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"<table><tr><th>n</th></tr>"
+                             b"<tr><td>9000</td></tr></table>")
+
+        def log_message(self, *_args):
+            pass
+
+    asked = []
+    with http.server.HTTPServer(("127.0.0.1", 0), Page) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        yield SimpleNamespace(
+            address=f"http://127.0.0.1:{server.server_port}/prices",
+            asked=asked)
+        server.shutdown()
+
+
+@pytest.fixture
+def files(tmp_path):
+    table = pd.DataFrame({"n": [1, 2, 3]})
+    for folder in ("folder", "books", "parquet"):
+        (tmp_path / folder).mkdir()
+    for name in ("one.csv", "folder/a.csv"):
+        table.to_csv(tmp_path / name, index=False)
+    for name in ("one.xlsx", "books/a.xlsx"):
+        table.to_excel(tmp_path / name, index=False)
+    for name in ("one.parquet", "parquet/a.parquet"):
+        table.to_parquet(tmp_path / name)
+    table.to_json(tmp_path / "one.json", orient="records")
+    table.to_html(tmp_path / "page.html", index=False)
+    return tmp_path
+
+
+def touch(path):
+    """Give a file, or what is in a folder, another time."""
+    for each in path.iterdir() if path.is_dir() else [path]:
+        os.utime(each, ns=(1, 1))
+
+
+class TestFiles:
+    def read(self, flow, kind="read_csv", path="one.csv", **params):
+        flow.add("A", f"flograph.io.{kind}", **{
+            "url" if kind == "read_html" else "path": str(path), **params})
+        flow.add("B", "says", "A")
+
+    @pytest.mark.parametrize("kind", READERS)
+    def test_the_same_file_is_read_again(self, flow, files, kind):
+        """And with that, what is below it counts as checked."""
+        path = files / READERS[kind]
+        flow.add("A", f"flograph.io.{kind}", **{
+            "url" if kind == "read_html" else "path": str(path)})
+        flow.add("B", "flograph.scripting.flow_output", "A")
+        flow.save()
+        update = f"flograph.io.{kind}", "def run(", "def run("
+        report = flow.check(update, version='"99.0"', quick=True)
+        assert flow.states() == {"A": "same", "B": "same"}
+        assert report.exit_code() == 0 and "A" in flow["A"].ran
+        touch(path)
+        flow.check(update, version='"99.0"', quick=True)
+        assert flow.states() == {"A": "unchecked", "B": "unchecked"}
+        assert flow["A"].kind == "file"
+        assert flow["A"].reason == "reads a file that has changed since"
+
+    def test_a_reader_that_was_put_right(self, flow, files):
+        self.read(flow, path=files / "one.csv")
+        flow.save()
+        update = "flograph.io.read_csv", *TWICE
+        report = flow.check(update, version='"99.0"', quick=True)
+        assert (flow["A"].state, flow["B"].state) == ("moved", "moved")
+        assert flow["A"].began and flow["B"].because == ["A"]
+        assert report.exit_code() == 1
+        # and one that keeps no result, by what is below it
+        flow.graph.set_drop_output("A", True)
+        flow.save()
+        flow.check(update, version='"99.0"')
+        assert flow.states() == {"B": "moved"} and flow["B"].began
+
+    @pytest.mark.parametrize("change, reason", [
+        (lambda files, manifest: manifest.pop("reads"),
+         "reads a file, and it isn't known whether that is still as it was"),
+        (lambda files, manifest: (files / "one.csv").unlink(),
+         "reads a file that isn't there now"),
+        (lambda files, manifest: manifest["reads"]["A"]["reads"].append(
+            {"kind": "clock", "path": "day", "sig": ["2020-01-01"]}),
+         "goes by today's date"),
+        (lambda files, manifest: manifest["reads"]["A"]["reads"][0].update(
+            path=str(files / "other.csv")),
+         "reads a file, and it isn't known whether that is still as it was"),
+    ])
+    def test_a_file_that_may_be_another(self, flow, files, change, reason):
+        self.read(flow, path=files / "one.csv")
+        flow.save()
+        flow.edit(lambda _, manifest: change(files, manifest))
+        report = flow.check(("flograph.io.read_csv", *TWICE),
+                            version='"99.0"')
+        assert flow["A"].reason == reason
+        assert flow["B"].state == "unchecked" and report.exit_code() == 2
+
+    def test_a_network_drive_only_when_somebody_asks(self, flow, files,
+                                                     monkeypatch):
+        self.read(flow, path=files / "one.csv")
+        flow.save()
+        monkeypatch.setattr(check_module, "far_away", lambda path: True)
+        update = "flograph.io.read_csv", *TWICE
+        flow.check(update, version='"99.0"', quick=True)
+        assert "network drive" in flow["A"].reason
+        flow.check(update, version='"99.0"')
+        assert flow["A"].state == "moved"
+
+    @pytest.mark.skipif(os.name != "nt", reason="names of drives")
+    def test_what_is_on_a_network_drive(self, files):
+        assert check_module.far_away(r"\\server\share\one.csv")
+        assert not check_module.far_away(str(files / "one.csv"))
+        assert not check_module.far_away(str(files / "folder"))
+        assert not check_module.far_away(str(files / "gone.csv"))
+
+    def test_a_big_file_only_when_somebody_asks(self, flow, files,
+                                                monkeypatch):
+        self.read(flow, path=files / "one.csv")
+        flow.graph.set_drop_output("A", True)       # nothing says how big
+        flow.save()
+        size = (files / "one.csv").stat().st_size
+        monkeypatch.setattr(check_module, "QUICK_READ", size - 1)
+        flow.check(("flograph.io.read_csv", *TWICE), version='"99.0"',
+                   quick=True)
+        assert flow["A"].kind == "size"
+
+    def test_a_file_another_program_holds(self, flow, files):
+        """That it can't be read this minute is not the update's doing."""
+        self.read(flow, path=files / "one.csv")
+        flow.save()
+        flow.check(("flograph.io.read_csv", TWICE[0], "def run(ctx):\n    "
+                    "raise PermissionError('in use')\n\ndef before(ctx):"),
+                   version='"99.0"')
+        assert flow["A"].state == "unchecked"
+        assert flow["A"].reason == "reads a file that can't be opened just now"
+
+    def test_a_database_and_the_web_are_never_asked(self, flow, files):
+        base = files / "one.db"
+        with contextlib.closing(sqlite3.connect(base)) as db:
+            db.execute("create table t (n)")
+            db.commit()
+        for name, kind, params in (
+                ("auto", "read_file", {"path": str(base), "source": "table",
+                                       "table": "t"}),
+                ("said", "read_file", {"path": str(base), "format": "sqlite",
+                                       "source": "table", "table": "t"}),
+                ("own", "read_sqlite", {"path": str(base),
+                                        "query": "select * from t"})):
+            flow.add(name, f"flograph.io.{kind}", **params)
+        flow.save()
+        flow.check(*((f"flograph.io.{kind}", "def run(", "def run(")
+                     for kind in ("read_file", "read_sqlite")),
+                   version='"99.0"')
+        assert {f.reason for f in flow.report.findings.values()} == {
+            "reads a file"}
+
+    @pytest.mark.parametrize("quick", [True, False])
+    def test_an_address_by_wire_is_not_asked_either(self, flow, web, quick):
+        """It is only there once the step above it has given it. The page has
+        moved on since, and that is no doing of the update."""
+        flow.add("Address", "flograph.util.constant", value=web.address)
+        flow.add("A", "flograph.io.read_html", "Address")
+        flow.add("B", "says", "A")
+        flow.save()
+        web.asked.clear()
+        flow.check(("flograph.io.read_html", "def run(", "def run("),
+                   version='"99.0"', quick=quick)
+        assert web.asked == []
+        assert flow["A"].kind == "file"
+        assert flow["A"].reason == "reads an address on the web"
+        assert flow["B"].reason == "comes after A, which could not be checked"
+
+    def test_a_page_by_wire_is_not_the_address_beside_it(self, flow, files,
+                                                         web):
+        page = (files / "page.html").read_text()
+        flow.add("Page", "flograph.util.constant", value=page)
+        flow.add("A", "flograph.io.read_html", "Page", url=web.address)
+        flow.save()
+        flow.check(("flograph.io.read_html", "def run(", "def run("),
+                   version='"99.0"')
+        assert flow["A"].state == "same" and web.asked == []
+
+    @pytest.mark.parametrize("dropped", [False, True])
+    def test_a_file_that_is_replaced_during_the_check(self, flow, files,
+                                                      dropped):
+        """The first reader still had the old one."""
+        path = files / "one.csv"
+        for name in "AB":
+            flow.add(name, "flograph.io.read_csv", path=str(path))
+            flow.add(f"Below {name}", "says", name)
+            flow.graph.set_drop_output(name, dropped)
+        flow.save()
+
+        def tell(event):
+            if event["event"] == "step":
+                path.write_text("n\n1\n2\n3\n4000\n")
+        flow.check(("flograph.io.read_csv", "def run(", "def run("),
+                   version='"99.0"', tell=tell)
+        assert flow["Below A"].state == "same"
+        assert flow["B"].reason == "reads a file that has changed since"
+        assert flow["Below B"].kind == "below"
+
+    @pytest.mark.parametrize("meanwhile, reason", [
+        ("Path(path).write_text('n\\n4000\\n')", "reads a file that has "
+                                               "changed since"),
+        # half of it was there, or none of it
+        ("Path(path).write_text('n\\n'); raise ValueError('no rows')",
+         "reads a file that has changed since"),
+        ("Path(path).unlink(); raise FileNotFoundError(path)",
+         "reads a file that isn't there now"),
+    ])
+    def test_a_file_that_is_replaced_while_it_is_read(self, flow, files,
+                                                      meanwhile, reason):
+        self.read(flow, path=files / "one.csv")
+        flow.save()
+        flow.check(("flograph.io.read_csv", TWICE[0], f"""\
+def run(ctx):
+    from pathlib import Path
+    path = ctx.params["path"]
+    {meanwhile}
+    return before(ctx)
+
+def before(ctx):"""), version='"99.0"')
+        assert flow["A"].state == flow["B"].state == "unchecked"
+        assert flow["A"].reason == reason
+
+    @pytest.mark.parametrize("kind, params, inputs, named", [
+        ("read_csv", {"path": " a.csv "}, {}, ["a.csv"]),
+        ("read_csv", {"path": "https://example.com/a.csv"}, {}, None),
+        ("read_csv", {"path": "s3://bucket/a.csv"}, {}, None),
+        ("read_csv_folder", {"path": "a"}, {"path_input": "b"}, ["a", "b"]),
+        ("read_csv_folder", {"path": "a"}, {"path_input": "http://b"}, None),
+        ("read_html", {"url": "a.html"}, {}, ["a.html"]),
+        ("read_html", {"url": "http://b"}, {}, None),
+        ("read_html", {"url": "http://b"}, {"html": "<table></table>"}, []),
+        ("read_html", {"url": "a.html"}, {"html": "http://b"}, None),
+        ("read_html", {"url": ""}, {"html": "http://b?under=<5"}, None),
+        ("read_html", {"url": ""}, {"html": b"http://b/<n>"}, None),
+        ("read_file", {"path": "a.db.gz", "format": "auto"}, {}, None),
+        ("read_file", {"path": "a.txt", "format": "sqlite"}, {}, None),
+        ("read_file", {"path": "a.csv", "format": "auto"}, {}, ["a.csv"]),
+        ("read_sqlite", {"path": "a.db"}, {}, None),
+        ("read_pdf", {"path": "a.pdf"}, {}, None),
+        ("table", {}, {}, None),
+    ])
+    def test_what_a_step_reads(self, library, kind, params, inputs, named):
+        node = NodeInstance.create(library.get(f"flograph.io.{kind}"))
+        assert check_steps.files_of(node, params, inputs) == named
+        node.code_override = "#"
+        assert check_steps.files_of(node, params, inputs) is None
+
+
 # ------------------------------------------------------- a step that stops
 
 class TestStops:
@@ -961,6 +1265,22 @@ class TestStops:
         assert flow["C"].reason == "comes after B, which now stops with an error"
         assert flow["C"].because == ["B"]
         assert report.exit_code() == 1
+
+    def test_it_speaks_of_no_button(self, flow):
+        """The message of the step does, where one of two readings is to be
+        picked, but there is none in a list of what changes."""
+        flow.add("A", "table")
+        flow.add("B", "says", "A")
+        flow.save()
+        flow.check(("says", "return table", """import pandas as pd
+    from flograph.core.amounts import amounts
+    amounts(pd.Series(["19,910", "978"]), "vat", "sum")
+    return table"""))
+        assert flow["B"].reason == (
+            "now stops with an error: 'vat' is text, not numbers. '19,910' "
+            'can be read two ways: with Thousands mark "," it is 19910, with '
+            'Decimal mark "," it is 19.91. Put a Convert Types step in front '
+            "of this one, set the way that is right.")
 
     def test_only_on_what_it_is_given_now(self, flow):
         flow.add("A")
@@ -1518,6 +1838,11 @@ def tidy():
         "amount": [1.1, 2.2, 2.2, 0.1, -3.0, 7.7], "count": [3, 1, 1, 2, 2, 5]})
 
 
+def no_period():
+    """For the one that has a column of that name itself."""
+    return tidy().drop(columns="period")
+
+
 #: What to fill into a setting that wants a column, going by its name.
 COLUMN_FOR = [("date", "when"), ("start", "when"), ("finish", "when"),
               ("order", "when"), ("period", "period"), ("value", "amount"),
@@ -1545,10 +1870,12 @@ SETTINGS = {
                         "values": "amount"},
     "transform.rename_columns": {"mapping": "who = name"},
     "transform.replace_values": {"columns": "who", "pairs": "a = z"},
+    "viz.card": {"column": "amount"},
     "viz.chart_per_value": {"split_by": "where", "x": "who", "y": "amount"},
     "viz.chart_per_value_plotly": {"split_by": "where", "x": "who",
                                    "y": "amount"},
     "viz.gantt": {"task": "who", "start": "when", "duration": "count"},
+    "viz.sparkline_card": {"column": "amount"},
     "viz.tile_map": {"region_column": "where", "value_column": "amount"},
 }
 
@@ -1635,7 +1962,7 @@ class TestWhichStepsRun:
                          signals).run()
             return got
 
-        for table in (awkward, tidy):
+        for table in (awkward, tidy, no_period):
             for some in settings:
                 first = once(table, some)
                 if "out" in first:

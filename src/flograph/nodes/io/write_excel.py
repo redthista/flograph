@@ -11,7 +11,7 @@ a numbered copy, or overlaying cells onto the existing sheet.
 NODE = {
     "label": "Write Excel",
     "category": "IO",
-    "version": "1.0",
+    "version": "1.1",
     "inputs": [("table", "dataframe")],
     "outputs": [("table", "dataframe")],
 }
@@ -45,6 +45,8 @@ def run(ctx, table):
 
     import pandas as pd
 
+    from flograph.core.turns import alone_with
+
     p = ctx.params
     path = p["path"]
     if not path:
@@ -70,16 +72,18 @@ def run(ctx, table):
     writer_kwargs = {}
     if p.get("engine", "auto") != "auto":
         writer_kwargs["engine"] = p["engine"]
-    appending = (p.get("mode", "overwrite file") == "add sheet"
-                 and os.path.exists(path))
-    if appending:
-        # append mode is openpyxl-only in pandas
-        writer_kwargs.setdefault("engine", "openpyxl")
-        writer_kwargs["mode"] = "a"
-        writer_kwargs["if_sheet_exists"] = p.get("if_sheet_exists", "replace")
+    with alone_with(path, ctx):
+        appending = (p.get("mode", "overwrite file") == "add sheet"
+                     and os.path.exists(path))
+        if appending:
+            # append mode is openpyxl-only in pandas
+            writer_kwargs.setdefault("engine", "openpyxl")
+            writer_kwargs["mode"] = "a"
+            writer_kwargs["if_sheet_exists"] = p.get("if_sheet_exists",
+                                                     "replace")
 
-    with pd.ExcelWriter(path, **writer_kwargs) as writer:
-        table.to_excel(writer, **kwargs)
+        with pd.ExcelWriter(path, **writer_kwargs) as writer:
+            table.to_excel(writer, **kwargs)
     where = f"{path} sheet {sheet!r}"
     ctx.log(f"wrote {len(table)} rows to {where}"
             + (" (added to existing workbook)" if appending else ""))

@@ -70,7 +70,7 @@ works when editing by hand).
 NODE = {
     "label": "Slicer",
     "category": "Viz",
-    "version": "1.5",
+    "version": "1.6",
     "card": "slicer",
     "inputs": [("table", "dataframe", {"optional": True})],
     "outputs": [("table", "dataframe"), ("selected", "any"),
@@ -126,10 +126,11 @@ def run(ctx, table=None):
 
     from flograph.core.controls import lines_to_values
     from flograph.core.slicer import (as_filter, leaf_values, matches,
-                                      normalise, parse_path, paths_mask,
-                                      selected_paths, slicer_columns)
+                                      normalise, parse_path, path_label,
+                                      paths_mask, selected_paths,
+                                      slicer_columns)
 
-    columns = slicer_columns(ctx.params.get("column", ""))
+    columns = slicer_columns(ctx.params.get("column", ""), table)
     picked = normalise(selected_paths(ctx.params.get("selected", "")))
     if str(ctx.params.get("mode", "multi")).strip() == "single":
         # a hand-edited param could still hold more than one selection;
@@ -156,18 +157,19 @@ def run(ctx, table=None):
     if not columns:
         raise ValueError(
             "no column selected — set 'Column(s)' in the node's properties")
-    missing = [c for c in columns if c not in table.columns]
-    if missing:
-        available = ", ".join(str(c) for c in table.columns)
-        raise ValueError(
-            f"column {missing[0]!r} not in table (has: {available})")
 
     if not picked:
         return {"table": table, "selected": [], "filters": []}
 
+    deeper = [path for path in picked if len(path) > len(columns)]
+    if deeper:
+        ctx.lost(f"{path_label(deeper[0])!r} was ticked when Column(s) had "
+                 f"{len(deeper[0])} names. It has {len(columns)} now, so all "
+                 f"of {path_label(deeper[0][:len(columns)])!r} is kept. Tick "
+                 f"again what you want.")
     keep = paths_mask(table, columns, picked)
     filtered = table[keep]
-    where = ", ".join(repr(c) for c in columns)
+    where = ", ".join(repr(str(c)) for c in columns)
     ctx.log(f"slicer on {where}: kept {len(filtered)} of {len(table)} rows")
     return {"table": filtered, "selected": leaf_values(picked),
             "filters": [as_filter(columns, picked)]}

@@ -66,6 +66,7 @@ class GraphEvents:
         self.bypassed_changed = Event()  # (node_id: str, bypassed: bool)
         self.drop_output_changed = Event()  # (node_id: str, drop: bool)
         self.released_changed = Event()  # (node_id: str, released: bool)
+        self.lost_changed = Event()    # (node_id: str, lines: tuple[str, ...])
         self.preview_enabled_changed = Event()  # (node_id: str, enabled: bool)
         self.port_labels_changed = Event()  # (node_id: str)
         self.flow_pins_changed = Event()    # (node_id: str)
@@ -74,6 +75,7 @@ class GraphEvents:
         self.mark_changed = Event()    # (node_id: str)
         self.compact_view_changed = Event()  # (node_id: str)
         self.links_changed = Event()   # () — the derived Goto/From link set moved
+        self.date_order_changed = Event()  # (order: str) — see Graph.date_order
         self.dirty_changed = Event()   # (node_id: str, dirty: bool)
         # (node_id: str) — marked out of date when it was already. Nothing to
         # repaint; for the engine, which may still be keeping its last result.

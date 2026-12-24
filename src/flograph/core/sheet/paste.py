@@ -27,7 +27,7 @@ from typing import Callable, Optional
 
 from .formula import translate
 from .schema import is_formula
-from .values import as_date, format_number
+from .values import as_date, read_number, to_text
 
 WHAT = ("all", "values", "formats")
 OPS = ("none", "add", "subtract", "multiply", "divide")
@@ -40,17 +40,13 @@ def _number(text) -> Optional[float]:
     if isinstance(text, bool):             # TRUE/FALSE is not a number here
         return None
     if isinstance(text, (int, float)):
-        return float(text)
-    raw = str(text).strip()
-    if not raw:
-        return 0.0
-    try:
-        return float(raw)
-    except ValueError:
-        return None
+        return text
+    return read_number(str(text)) if str(text).strip() else 0.0
 
 
 def _apply(op: str, left: float, right: float) -> Optional[float]:
+    if op != "divide" and left % 1 == right % 1 == 0:
+        left, right = int(left), int(right)     # every digit of a long one
     if op == "add":
         return left + right
     if op == "subtract":
@@ -68,7 +64,7 @@ def combine(op: str, target_source: str, target_value, copied: str
     amount = _number(copied)
     if amount is None:                     # copied text: target untouched
         return None
-    shown = format_number(amount)
+    shown = to_text(amount)
     if is_formula(target_source):
         body = target_source.strip()[1:]
         return f"=({body}){_SYMBOL[op]}{shown}"
@@ -80,7 +76,7 @@ def combine(op: str, target_source: str, target_value, copied: str
         start = _number(target_value if target_value is not None
                         else target_source)
     if start is None:
-        moment = as_date(str(target_source))
+        moment = as_date(target_value) or as_date(str(target_source))
         if moment is not None and op in ("add", "subtract") \
                 and amount == int(amount):
             days = int(amount) if op == "add" else -int(amount)
@@ -89,8 +85,8 @@ def combine(op: str, target_source: str, target_value, copied: str
         return None                        # target text: untouched
     result = _apply(op, start, amount)
     if result is None:                     # dividing by zero
-        return f"={format_number(start)}/0"
-    return format_number(result)
+        return f"={to_text(start)}/0"
+    return to_text(result)
 
 
 def special_block(*, values: list[list[str]], at: tuple[int, int],

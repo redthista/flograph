@@ -4,9 +4,13 @@ Connect a Managed Folder, then choose its filename on the card. A wired
 filename overrides the choice, allowing a Choice or conditional node to
 select a lookup version. Table output connects to ordinary Join, Filter,
 and chart nodes. Original bytes and text are available for other readers.
+
+Clear the encoding to have a table's worked out: UTF-8, Unicode text (UTF-16)
+or Windows text. The log says which, unless it was UTF-8. With *Read as* set to
+text, an empty encoding means UTF-8.
 """
 NODE = {
-    "label": "Read Managed File", "category": "IO", "version": "1.3",
+    "label": "Read Managed File", "category": "IO", "version": "1.4",
     "card": "managed_reader",
     "inputs": [("folder", "object", {"suggest": ["flograph.io.managed_folder"]}),
                ("filename", "string", {"optional": True})],
@@ -39,11 +43,12 @@ def run(ctx, folder, filename=None):
     if fmt in ("bytes", "text"):
         table = pd.DataFrame()
         if fmt == "text":
-            data = data.decode(ctx.params.get("encoding", "utf-8"))
+            data = data.decode(ctx.params.get("encoding") or "utf-8")
     else:
         table = read_table(folder, name, format=fmt,
                            separator=ctx.params.get("separator", ","),
                            sheet=ctx.params.get("sheet", ""),
-                           encoding=ctx.params.get("encoding", "utf-8"))
+                           encoding=ctx.params.get("encoding", "utf-8"),
+                           ctx=ctx)
     ctx.log(f"Read {name}")
     return {"table": table, "data": data}

@@ -7,6 +7,7 @@
   - [[After an Update]]
 - **Building flows**
   - [[Nodes and the Library]]
+  - [[Numbers Dates and Blanks|Numbers, Dates and Blanks]]
   - [[The Table Spreadsheet]]
   - [[Managed Folders]]
   - [[Flow Variables]]

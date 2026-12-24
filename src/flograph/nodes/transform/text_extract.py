@@ -7,12 +7,13 @@ email (*after* `@`), the extension off a filename (*after last* `.`), an area
 code from a phone number (*between* `(` and `)`).
 
 The result lands in a new column, named `<column>.extract` unless you set
-*Output column*. Rows where the delimiter isn't found come back empty.
+*Output column*. Rows where the delimiter isn't found come back empty. A whole
+number is read as 1001, also where a blank in its column made it 1001.0.
 """
 NODE = {
     "label": "Text Extract",
     "category": "Transform",
-    "version": "1.0",
+    "version": "1.1",
     "inputs": [("table", "dataframe")],
     "outputs": [("table", "dataframe")],
 }
@@ -45,17 +46,20 @@ PARAMS = [
 def run(ctx, table):
     import pandas as pd
 
-    p = ctx.params
-    col = p["column"].strip()
-    if not col:
-        raise ValueError("no column selected — set 'Column'")
-    if col not in table.columns:
-        raise ValueError(f"column {col!r} not in table")
+    from flograph.core import headings
+    from flograph.core.amounts import whole_text
 
-    s = table[col].astype("string")
+    p = ctx.params
+    if not p["column"].strip():
+        raise ValueError("no column selected — set 'Column'")
+    col = headings.find(table, p["column"])
+
     mode = p["mode"]
     d1 = p["delimiter"]
     d2 = p["delimiter_end"] or d1
+    # at a point, 12.0 is meant to come apart as 12.5 does
+    s = table[col].astype("string") \
+        if "delimiter" in mode and "." in d1 + d2 else whole_text(table[col])
     from_end = p["from_end"]
 
     def before(text):
@@ -105,7 +109,8 @@ def run(ctx, table):
         raise ValueError(f"unknown mode: {mode!r}")
 
     result = table.copy(deep=False)
-    name = p["output_column"].strip() or f"{col}.extract"
+    called = col.strip() if isinstance(col, str) else headings.reads(col)
+    name = p["output_column"].strip() or f"{called}.extract"
     result[name] = out.values
     ctx.log(f"{col!r} → {name!r} ({mode.lower()})")
     return result

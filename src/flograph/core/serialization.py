@@ -291,6 +291,8 @@ def graph_to_dict(graph: Graph) -> dict[str, Any]:
             # Where `${env:NAME}` reads its secrets from — the path only.
             # The values stay in that file and never enter this one.
             "env_path": graph.env_path,
+            # "day" or "month": what 03/04/2026 is in this flow
+            **({"date_order": graph.date_order} if graph.date_order else {}),
             # what the Flo Assistant may see, only when it isn't the default
             **({"ai_privacy": graph.ai_privacy} if graph.ai_privacy else {}),
             # the tab bar's group colours, only when there are any
@@ -437,6 +439,9 @@ def graph_from_dict(data: dict[str, Any], registry: NodeRegistry) -> Graph:
     # Absent in files written before variables existed, which is what the
     # empty default means anyway: use the per-user secrets file.
     graph.env_path = str(payload.get("env_path", "") or "")
+    # Absent in files from before there was a choice, and it stays so here:
+    # which order this PC writes is not for the file to say.
+    graph.set_date_order(payload.get("date_order"))
     # absent before the Flo Assistant, and whenever it is the default
     raw_privacy = payload.get("ai_privacy")
     if isinstance(raw_privacy, dict):

@@ -17,11 +17,14 @@ cohorts of different sizes compare at a glance (period 0 is always 1.0).
 **Cohort by** and **Count periods in** can differ — monthly cohorts measured
 week by week. **Smallest cohort** drops cohorts with fewer people than that,
 so a cohort of three doesn't swing the chart.
+
+Text is read as dates in the flow's date order. Rows without a person or a
+date are left out, and the step says how many dates it could not read.
 """
 NODE = {
     "label": "Cohort Analysis",
     "category": "Transform",
-    "version": "1.0",
+    "version": "1.1",
     "inputs": [("table", "dataframe")],
     "outputs": [("table", "dataframe"), ("retention", "dataframe")],
 }
@@ -60,9 +63,11 @@ def _label(periods, unit):
 
 
 def run(ctx, table):
-    import warnings
-
     import pandas as pd
+
+    from flograph.core.dates import to_dates
+    from flograph.core.headings import find
+    from flograph.core.pairing import blank
 
     p = ctx.params
     who = str(p["user_id"]).strip()
@@ -71,17 +76,20 @@ def run(ctx, table):
         raise ValueError("no column selected — set 'Person column'")
     if not col:
         raise ValueError("no column selected — set 'Date column'")
-    for name in (who, col):
-        if name not in table.columns:
-            raise ValueError(f"column {name!r} not in table")
+    who, col = find(table, who), find(table, col)
     if who == col:
         raise ValueError("the person and date columns must differ")
+    for name in ("cohort", "period"):
+        if name in table.columns:
+            raise ValueError(
+                f"the table already has a column called {name!r}, which is "
+                "what this step calls one of its own. Give it another name "
+                "first, with Rename Columns")
 
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", UserWarning)
-        dates = pd.to_datetime(table[col], errors="coerce")
-    if dates.isna().all():
-        raise ValueError(f"column {col!r} has no values that parse as dates")
+    dates = pd.to_datetime(to_dates(table[col], col, ctx))
+    if len(dates) and dates.isna().all():
+        raise ValueError(f"column {str(col)!r} has no values that parse as "
+                         "dates")
     if dates.dt.tz is not None:
         dates = dates.dt.tz_localize(None)
 
@@ -90,7 +98,7 @@ def run(ctx, table):
     if period_unit == "same as cohort":
         period_unit = cohort_unit
 
-    keep = dates.notna() & table[who].notna()
+    keep = dates.notna() & ~blank(table[who])
     dropped = int((~keep).sum())
     work = table[keep].copy()
     dates = dates[keep]
@@ -108,9 +116,14 @@ def run(ctx, table):
     if len(small):
         work = work[~work["cohort"].isin(small)]
         sizes = sizes.drop(small)
-    if work.empty:
+    if work.empty and len(small):
         raise ValueError(
             "no cohort has at least 'Smallest cohort' people — lower it")
+    if work.empty:
+        ctx.log("no rows with a person and a date, so there are no cohorts")
+        return {"table": work, "retention": pd.DataFrame(
+            {"cohort": pd.Series(dtype="str"),
+             "cohort_size": pd.Series(dtype="int64")})}
 
     active = (work.groupby(["cohort", "period"])[who].nunique()
               .unstack("period").sort_index(axis=1))

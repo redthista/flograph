@@ -2,7 +2,9 @@
 visuals downstream), Card (big painted KPI value) and Table Spec (spec grid
 on the canvas)."""
 import json
+from decimal import Decimal
 
+import pandas as pd
 import pytest
 from PySide6.QtCore import QPoint, QSize, Qt
 from PySide6.QtGui import QResizeEvent, QUndoStack
@@ -11,6 +13,7 @@ from PySide6.QtWidgets import QApplication
 from flograph.core import Graph, NodeRegistry, Page, Tile
 from flograph.ui.canvas import NodeGraphScene
 from flograph.ui.dashboard import default_tile_port, default_tile_size
+from flograph.ui.inspector.object_view import ObjectView
 from flograph.ui.mainwindow import MainWindow
 
 REGIONS = {"columns": ["region", "units"],
@@ -1258,7 +1261,46 @@ class TestKpiCard:
         assert kpi_text(0.0000123456789, "") == "0.0000123457"
         assert kpi_text(-0.5, "") == "-0.5"
         assert kpi_text(0.0, "") == "0"
-        assert kpi_text(float("nan"), "") == "nan"
+
+    @pytest.mark.parametrize("nothing", [
+        None, float("nan"), pd.NaT, pd.NA, Decimal("nan")], ids=repr)
+    @pytest.mark.parametrize("fmt", ["", ",.2f", ".1%", "%d %b"])
+    def test_a_card_without_a_value_says_so(self, nothing, fmt):
+        from flograph.ui.canvas.node_item import kpi_text
+        assert kpi_text(nothing, fmt) == "No value"
+
+    @pytest.mark.parametrize("value, shown", [
+        ("nan", "nan"), ("None", "None"), ("", ""), (True, "True"),
+        (float("inf"), "inf"), (Decimal("1.50"), "1.50"),
+        (pd.Timestamp("2026-04-03"), "2026-04-03 00:00:00"),
+        ([1, 2], "[1, 2]")])
+    def test_a_value_is_not_taken_for_none(self, value, shown):
+        from flograph.ui.canvas.node_item import kpi_text
+        assert kpi_text(value, "") == shown
+
+    @pytest.mark.parametrize("how", ["First", "Max", "Average"])
+    def test_no_rows_no_value(self, qtbot, window, how):
+        source = window.registry.instantiate("flograph.io.table", pos=(0, 0))
+        card = window.registry.instantiate("flograph.viz.card", pos=(400, 0))
+        for node in (source, card):
+            window.graph.add_node(node)
+        window.graph.set_param(source.id, "data", json.dumps(
+            {**REGIONS, "rows": []}))
+        window.graph.set_param(card.id, "column", "units")
+        window.graph.set_param(card.id, "aggregation", how)
+        window.graph.connect(source.id, "table", card.id, "table")
+        with qtbot.waitSignal(window.engine.run_finished, timeout=20000):
+            window.engine.run_all()
+        item = window.scene.node_items[card.id]
+        assert item._kpi_has_value and item._kpi_text() == "No value"
+        item.setSelected(True)
+        panel = window.inspector_panel
+        assert "No value" in panel._header.text()
+        assert panel.findChild(ObjectView).toPlainText() == "No value"
+        # a value that is still in the file is not one that isn't there
+        window.engine.cache.get(card.id).outputs = {}
+        window._refresh_node_card(card.id)
+        assert not item._kpi_has_value
 
     def test_caption_falls_back_to_aggregation_of_column(self, env, registry):
         graph, stack, scene = env

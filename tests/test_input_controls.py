@@ -675,6 +675,32 @@ class TestRunning:
             widget = window.scene.node_items[node.id]._control_widget
             assert output(window, node) == widget._read(), kind
 
+    @pytest.mark.parametrize("kind", ["multi_choice", "checklist"])
+    @pytest.mark.parametrize("stored, handed_on", [
+        (["2026", "2025"], ["2025", "2026"]),
+        (["gone", "2026.0", "2025.0"], ["2025", "2026", "gone"]),
+        (["2026.0", "2026"], ["2026"]),         # two ticks on one box
+        (["2024.0"], ["2024.0"]),               # not one of theirs
+        ([], ["2025", "2026"])])
+    def test_ticks_go_on_as_the_card_shows_them(
+            self, qtbot, window, kind, stored, handed_on):
+        node = window.graph.add_node(
+            window.registry.instantiate(f"flograph.input.{kind}"))
+        window.graph.set_param(node.id, "items", "2025\n2026")
+        window.graph.set_param(node.id, "value", json.dumps(stored))
+        run_all(qtbot, window)
+        assert output(window, node) == handed_on
+        widget = window.scene.node_items[node.id]._control_widget
+        assert json.loads(widget._read()) == (handed_on if stored else [])
+
+    @pytest.mark.parametrize("emits, handed_on", [
+        ("text", "2026"), ("number", 2026)])
+    def test_so_does_a_pick(self, qtbot, window, emits, handed_on):
+        node = add_control(window, "choice", items="2025\n2026",
+                           value="2026.0", value_type=emits)
+        run_all(qtbot, window)
+        assert output(window, node) == handed_on
+
     def test_moving_a_control_reruns_what_it_feeds(self, qtbot, window):
         control = add_control(window, "number", value=2,
                               minimum=0, maximum=10)

@@ -1,17 +1,30 @@
 """Read Excel
 
 Load a sheet from an Excel workbook (.xlsx, .xls, .xlsb, .ods) into a
-DataFrame. Requires the optional `openpyxl` dependency for .xlsx.
+DataFrame. **Engine** auto reads with calamine where it is installed, and
+otherwise with openpyxl; both give the same table.
 
 Sheet takes a name, a 0-based index, or * to load every sheet stacked
-into one table with a leading `sheet` column. Columns takes names or
+into one table with a leading `sheet` column. The sheets' columns are lined
+up by heading, and the log says which sheets lack one. Columns takes names or
 Excel letter ranges (e.g. `A:C,F`). Column types take one
 `column = dtype` per line; lines starting with # are ignored.
+
+**Parse dates** reads the columns you name in the flow's date order, the whole
+column one way; cells that are dates in the workbook stay as they are. A cell
+that is no date is left blank, and a date that can't be in that order stops
+the step. **Columns**, **Parse dates** and **Index column** find a heading by
+how it reads, so spaces round it don't matter, and nor does it whether 2025 is
+a number or text. Put a heading that has a comma in it in quotes:
+`region, "Net, GBP"`.
+
+A code that is a number in some cells and the same digits as text in others is
+text in all of them, so that 4000 is one code.
 """
 NODE = {
     "label": "Read Excel",
     "category": "IO",
-    "version": "1.0",
+    "version": "1.1",
     "inputs": [],
     "outputs": [("table", "dataframe")],
 }
@@ -45,91 +58,25 @@ PARAMS = [
 ]
 
 
-def _list(raw):
-    return [c.strip() for c in (raw or "").split(",") if c.strip()]
-
-
-def _mapping(text):
-    mapping = {}
-    for lineno, line in enumerate((text or "").splitlines(), 1):
-        line = line.strip()
-        if not line or line.startswith("#"):
-            continue
-        col, sep, dtype = line.partition("=")
-        col, dtype = col.strip(), dtype.strip()
-        if not sep or not col or not dtype:
-            raise ValueError(
-                f"column types line {lineno}: expected 'column = dtype', got {line!r}")
-        mapping[col] = dtype
-    return mapping
-
 
 def run(ctx):
-    import pandas as pd
+    from flograph import readers
 
     p = ctx.params
     path = p["path"]
     if not path:
         raise ValueError("no file selected — set 'Excel file' in the node's properties")
 
-    sheet = (p.get("sheet_name") or "0").strip() or "0"
-    if sheet == "*":
-        sheet_arg = None  # every sheet, as {name: frame}
-    elif sheet.lstrip("-").isdigit():
-        sheet_arg = int(sheet)
-    else:
-        sheet_arg = sheet
-
-    kwargs = {"header": 0 if p.get("header", True) else None}
-    engine = None if p.get("engine", "auto") == "auto" else p["engine"]
-    if p.get("skiprows", 0):
-        kwargs["skiprows"] = int(p["skiprows"])
-    if p.get("nrows", 0):
-        kwargs["nrows"] = int(p["nrows"])
-    columns_raw = (p.get("columns") or "").strip()
-    if columns_raw:
-        # letter ranges (A:C) go through as a string; otherwise a name list
-        kwargs["usecols"] = (columns_raw if ":" in columns_raw
-                             else _list(columns_raw))
-    index_col = (p.get("index_col") or "").strip()
-    if index_col:
-        kwargs["index_col"] = int(index_col) if index_col.isdigit() else index_col
-    na_values = _list(p.get("na_values"))
-    if na_values:
-        kwargs["na_values"] = na_values
-    parse_dates = _list(p.get("parse_dates"))
-    if parse_dates:
-        kwargs["parse_dates"] = parse_dates
-    dtypes = _mapping(p.get("dtypes"))
-    if dtypes:
-        kwargs["dtype"] = dtypes
-    if (p.get("decimal") or ".") != ".":
-        kwargs["decimal"] = p["decimal"]
-    if p.get("thousands", ""):
-        kwargs["thousands"] = p["thousands"]
-
-    if sheet_arg is None:
-        # Every sheet. pandas would take them all in one read_excel call, but
-        # then the whole wait is one opaque step — and this is the parameter
-        # people point at a fat workbook. Reading them one at a time costs the
-        # same (the workbook is opened once either way, measured within noise)
-        # and leaves somewhere to report from.
-        with pd.ExcelFile(path, engine=engine) as workbook:
-            names = list(workbook.sheet_names)
-            if not names:
-                raise ValueError(f"no sheets in {path}")
-            frames = []
-            for index, name in enumerate(names):
-                ctx.check_cancelled()
-                ctx.progress(index / len(names))
-                frame = workbook.parse(name, **kwargs)
-                frame.insert(0, "sheet", name)
-                frames.append(frame)
-        table = pd.concat(frames, ignore_index=True)
-        ctx.log(f"loaded {len(table)} rows x {len(table.columns)} columns "
-                f"from {len(names)} sheet(s): {', '.join(names)}")
-    else:
-        table = pd.read_excel(path, sheet_name=sheet_arg, engine=engine, **kwargs)
-        ctx.log(f"loaded {len(table)} rows x {len(table.columns)} columns "
-                f"from sheet {sheet!r}")
+    sheet = readers.sheet_of(p.get("sheet_name"))
+    sheets = readers.read_excel(ctx, path, sheet=sheet, engine=p.get("engine"),
+                                **readers.excel_settings(p))
+    names, tables = zip(*sheets)
+    many = sheet is None
+    table = readers.stack(ctx, tables, [f"sheet {name}" for name in names],
+                          added={"sheet": names} if many else None,
+                          parse_dates=p.get("parse_dates"),
+                          index=p.get("index_col"))
+    ctx.log(f"loaded {len(table)} rows x {len(table.columns)} columns from "
+            + (f"{len(names)} sheet(s): {', '.join(names)}" if many
+               else f"sheet {str(sheet)!r}"))
     return table

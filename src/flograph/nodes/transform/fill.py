@@ -9,12 +9,12 @@ back into a real column you can group on.
 *Down* carries each value forward onto the blank rows below it; *Up* carries
 it backward onto the blanks above. Leave *Columns* empty to fill every
 column. Only missing values are touched — a cell that already has a value is
-never overwritten.
+never overwritten. The log has the number of cells filled in each column.
 """
 NODE = {
     "label": "Fill",
     "category": "Transform",
-    "version": "1.0",
+    "version": "1.1",
     "inputs": [("table", "dataframe")],
     "outputs": [("table", "dataframe")],
 }
@@ -29,26 +29,30 @@ PARAMS = [
 
 
 def run(ctx, table):
-    import pandas as pd
+    from flograph.core import headings
+    from flograph.core.pairing import blank
 
     p = ctx.params
-    names = [c.strip() for c in p["columns"].split(",") if c.strip()]
-    if not names:
-        names = list(table.columns)
-    missing = [c for c in names if c not in table.columns]
-    if missing:
-        raise ValueError(f"columns not in table: {missing}")
+    names = headings.find_all(table, p["columns"], ctx, each=True)
+    # by place: a heading may be there twice
+    places = table.columns.get_indexer_for(names) if names \
+        else range(table.shape[1])
 
     down = p["direction"] == "Down"
     result = table.copy(deep=False)
+    counts = []
+    for at in places:
+        s = table.iloc[:, at]
+        if p["treat_blank_as_missing"]:
+            empty_text = blank(s) & s.notna()
+            if empty_text.any():
+                s = s.mask(empty_text)
+        filled = s.ffill() if down else s.bfill()
+        result.isetitem(at, filled)
+        count = int(s.isna().sum() - filled.isna().sum())
+        if count:
+            counts.append(f"{headings.reads(table.columns[at])} {count:,}")
 
-    textlike = (lambda s: s.dtype == object
-                or pd.api.types.is_string_dtype(s))
-    for col in names:
-        s = result[col]
-        if p["treat_blank_as_missing"] and textlike(s):
-            s = s.mask(s.astype("string").str.strip() == "")
-        result[col] = s.ffill() if down else s.bfill()
-
-    ctx.log(f"filled {p['direction'].lower()} on {len(names)} column(s)")
+    ctx.log(f"filled {p['direction'].lower()} on {len(places)} column(s)"
+            + (f": {headings.some(counts, 10)}" if counts else ""))
     return result

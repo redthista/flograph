@@ -21,7 +21,7 @@ lands in the saved graph; `${env:NAME}` works too.
 NODE = {
     "label": "Dataiku Source",
     "category": "Connect",
-    "version": "1.1",
+    "version": "1.2",
     "inputs": [],
     "outputs": [("table", "dataframe")],
 }
@@ -83,10 +83,9 @@ PARAMS = [
 
 
 def run(ctx):
-    import io
-
     import pandas as pd
 
+    from flograph import readers
     from flograph.nodes.connect import _dataiku
 
     p = ctx.params
@@ -168,13 +167,13 @@ def run(ctx):
         with project.get_managed_folder(fid).get_file(path) as resp:
             data = resp.raw.read() if hasattr(resp, "raw") else resp.content
         parse = p.get("parse", "csv")
-        bio = io.BytesIO(data)
         if parse == "csv":
-            df = pd.read_csv(bio)
+            df = readers.read_csv(ctx, data, **readers.csv_settings(
+                {}, ",", "auto"))
         elif parse == "json":
-            df = pd.read_json(bio)
+            df = readers.read_json(ctx, data, layout=None)
         elif parse == "parquet":
-            df = pd.read_parquet(bio)
+            df = readers.read_parquet(ctx, data)
         else:  # text — one row per line
             text = data.decode("utf-8", "replace")
             df = pd.DataFrame({"line": text.splitlines()})

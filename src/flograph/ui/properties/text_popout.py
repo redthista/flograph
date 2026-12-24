@@ -32,6 +32,7 @@ from PySide6.QtWidgets import (
 )
 
 from flograph.core.text_assist import TextAssist
+from ..controls import flow_of, follow_order, in_order
 from ..editor.code_editor import CodeEditor
 from ..editor.find_bar import FindBar
 from ..editor.rules_highlighter import RulesHighlighter
@@ -174,6 +175,8 @@ class TextPopOut(QDialog):
         self._lint_timer.setSingleShot(True)
         self._lint_timer.setInterval(LINT_DELAY_MS)
         self._lint_timer.timeout.connect(self.run_lint)
+        if (flow := flow_of(self)) is not None:
+            follow_order(flow, self)
         editor.textChanged.connect(self._lint_timer.start)
         self.run_lint()
 
@@ -240,6 +243,9 @@ class TextPopOut(QDialog):
 
     # ---------------------------------------------------------------- lint
 
+    def date_order_changed(self) -> None:
+        self.run_lint()
+
     def run_lint(self) -> None:
         lint = self.assist.lint
         if lint is None:
@@ -247,7 +253,8 @@ class TextPopOut(QDialog):
             self.status.setText("")
             return
         try:
-            found = list(lint(self.editor.toPlainText(), self._sample))
+            with in_order(self):
+                found = list(lint(self.editor.toPlainText(), self._sample))
         except Exception as exc:  # a lint must never cost the user the editor
             self.editor.set_diagnostics([])
             self._say(f"Couldn't check this text ({exc})", WARNING_INK)

@@ -7,6 +7,8 @@ from typing import Any
 from PySide6.QtGui import QFontDatabase
 from PySide6.QtWidgets import QPlainTextEdit
 
+from ..canvas.node_item import NO_VALUE, no_value
+
 MAX_CHARS = 50_000
 #: a string or bytes *inside* a container longer than this shows as its
 #: start and its length — a data: URI or an image's bytes is a screenful of
@@ -53,7 +55,8 @@ class ObjectView(QPlainTextEdit):
 
     def set_value(self, value: Any) -> None:
         try:
-            text = pprint.pformat(_elide(value), width=100)
+            text = (NO_VALUE if no_value(value)
+                    else pprint.pformat(_elide(value), width=100))
         except Exception:
             text = repr(value)
         if len(text) > MAX_CHARS:

@@ -22,11 +22,16 @@ printed into a report, and in a browser with the app closed.
 **Click a line** to filter — that contender goes to **selected**, and
 **table** is your rows cut down to it. Colours and type come from a
 **Visual Style** node on the `style` input.
+
+Rows for the same contender in the same period are added together before
+anybody is ranked, and the log says so. The number may be text if it is
+plain digits; one written £1,250 or 12% needs Convert Types in front. A row
+with a number but no contender or no period is left out, and the step says so.
 """
 NODE = {
     "label": "Bump Chart",
     "category": "Viz",
-    "version": "1.0",
+    "version": "1.1",
     "card": "webview",
     "interactive": True,
     "inputs": [("table", "dataframe"),
@@ -94,20 +99,71 @@ _DOT = 15.0
 _NAME_SIZE = 24.0        # the contenders' names down each edge
 
 
-def _pick_columns(rows, params):
+def _named(ctx, table, *settings):
+    """The columns these settings name, "" for one left empty."""
+    from flograph.core.headings import find
+
+    names = [str(ctx.params.get(setting, "") or "") for setting in settings]
+    return [str(find(table, name)) if name.strip() else "" for name in names]
+
+
+def _texts(table, column):
+    """A column as the names drawn, "" where there is none."""
+    from flograph.core.conditions import shown_text
+    from flograph.core.headings import find
+    from flograph.core.svgplot import text_of
+
+    return shown_text(table[find(table, column)]).map(text_of)
+
+
+def _figures(ctx, table, column):
+    """A column as numbers, None where a cell is blank."""
+    from flograph.core.amounts import amounts, is_number, read
+    from flograph.core.headings import find
+    from flograph.core.svgplot import to_number
+
+    cells = amounts(table[find(table, column)], column, "chart", ctx,
+                    plain=True)
+    return [to_number(cell) for cell in
+            (read(cells) if is_number(cells) else cells)]
+
+
+def _first_number(ctx, table, rows, taken):
+    """The first other column with a number in it, for a setting left empty.
+    The log names the ones that hold amounts as text."""
+    from flograph.core.amounts import value_columns
+    from flograph.core.svgplot import to_number
+
+    others = table.loc[:, [str(c) not in taken for c in table.columns]]
+    found = next((c for c in map(str, others.columns)
+                  if any(to_number(row.get(c)) is not None for row in rows)),
+                 "")
+    value_columns(others.loc[:, [str(c) != found for c in others.columns]],
+                  ctx=ctx)
+    return found
+
+
+def _say_added(ctx, rows_in):
+    """Which places on the chart had more than one row, in the log."""
+    several = [(name, when, rows) for (name, when), rows in rows_in.items()
+               if rows > 1]
+    if several:
+        name, when, rows = several[0]
+        ctx.log(f"added up {rows} rows for '{name}' in '{when}'"
+                + (f", and {len(several) - 1:,} more like it"
+                   if len(several) > 1 else ""))
+
+
+def _pick_columns(ctx, table, rows):
     """Contender, period and value — named, or worked out from the table."""
     from flograph.core.svgplot import to_number
 
-    columns = list(rows[0].keys()) if rows else []
-    label = str(params.get("label_column", "") or "").strip()
-    period = str(params.get("period_column", "") or "").strip()
-    value = str(params.get("value_column", "") or "").strip()
-    for name, what in ((label, "Contender"), (period, "Period"),
-                       (value, "Ranked by")):
-        if name and name not in columns:
-            raise ValueError(f"no column called {name!r} for {what} — the "
-                             "table has: " + ", ".join(map(str, columns)))
+    label, period, value = _named(ctx, table, "label_column",
+                                  "period_column", "value_column")
+    if not rows:
+        return label, period, value
 
+    columns = list(dict.fromkeys(map(str, table.columns)))
     texty = [c for c in columns
              if any(to_number(row.get(c)) is None and row.get(c) is not None
                     for row in rows)]
@@ -116,10 +172,7 @@ def _pick_columns(rows, params):
     if not period:
         period = next((c for c in texty if c != label), "")
     if not value:
-        value = next((c for c in columns
-                      if c not in (label, period)
-                      and any(to_number(row.get(c)) is not None
-                              for row in rows)), "")
+        value = _first_number(ctx, table, rows, {label, period})
 
     if not label:
         raise ValueError("a bump chart needs a Contender column — the thing "
@@ -262,51 +315,71 @@ def _draw(names, periods, places, values, params, tok, colours, picked, mode):
 
 
 def run(ctx, table, style=None):
-    import pandas as pd
-
     from flograph.core import infographic, svgplot, visual_style
     from flograph.core.controls import selected_values
 
     params = ctx.params
     rows = infographic.rows_from_frame(table)
+    label, period, value = _pick_columns(ctx, table, rows)
+
+    merged_style = visual_style.merge_styles(
+        style if visual_style.is_style(style) else None, None)
+    tok = visual_style.tokens(merged_style)
+    headings = {name: str(params.get(name, "") or "")
+                for name in ("title", "subtitle")}
     if not rows:
-        raise ValueError("nothing to draw — the table is empty")
-    label, period, value = _pick_columns(rows, params)
+        ctx.log("no rows to draw")
+        return {"html": svgplot.chart_page(
+                    "<div class='note'>No rows to draw</div>", tok,
+                    **headings),
+                "table": table, "selected": [], "style": merged_style}
 
     # Periods in the order the table has them, so an upstream sort decides
     # what "left to right" means — dates, quarters, seasons and made-up
     # names all order themselves differently, and only the flow knows how.
-    periods = []
-    for row in rows:
-        key = row.get(period)
-        text = svgplot.text_of(key)
-        if text and text not in periods:
-            periods.append(text)
+    whens = _texts(table, period)
+    periods = [text for text in dict.fromkeys(whens) if text]
     if not periods:
         raise ValueError(f"{period!r} has no periods to plot")
 
+    # One number for each contender in each period, or the second row for one
+    # would push everybody below it down a place.
+    contenders = _texts(table, label)
+    totals, rows_in, nameless = {}, {}, []
+    for name, when, number in zip(contenders, whens,
+                                  _figures(ctx, table, value)):
+        if number is None:
+            continue
+        if not name or not when:
+            nameless.append(number)
+            continue
+        spot = (name, when)
+        rows_in[spot] = rows_in.get(spot, 0) + 1
+        totals[spot] = totals[spot] + number if spot in totals else number
+    _say_added(ctx, rows_in)
+    if nameless:
+        ctx.lost(f"{len(nameless):,} of {len(rows):,} rows have nothing in "
+                 f"'{label}' or '{period}' and are not ranked "
+                 f"({sum(nameless):,g} of '{value}'). Missing Values can "
+                 f"fill them in.")
+
     highest = str(params.get("best", "the highest")) != "the lowest"
-    ranks = svgplot.rank_within(rows, group=period, value=value,
-                                highest_first=highest)
+    ranks = svgplot.rank_within(
+        [{"when": when, "number": number}
+         for (_, when), number in totals.items()],
+        group="when", value="number", highest_first=highest)
     top = int(params.get("top", 0) or 0)
 
     places: dict[str, dict[int, int]] = {}
     values: dict[str, dict[int, float]] = {}
-    for index, row in enumerate(rows):
-        if index not in ranks:
-            continue
-        name = svgplot.text_of(row.get(label))
-        when = svgplot.text_of(row.get(period))
-        if not name or when not in periods:
-            continue
+    at = {when: column for column, when in enumerate(periods)}
+    for index, ((name, when), number) in enumerate(totals.items()):
         place = ranks[index]
         if top and place > top:
             continue
-        column = periods.index(when)
-        places.setdefault(name, {})[column] = place
-        values.setdefault(name, {})[column] = svgplot.to_number(row.get(value))
+        places.setdefault(name, {})[at[when]] = place
+        values.setdefault(name, {})[at[when]] = number
 
-    places = {name: row for name, row in places.items() if row}
     if not places:
         raise ValueError(
             "nothing to rank — no row has both a contender and a number"
@@ -315,17 +388,13 @@ def run(ctx, table, style=None):
     # First seen at its best place, so the leaders take the first palette
     # colours and the legend reads top-down.
     names = sorted(places, key=lambda n: (min(places[n].values()), n))
-
-    merged_style = visual_style.merge_styles(
-        style if visual_style.is_style(style) else None, None)
-    tok = visual_style.tokens(merged_style)
     colours = svgplot.series_colours(names, tok["palette"])
 
     picked = selected_values(params.get("selected", ""))
     mode = str(params.get("on_click", "select one") or "nothing")
     if mode == "nothing":
         picked = []
-    picked = [name for name in picked if name in places]
+    picked = infographic.still_drawn(ctx, picked, places)
 
     drawing = _draw(names, periods, places, values, params, tok, colours,
                     picked, mode)
@@ -353,23 +422,18 @@ def run(ctx, table, style=None):
             note += f" — nobody changed place between {first} and {last}"
 
     html = svgplot.chart_page(
-        drawing, tok,
-        title=str(params.get("title", "") or ""),
-        subtitle=str(params.get("subtitle", "") or ""),
+        drawing, tok, **headings,
         legend_html=legend_html, note=note, mode=mode, picked=picked)
 
     ctx.log(f"{len(names)} contender(s) ranked over {len(periods)} period(s), "
-            f"{first} to {last}, by {value}"
+            f"{first} to {last}, by {value.strip()}"
             + (f" (top {top} only)" if top else ""))
 
     filtered = table
-    if picked and label in table.columns:
-        keep = table[label].astype(str).str.strip().isin(set(picked))
-        filtered = table[keep]
+    if picked:
+        filtered = table[contenders.isin(picked)]
         ctx.log(f"clicked {', '.join(picked)}: kept {len(filtered)} of "
                 f"{len(table)} rows")
-    elif picked:
-        filtered = pd.DataFrame(columns=table.columns)
 
     return {"html": html, "table": filtered, "selected": picked,
             "style": merged_style}

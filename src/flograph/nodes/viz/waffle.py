@@ -22,13 +22,17 @@ dashboard tile, printed into a report, and in a browser with the app closed.
 **Click a square** — or a key in the legend — to filter: that category goes
 to **selected**, and **table** is your rows cut down to it.
 
+A **Value** held as text is read if it is plain digits; one written £1,250
+or 12% needs Convert Types in front. A row with a value but no category is
+left out, and the step says so.
+
 Colours, type and corner radius come from a **Visual Style** node on the
 `style` input, so a whole page of visuals can be re-themed from one place.
 """
 NODE = {
     "label": "Waffle",
     "category": "Viz",
-    "version": "1.0",
+    "version": "1.1",
     "card": "webview",
     "interactive": True,
     "inputs": [("table", "dataframe"),
@@ -99,23 +103,58 @@ _STEP = 10.0
 _GAP = 1.6
 
 
-def _pick_columns(rows, params):
+def _named(ctx, table, *settings):
+    """The columns these settings name, "" for one left empty."""
+    from flograph.core.headings import find
+
+    names = [str(ctx.params.get(setting, "") or "") for setting in settings]
+    return [str(find(table, name)) if name.strip() else "" for name in names]
+
+
+def _texts(table, column):
+    """A column as the names drawn, "" where there is none."""
+    from flograph.core.conditions import shown_text
+    from flograph.core.headings import find
+    from flograph.core.svgplot import text_of
+
+    return shown_text(table[find(table, column)]).map(text_of)
+
+
+def _figures(ctx, table, column):
+    """A column as numbers, None where a cell is blank."""
+    from flograph.core.amounts import amounts, is_number, read
+    from flograph.core.headings import find
+    from flograph.core.svgplot import to_number
+
+    cells = amounts(table[find(table, column)], column, "chart", ctx,
+                    plain=True)
+    return [to_number(cell) for cell in
+            (read(cells) if is_number(cells) else cells)]
+
+
+def _first_number(ctx, table, rows, taken):
+    """The first other column with a number in it, for a setting left empty.
+    The log names the ones that hold amounts as text."""
+    from flograph.core.amounts import value_columns
+    from flograph.core.svgplot import to_number
+
+    others = table.loc[:, [str(c) not in taken for c in table.columns]]
+    found = next((c for c in map(str, others.columns)
+                  if any(to_number(row.get(c)) is not None for row in rows)),
+                 "")
+    value_columns(others.loc[:, [str(c) != found for c in others.columns]],
+                  ctx=ctx)
+    return found
+
+
+def _pick_columns(ctx, table, rows):
     """Which column names the category and which holds the number."""
     from flograph.core.svgplot import to_number
 
-    label = str(params.get("label_column", "") or "").strip()
-    value = str(params.get("value_column", "") or "").strip()
+    columns = list(dict.fromkeys(map(str, table.columns)))
+    label, value = _named(ctx, table, "label_column", "value_column")
     if not rows:
         return label, value
-
-    columns = list(rows[0].keys())
-    if label and label not in columns:
-        raise ValueError(f"no column called {label!r} — the table has: "
-                         + ", ".join(map(str, columns)))
-    if value and value not in columns:
-        raise ValueError(f"no column called {value!r} — the table has: "
-                         + ", ".join(map(str, columns)))
-
     if not label:
         for column in columns:
             if any(to_number(row.get(column)) is None
@@ -123,36 +162,27 @@ def _pick_columns(rows, params):
                 label = column
                 break
         label = label or (columns[0] if columns else "")
-    if not value:
-        for column in columns:
-            if column != label and any(to_number(row.get(column)) is not None
-                                       for row in rows):
-                value = column
-                break
-    return label, value
+    return label, value or _first_number(ctx, table, rows, {label})
 
 
-def _totals(rows, label, value):
+def _totals(ctx, names, figures, label, value):
     """Category totals in first-seen order, adding up duplicate rows.
 
     Counting rows when there is no value column is deliberate: a waffle of
     "how many of each" is the commonest thing you want from a raw list, and
     making the user add a Group By first to get it would be a poor trade.
     """
-    from flograph.core.svgplot import text_of, to_number
-
     totals: dict[str, float] = {}
-    for row in rows:
-        name = text_of(row.get(label))
-        if not name:
-            continue
-        if value:
-            number = to_number(row.get(value))
-            if number is None:
-                continue
-        else:
-            number = 1.0
-        totals[name] = totals.get(name, 0.0) + number
+    nameless = [number for name, number in zip(names, figures)
+                if number and not name]
+    if nameless:
+        ctx.lost(f"{len(nameless):,} of {len(names):,} rows have nothing in "
+                 f"'{label}' and are not drawn"
+                 + (f" ({sum(nameless):,g} of '{value}')" if value else "")
+                 + ". Missing Values can give them a name.")
+    for name, number in zip(names, figures):
+        if name and number is not None:
+            totals[name] = totals.get(name, 0.0) + number
     return totals
 
 
@@ -213,19 +243,34 @@ def _draw(names, counts, colours, params, picked, mode):
 
 
 def run(ctx, table, style=None):
-    import pandas as pd
-
     from flograph.core import infographic, svgplot, visual_style
     from flograph.core.controls import selected_values
 
     params = ctx.params
     rows = infographic.rows_from_frame(table)
-    label, value = _pick_columns(rows, params)
+    label, value = _pick_columns(ctx, table, rows)
+
+    merged_style = visual_style.merge_styles(
+        style if visual_style.is_style(style) else None, None)
+    tok = visual_style.tokens(merged_style)
+    headings = {name: str(params.get(name, "") or "")
+                for name in ("title", "subtitle")}
+    if not rows:
+        ctx.log("no rows to draw")
+        return {"html": svgplot.chart_page(
+                    "<div class='note'>No rows to draw</div>", tok,
+                    **headings),
+                "table": table, "selected": [], "style": merged_style}
     if not label:
         raise ValueError("a waffle needs a Category column — the thing each "
                          "colour stands for")
 
-    totals = _totals(rows, label, value)
+    categories = _texts(table, label)
+    # With no number to go by, every row that has something in it counts one.
+    figures = (_figures(ctx, table, value) if value else
+               [1.0 if filled else None
+                for filled in table.notna().any(axis=1)])
+    totals = _totals(ctx, categories, figures, label, value)
     if not totals:
         raise ValueError(
             f"nothing to draw: no rows with a category in {label!r}"
@@ -240,20 +285,21 @@ def run(ctx, table, style=None):
 
     cells = max(1, int(params.get("cells", 100) or 100))
     counts = svgplot.allocate([totals[n] for n in names], cells)
-    grand = sum(totals.values())
+    # What the squares are shared out over: less than nothing has none.
+    grand = sum(total for total in totals.values() if total > 0)
+    below = [name for name in names if totals[name] < 0]
+    if below:
+        ctx.lost(f"{len(below)} of {len(names)} categories come to less than "
+                 f"0 and have no squares, such as '{below[0]}'. The shares "
+                 f"are of the others.")
 
-    merged_style = visual_style.merge_styles(
-        style if visual_style.is_style(style) else None, None)
-    tok = visual_style.tokens(merged_style)
     colours = svgplot.series_colours(names, tok["palette"])
 
     picked = selected_values(params.get("selected", ""))
     mode = str(params.get("on_click", "select one") or "nothing")
     if mode == "nothing":
         picked = []
-    # A selection naming nothing on the chart would dim every square and
-    # look like a broken render; treat it as no selection.
-    picked = [name for name in picked if name in totals]
+    picked = infographic.still_drawn(ctx, picked, totals)
 
     drawing = _draw(names, counts, colours, params, picked, mode)
 
@@ -262,7 +308,8 @@ def run(ctx, table, style=None):
     entries = []
     for name, count in zip(names, counts):
         if shows == "share":
-            note = f"{totals[name] / grand * 100:.0f}%" if grand else ""
+            note = (f"{totals[name] / grand * 100:.0f}%"
+                    if grand and totals[name] >= 0 else "")
         elif shows == "value":
             note = infographic.format_value(totals[name], spec)
         elif shows == "squares":
@@ -277,27 +324,22 @@ def run(ctx, table, style=None):
     note = ""
     if value and grand:
         note = (f"one square ≈ "
-                f"{infographic.format_value(each, spec)} {value}")
+                f"{infographic.format_value(each, spec)} {value.strip()}")
 
     html = svgplot.chart_page(
-        drawing, tok,
-        title=str(params.get("title", "") or ""),
-        subtitle=str(params.get("subtitle", "") or ""),
+        drawing, tok, **headings,
         legend_html=legend_html, note=note, mode=mode, picked=picked)
 
     ctx.log(f"{len(names)} categor{'y' if len(names) == 1 else 'ies'} over "
             f"{sum(counts)} square(s)"
-            + (f", {value} totalling {grand:g}" if value
+            + (f", {value} totalling {sum(totals.values()):g}" if value
                else ", counting rows"))
 
     filtered = table
-    if picked and label in table.columns:
-        keep = table[label].astype(str).str.strip().isin(set(picked))
-        filtered = table[keep]
+    if picked:
+        filtered = table[categories.isin(picked)]
         ctx.log(f"clicked {', '.join(picked)}: kept {len(filtered)} of "
                 f"{len(table)} rows")
-    elif picked:
-        filtered = pd.DataFrame(columns=table.columns)
 
     return {"html": html, "table": filtered, "selected": picked,
             "style": merged_style}

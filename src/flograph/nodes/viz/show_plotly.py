@@ -19,7 +19,8 @@ into **Clicked values** and re-runs everything downstream — the same thing a
 Slicer tick does, from inside the chart. Two extra outputs carry it: **table**
 is the input filtered to what you clicked, and **selected** is the bare list
 of values, for driving another node's options. Clicking the selected point
-again clears the filter.
+again clears the filter. A number or a date is matched by its value, so 2026
+still finds its rows when a blank has made the column read 2026.0.
 
 The filter is applied to the column the click reports from: **X** for most
 charts, **Labels** for a pie, the first level of **Hierarchy** for a treemap
@@ -42,6 +43,17 @@ Only the picture is summarised: feed it every raw row, and **table** passes
 those raw rows on, filtered by whatever was clicked, dragged or zoomed.
 Hover data, size and text have no single value per group, so they are left
 out while it is on.
+
+**Amounts and dates held as text.** Plain digits such as 1200.50 are drawn
+as the numbers they are. A cell like 1,234.50, £5 or 12% stops the step,
+which then offers to put a Convert Types step in front; words among the
+amounts are left out, and the step says how many. A column of days held as
+text is read in the flow's date order and drawn to scale, or by name, a place
+for each day, in a histogram or density chart without Bins and where a setting
+goes by places: sorted categories, a range from -0.5 to 2.5, a line at 2. Any
+other label stays as it is written: months, quarters, times of day, and
+days with a TBC or a Total among them. With Group and total those stand in
+order of time, and the other names after them.
 
 **Empty values** decides what a missing number looks like: a **gap** (the
 default) — the line breaks, the bar is absent — or a **zero**, drawn as a
@@ -148,7 +160,7 @@ from typing import Any, Iterable, Optional
 NODE = {
     "label": "Show Plotly",
     "category": "Viz",
-    "version": "2.5",
+    "version": "2.6",
     "card": "webview",
     # Lets the chart's own page write this node's "selected" param when a
     # point is clicked — see "On click" below and flograph.core.bridge.
@@ -923,7 +935,7 @@ def _column_list(value: Any) -> list[str]:
     if value is None:
         return []
     if isinstance(value, (list, tuple)):
-        return [str(v).strip() for v in value if str(v).strip()]
+        return [str(v) for v in value if str(v).strip()]
     return [c.strip() for c in str(value).split(",") if c.strip()]
 
 
@@ -1034,7 +1046,7 @@ def _color_discrete_map(values: dict[str, Any], table,
 
 
 def _default_columns(table, values: dict[str, Any],
-                     exclude: Iterable[str] = ()) -> list[str]:
+                     exclude: Iterable[str] = (), ctx=None) -> list[str]:
     """The numeric columns to plot when the user named none.
 
     Anything already spoken for — the x axis, the colour, the facets — is
@@ -1045,8 +1057,12 @@ def _default_columns(table, values: dict[str, Any],
     for name in _ARG_OF:
         if _TYPE_OF.get(name) == "columns":
             spoken_for.update(_column_list(values.get(name)))
-    return [c for c in table.select_dtypes("number").columns
-            if c not in spoken_for]
+    try:
+        from flograph.core.chart_rules import number_columns
+    except ImportError:         # an older flograph
+        return [c for c in table.select_dtypes("number").columns
+                if c not in spoken_for]
+    return number_columns(table, spoken_for, ctx)
 
 
 def _as_bound(value: Any) -> Optional[float]:
@@ -1068,7 +1084,8 @@ def _as_bound(value: Any) -> Optional[float]:
 
 
 def _build(values: dict[str, Any], table, px,
-          exclude: Iterable[str] = ()) -> tuple[dict[str, Any], list[str]]:
+          exclude: Iterable[str] = (),
+          ctx=None) -> tuple[dict[str, Any], list[str]]:
     """Keyword arguments for `px.<kind>(table, **kwargs)`.
 
     `px` is `plotly.express`, passed in rather than imported, so this
@@ -1162,7 +1179,7 @@ def _build(values: dict[str, Any], table, px,
             ignored.append(f"{_LABEL_OF[given]} without "
                            f"{_LABEL_OF[absent]}")
 
-    _fill_defaults(kwargs, values, table, kind, accepted, exclude)
+    _fill_defaults(kwargs, values, table, kind, accepted, exclude, ctx)
     _check_columns(kwargs, columns, kind)
     # Every px function takes these, so they are outside the per-kind
     # table and never reported as ignored.
@@ -1181,28 +1198,23 @@ def _log_range(bounds: list[float], arg: str,
     """A pinned range as plotly wants it for that axis.
 
     A log axis takes its range in *exponents* — `[0, 3]` means 1 to 1000 —
-    which is not what anyone types into a box labelled "Max Y". The bounds
-    are converted when the matching log tick is on, so the numbers in the
-    boxes always mean the numbers on the axis.
+    which is not what anyone types into a box labelled "Max Y". Plotly
+    Express works those out itself, so the numbers go in as typed.
 
     Zero and negatives have no logarithm, and plotly fails deep inside
     itself on them (a bare "math domain error"), so they are refused here
     by the name of the box that holds them.
     """
-    import math
-
     log_param = _RANGE_LOG.get(arg)
     if not log_param or not values.get(log_param):
         return bounds
-    out = []
     for bound, name in zip(bounds, _RANGE_PAIRS[arg]):
         if bound <= 0:
             raise ValueError(
                 f"{_LABEL_OF[name]} is {bound:g}, which a log axis has no "
                 f"room for — pin it above zero or turn "
                 f"{_LABEL_OF[log_param]} off")
-        out.append(math.log10(bound))
-    return out
+    return bounds
 
 
 def _number(raw: Any, default: Any) -> Any:
@@ -1219,19 +1231,23 @@ def _number(raw: Any, default: Any) -> Any:
 
 
 def _mapping(text: str) -> dict[str, str]:
-    """`column = Label` lines as a dict. Blank and # lines are skipped."""
+    """`column = Label` lines as a dict. Blank and # lines are skipped. A
+    column with a = in its name goes in backticks."""
+    import re
+
     out = {}
     for line in str(text).splitlines():
         line = line.strip()
         if not line or line.startswith("#") or "=" not in line:
             continue
-        key, _, label = line.partition("=")
+        named = re.match(r"`([^`]+)`\s*=(.*)", line)
+        key, label = named.groups() if named else line.split("=", 1)
         out[key.strip()] = label.strip()
     return out
 
 
 def _fill_defaults(kwargs, values, table, kind, accepted,
-                   exclude=()) -> None:
+                   exclude=(), ctx=None) -> None:
     """Plot every numeric column when the user named none.
 
     Which axis gets them depends on the chart: a distribution chart with
@@ -1245,7 +1261,7 @@ def _fill_defaults(kwargs, values, table, kind, accepted,
         # column is a candidate there; the other two are numeric.
         picked = ([c for c in table.columns if c not in set(exclude)]
                   if kind == "parallel_categories"
-                  else _default_columns(table, values, exclude))
+                  else _default_columns(table, values, exclude, ctx))
         if picked:
             kwargs["dimensions"] = picked
         return
@@ -1257,7 +1273,7 @@ def _fill_defaults(kwargs, values, table, kind, accepted,
         if "y" in kwargs or "y" not in accepted:
             return
         axis = "y"
-    picked = _default_columns(table, values, exclude)
+    picked = _default_columns(table, values, exclude, ctx)
     if not picked:
         raise ValueError("no numeric columns to plot — choose the columns "
                          "to chart, or feed this node a table with numbers "
@@ -1946,17 +1962,44 @@ function valueOf(point) {
       ? point.label : point.x;
   return (value === undefined || value === null) ? null : String(value);
 }
+// One moment can be written in several ways: with a T or a space, with or
+// without a time zone or seconds that are 0. Plotly keeps four decimals of
+// them. 2026.0 is 2026.
+function same(value) {
+  var at = /^(\\d{4}-\\d\\d-\\d\\d)(?:[T ](\\d\\d:\\d\\d)(?::(\\d\\d(?:\\.\\d+)?))?(?:Z|[+-]\\d\\d:?\\d\\d)?)?$/
+      .exec(value);
+  return at ? at[1] + " " + (at[2] || "00:00") + ":"
+      + Number(at[3] || 0).toFixed(4)
+      : value.replace(/^(-?\\d+)\\.0+$/, "$1");
+}
+// Whether a mark on the chart has this very name: 2 and 2.0 may be two.
+function isName(text, axis) {
+  function is(name) { return name !== undefined && String(name) === text; }
+  return ((axis && axis._categories) || []).some(is) ||
+      (gd.calcdata || []).some(function (marks) {
+        return marks.some(function (mark) { return is(mark.label); });
+      });
+}
+// Where the point stands among the picked ones, or -1. One that an older
+// version saved, or another kind of chart, may be written in another way.
+function placeOf(value, axis) {
+  var at = picked.indexOf(value);
+  for (var i = 0; at === -1 && i < picked.length; i++) {
+    if (same(picked[i]) === same(value) && !isName(picked[i], axis)) { at = i; }
+  }
+  return at;
+}
 gd.on("plotly_click", function (data) {
   var point = data.points && data.points[0];
   var value = point ? valueOf(point) : null;
   if (value === null) { return; }
+  var at = placeOf(value, point.xaxis);
   if (multi) {
-    var at = picked.indexOf(value);
     if (at === -1) { picked.push(value); } else { picked.splice(at, 1); }
   } else {
     // Clicking the selected point again clears it, so a chart that filters
     // can always be un-filtered from the chart itself.
-    picked = (picked.length === 1 && picked[0] === value) ? [] : [value];
+    picked = (picked.length === 1 && at === 0) ? [] : [value];
   }
   flograph.select(picked);
 });
@@ -2003,6 +2046,9 @@ gd.on("plotly_relayout", function (event) {
     touched = true;
     var entry = {range: [lo, hi]};
     var full = gd._fullLayout && gd._fullLayout[name];
+    if (full && (full.type === "log" || full.type === "linear")) {
+      entry.log = full.type === "log";
+    }
     if (full && full.type === "category" && full._categories) {
       var from = Math.max(0, Math.ceil(Math.min(lo, hi)));
       var to = Math.min(full._categories.length - 1,
@@ -2051,12 +2097,18 @@ def click_column(params, kind: str) -> str:
     chart of every numeric column still has a colour split worth clicking.
     """
     name = _CLICK_COLUMN_PARAM.get(kind, "x")
-    value = str(params.get(name, "") or "").strip()
+    value = params.get(name, "") or ""
+    if isinstance(value, list):         # looked up already, see _named
+        return value[0]
+    value = value.strip()
     if name == "path":
         # A hierarchy is a comma list; a click reports a label from any
         # level, but the first is the only one every point has.
         value = value.split(",")[0].strip()
-    return value or str(params.get("color", "") or "").strip()
+    if value:
+        return value
+    color = params.get("color", "") or ""
+    return color[0] if isinstance(color, list) else color.strip()
 
 
 def click_script(params) -> "str | None":
@@ -2106,14 +2158,87 @@ def _view_range(raw) -> dict:
     return out
 
 
+def _clicked(cells, picked: list):
+    """Which rows hold one of the values the page sent. By value where the
+    column holds numbers or dates, so that a year clicked as 2026 is still
+    found when a blank row has made the column read 2026.0, and a date by the
+    clock it shows, as the page has it."""
+    import pandas as pd
+
+    try:
+        from flograph.core.conditions import picker
+    except ImportError:         # an older flograph
+        return cells.astype(str).isin(picked)
+    real = cells.infer_objects() if cells.dtype == object else cells
+    if real.dtype.kind == "M":
+        cells = (_moments(real) + pd.Timedelta("50us")).dt.floor("100us")
+        picked = [str(_on_the_page(text) or text) for text in picked]
+    return picker(cells, missing=True)(picked)
+
+
+def _on_the_page(text: str):
+    """The moment in a text as Plotly has it: without a time zone, and with
+    four decimals of a second. None where it holds none."""
+    import datetime
+
+    try:
+        from flograph.core.dates import moment
+    except ImportError:         # an older flograph
+        return None
+    when = moment(text)
+    if when is None:
+        return None
+    when = when.replace(tzinfo=None)
+    try:
+        return when + datetime.timedelta(
+            microseconds=50 - (when.microsecond + 50) % 100)
+    except OverflowError:       # the last moment of 9999
+        return when
+
+
+def _as_sent(cells, picked: list) -> list:
+    """What was picked, as the cells have it. Plotly has 2026-04 held as text
+    on a date axis, and the page sends 2026-04-01 for it. A day picked there
+    is 21/04/2026 once the days are names, and 1/4/2026 may be 01/04/2026."""
+    if cells.dtype.kind in "iufbmM":
+        return picked
+    there = dict.fromkeys(text for text in cells.dropna().unique()
+                          if isinstance(text, str))
+    sent = {pick: _on_the_page(pick) for pick in picked if pick not in there}
+    if not any(sent.values()):
+        return picked
+    dated: dict = {}
+    for text in there:
+        dated.setdefault(_on_the_page(text), []).append(text)
+    dated.pop(None, None)
+    return [text for pick in picked
+            for text in dated.get(sent.get(pick), [pick])]
+
+
+def _as_listed(cells, picked: list) -> list:
+    """Saved values as the page writes them now, so that a click on a marked
+    one takes it away: an old 25/04/2026 as 2026-04-25, or back again."""
+    try:
+        from flograph.core.conditions import listing
+    except ImportError:         # an older flograph
+        return picked
+    try:
+        from flograph.core.chart_rules import axis_of
+    except ImportError:
+        return picked
+    if axis_of(cells) == "names":
+        picked = _as_sent(cells, picked)
+    return list(dict.fromkeys(map(listing(cells), picked)))
+
+
 def _in_view(table, column: str, entry: dict):
     """Which rows of `table` sit inside the zoomed part of `column`'s axis.
 
     The categories in view when the page sent them, a date range on dates
-    (or on text that reads as dates, which plotly draws on a date axis),
-    and a number range otherwise. A range that cannot be read keeps every
-    row: a zoom that filtered to nothing over a format question would look
-    like data that vanished.
+    (or on text that reads as dates, which plotly draws on a date axis) by
+    the clock they show, and a number range otherwise. A range that cannot
+    be read keeps every row: a zoom that filtered to nothing over a format
+    question would look like data that vanished.
     """
     import pandas as pd
 
@@ -2121,7 +2246,7 @@ def _in_view(table, column: str, entry: dict):
     everything = pd.Series(True, index=series.index)
     values = entry.get("values")
     if isinstance(values, list):
-        return series.astype(str).isin([str(v) for v in values])
+        return _clicked(series, _as_sent(series, [str(v) for v in values]))
     lo, hi = entry["range"]
     if not pd.api.types.is_datetime64_any_dtype(series):
         try:
@@ -2130,15 +2255,210 @@ def _in_view(table, column: str, entry: dict):
         except (TypeError, ValueError):
             pass
     try:
-        low, high = sorted([pd.Timestamp(lo), pd.Timestamp(hi)])
-        dates = pd.to_datetime(series, errors="coerce")
-        tz = getattr(dates.dt, "tz", None)
-        if tz is not None:
-            low = low.tz_localize(tz) if low.tz is None else low
-            high = high.tz_localize(tz) if high.tz is None else high
-        return dates.between(low, high)
+        low, high = sorted(pd.Timestamp(end).tz_localize(None)
+                           for end in (lo, hi))
+        hair = pd.Timedelta(microseconds=100)       # the page rounds to that
+        return _moments(series).between(low - hair, high + hair)
     except (TypeError, ValueError):
         return everything
+
+
+def _to_scale(fig, axis: str, entry: dict) -> "dict | None":
+    """A zoom from before Log was turned on or off for the axis, as one on
+    the scale it has now. None if there is no such, as with 0 on a log axis."""
+    import math
+
+    was, now = entry.get("log"), fig.layout[f"{axis}axis"].type == "log"
+    if was is None or was == now or isinstance(entry.get("values"), list):
+        return entry
+    try:
+        ends = [float(end) for end in entry["range"]]
+        ends = [math.log10(end) if now else 10.0 ** end for end in ends]
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return entry | {"range": ends, "log": now}
+
+
+def _unlogged(fig, axis: str, entry: dict) -> dict:
+    """A zoom with its ends as they stand in the table. On a log axis the
+    page sends them as powers of ten, and 30 comes back as 29.999999."""
+    if fig.layout[f"{axis}axis"].type != "log" or isinstance(
+            entry.get("values"), list):
+        return entry
+    try:
+        low, high = sorted(10.0 ** min(float(end), 300.0)
+                           for end in entry["range"])
+        return entry | {"range": [low * (1 - 1e-9), high * (1 + 1e-9)]}
+    except (TypeError, ValueError):
+        return entry
+
+
+def _moments(series):
+    import pandas as pd
+
+    try:
+        from flograph.core.chart_rules import moments
+    except ImportError:         # an older flograph
+        return pd.to_datetime(series, errors="coerce").dt.tz_localize(None)
+    return moments(series)
+
+
+def _names_along(fig, axis: str) -> list:
+    """The names along an axis as they stand, or none where that is for Plotly
+    to work out, by their totals for one."""
+    along = fig.layout[f"{axis}axis"]
+    if along.categoryorder == "trace":
+        return list(dict.fromkeys(
+            name for trace in fig.data if trace[axis] is not None
+            for name in trace[axis]))
+    return list(along.categoryarray) if along.categoryorder == "array" else []
+
+
+def _zoom_range(fig, axis: str, table, column, entry: dict):
+    """The saved zoom as the axis takes it now, or None if it fits nothing.
+
+    Over a row of names it was saved as places (0.5 to 3.5) with the names in
+    view, which mean nothing once the column is drawn to scale, and are other
+    places once the names stand in another order. Days mean nothing on a row
+    of names. There, the rows still in view say how far."""
+    import math
+
+    import pandas as pd
+
+    span = entry["range"]
+    if fig.layout[f"{axis}axis"].type == "log":     # no row of names
+        return None if isinstance(entry.get("values"), list) else span
+    try:
+        from flograph.core.chart_rules import axis_of
+    except ImportError:         # an older flograph
+        return span
+    columns = [column] if isinstance(column, str) else list(column or ())
+    columns = [name for name in columns if name in table.columns]
+    placed = isinstance(entry.get("values"), list)
+    drawn = {axis_of(table[name]) for name in columns}
+    named = drawn == {"names"}
+    if not (named or placed and drawn and drawn <= {"days", "numbers"}):
+        return span
+    if len(columns) > 1:
+        return span if named and placed else None
+    cells = table[columns[0]]
+    kept = _in_view(table, columns[0], entry).to_numpy(
+        dtype=bool, na_value=False)
+    if named:
+        names = _names_along(fig, axis)
+        if placed and not (names and entry["values"]):
+            return span
+        seen = set(cells[kept].dropna().unique())
+        at = [place for place, name in enumerate(names) if name in seen]
+        if not at or at[-1] - at[0] >= len(at):     # others stand among them
+            return None
+        ends = [at[0] - .5, at[-1] + .5]
+        if not all(isinstance(end, (int, float)) for end in span):
+            return ends
+        low, high = sorted(span)
+        if (at[0], at[-1]) == (max(0, math.ceil(low)),
+                               min(len(names) - 1, math.floor(high))):
+            return span
+        return ends if span[0] <= span[1] else ends[::-1]
+    dates = drawn == {"days"}
+    if dates:
+        cells = _moments(cells)
+    seen = cells[kept].dropna()
+    if not len(seen) or placed and cells[~kept].between(
+            seen.min(), seen.max()).any():      # others stand among them
+        return None
+    half = cells.drop_duplicates().sort_values().diff().min() / 2
+    if pd.isna(half):               # only one value
+        half = pd.Timedelta(hours=12) if dates else .5
+    span = [seen.min() - half, seen.max() + half]
+    return [str(end) if dates else float(end) for end in span]
+
+
+def _named(ctx, table, kind: str, exclude=()) -> tuple:
+    """(the settings with their columns looked up, the table to draw from).
+
+    A column is found by how its heading reads, and the table's headings are
+    made text that Plotly can take. `exclude` names the settings of this
+    node's own that hold a column.
+    """
+    values = dict(ctx.params)
+    accepted = _KIND_ARGS.get(kind, frozenset()) | _UNIVERSAL_ARGS
+    settings = {name: (values.get(name), name in _MULTI)
+                for name, arg in _ARG_OF.items()
+                if _TYPE_OF[name] == "columns" and arg in accepted}
+    if "color_discrete_map" in accepted:
+        settings["color_map_column"] = (values.get("color_map_column"), False)
+    settings.update((name, (values.get(name), False)) for name in exclude)
+    try:
+        from flograph.core.chart_rules import headed
+    except ImportError:         # an older flograph
+        return values, table
+    table, found = headed(table, settings, ctx)
+    values.update((name, columns) for name, columns in found.items()
+                  if columns or name in exclude)
+    return values, table
+
+
+def _measured(ctx, table, kwargs: dict, kind: str, how: str = "",
+              settings=None):
+    """The rows with their amounts as numbers and days held as text on an axis
+    as dates, unless `settings` go by the places of names; stops on amounts
+    that only Convert Types can read. A column that is a colour or a label too
+    keeps its cells for that, in a copy that `kwargs` then names."""
+    try:
+        from flograph.core.chart_rules import measured
+    except ImportError:         # an older flograph
+        import pandas as pd
+
+        across = "x" if kwargs.get("orientation") == "h" else "y"
+        return table.assign(**{
+            column: pd.to_numeric(table[column], errors="coerce")
+            for column in _column_list(kwargs.get(across))
+            if how not in ("", "count")})
+    return measured(table, kwargs, kind, ctx, how, settings=settings)
+
+
+def _settings_alone(params, layers, rules: str):
+    """An empty figure with a chart's own styling and rules on it, and those
+    of the style that is wired in."""
+    import plotly.graph_objects as go
+
+    fig = go.Figure(layout={"xaxis": {}, "yaxis": {}})
+    _apply_style_layers(fig, layers)
+    _style_scale(params, fig)
+    _apply_styling(fig, params)
+    chart_rules = _chart_rules()
+    found, _ = chart_rules.parse(f"{rules}\n{params.get('chart_rules') or ''}")
+    chart_rules.apply_rules(fig, [rule for rule in found if rule.kind in (
+        "axis", "refline", "layout")])
+    return fig
+
+
+def _keep_names(fig, table, kwargs: dict) -> None:
+    """A row of names along an axis stays one, also where Plotly would take
+    some of them for dates and leave out the rest."""
+    try:
+        from flograph.core.chart_rules import keep_names
+    except ImportError:         # an older flograph
+        return
+    keep_names(fig, table, kwargs)
+
+
+def _no_rows(values: dict):
+    """A chart of a table without rows: its title, and that there are none."""
+    import plotly.graph_objects as go
+
+    hidden = {"visible": False}
+    fig = go.Figure(layout={"xaxis": hidden, "yaxis": hidden})
+    fig.add_annotation(text="No rows to draw", showarrow=False, x=0.5, y=0.5,
+                       xref="paper", yref="paper")
+    if values.get("title"):
+        fig.update_layout(title_text=values["title"])
+    if values.get("subtitle"):
+        fig.update_layout(title_subtitle_text=values["subtitle"])
+    if values.get("template", "default") != "default":
+        fig.update_layout(template=values["template"])
+    return fig
 
 
 #: What "Group and total" asks pandas for, and what the axis calls it.
@@ -2194,11 +2514,11 @@ def _order_categories(kwargs: dict, frame, kind: str) -> None:
         kwargs["category_orders"] = orders
 
 
-def _summarised(ctx, table, kwargs: dict, kind: str):
-    """(rows to draw, the axis now holding totals or None).
+def _grouping(ctx, kwargs: dict, kind: str):
+    """(how, the axis to hold totals, the columns to group by, those to
+    total), or None where every row is drawn.
 
-    The table itself, or with "Group and total" set, one row per group:
-    grouped by X — by Y for horizontal bars — and by everything else that
+    Grouped by X — by Y for horizontal bars — and by everything else that
     splits the marks, with the other axis's columns summarised. Any other
     column the chart was told to use (hover data, size, text) has no single
     value per group, so it is taken out of `kwargs` and said so, rather
@@ -2206,20 +2526,20 @@ def _summarised(ctx, table, kwargs: dict, kind: str):
     """
     how = str(ctx.params.get("summarise", "none") or "none")
     if how not in _SUMMARISE or kind not in _SUMMARISE_KINDS:
-        return table, None
+        return None
     along, across = (("y", "x") if kwargs.get("orientation") == "h"
                      else ("x", "y"))
     key = kwargs.get(along)
     if not isinstance(key, str):
         ctx.log(f"Group and total needs {along.upper()} to be one column to "
                 f"group by — drawing every row")
-        return table, None
+        return None
     values = kwargs.get(across)
     values = [values] if isinstance(values, str) else list(values or [])
     if not values or key in values:
         ctx.log(f"Group and total needs a {across.upper()} column other "
                 f"than {key!r} to total — drawing every row")
-        return table, None
+        return None
     keys = [key]
     for arg in _GROUP_ARGS:
         column = kwargs.get(arg)
@@ -2232,28 +2552,59 @@ def _summarised(ctx, table, kwargs: dict, kind: str):
     if dropped:
         ctx.log(f"Group and total leaves out {', '.join(dropped)} — those "
                 f"columns have no single value per group")
+    return how, across, keys, values
 
-    import pandas as pd
 
-    frame = table[keys + values]
-    if how != "count":
-        frame = frame.assign(**{c: pd.to_numeric(frame[c], errors="coerce")
-                                for c in values})
+def _summarised(ctx, table, kwargs: dict, kind: str, how: str, keys: list,
+                values: list):
+    """One row per group, as `_grouping` has worked out. `table` comes from
+    `_measured`, so its amounts are numbers."""
     # a line wants its x in order; a bar keeps the order the rows came in
-    groups = frame.groupby(keys, dropna=False, observed=True,
-                           sort=kind not in ("bar", "funnel"))[values]
+    # A column drawn as dates may colour by a copy of its cells: _measured.
+    split = dict.fromkeys([*keys, *(
+        kwargs[arg] for arg in _GROUP_ARGS if isinstance(kwargs.get(arg), str)
+        and kwargs[arg] not in values)])
+    ranked = kind not in ("bar", "funnel")
+    groups = table[[*split, *values]].groupby(
+        list(split), dropna=False, observed=True, sort=ranked)[values]
     # A group with nothing in it totals to <NA>, not 0: pandas' own sum
     # makes an empty or all-missing group 0, which drew a missing month as
     # a fall to zero where every other summary leaves a gap.
     grouped = (groups.sum(min_count=1) if how == "sum"
                else groups.agg(_SUMMARISE[how])).reset_index()
+    grouped = _in_order(ctx, grouped, keys[0], ranked)
     word = _SUMMARISE_WORD[how]
     if len(values) == 1:
         kwargs["labels"] = {values[0]: f"{word} of {values[0]}",
                             **(kwargs.get("labels") or {})}
     ctx.log(f"grouped {len(table):,} rows into {len(grouped):,} by "
             f"{', '.join(keys)}: {word.lower()} of {', '.join(values)}")
-    return grouped, across
+    return grouped
+
+
+def _in_order(ctx, grouped, along, ranked: bool):
+    """The groups in order of time where X holds days, months, quarters or
+    times as text, with other names (TBC, Total) last. For a line (`ranked`)
+    numbers held as text go by number, week 9 before week 10. Any other X is
+    in order as it is, and so is a category with an order of its own."""
+    try:
+        from flograph.core.chart_rules import (time_order, unordered,
+                                               value_order)
+    except ImportError:         # an older flograph
+        return grouped
+    if getattr(grouped[along].dtype, "ordered", False):
+        return grouped
+    each = grouped[along].dropna().unique().tolist()
+    try:
+        order = (value_order if ranked else time_order)(each, along)
+    except ValueError as exc:       # a day the flow's order can't be right for
+        unordered(ctx, along, exc)
+        return grouped
+    if order is None or order == sorted(order):
+        return grouped
+    place = {each[at]: rank for rank, at in enumerate(order)}
+    ranks = grouped[along].map(place).to_numpy(dtype=float)     # blanks last
+    return grouped.iloc[ranks.argsort(kind="stable")]
 
 
 def _empty_as_zero(ctx, drawn, kwargs: dict, kind: str):
@@ -2409,10 +2760,11 @@ def _apply_chart_rules(ctx, fig, frame, raw, compare, kwargs, kind,
                        inherited="") -> None:
     """The Chart rules box: extra series, and styling beyond the rows.
 
-    Runs last, so a rule wins over a setting, and never raises — a line
-    that cannot be read, or names a column that isn't there, is logged and
-    skipped, and the chart still draws. `inherited` is the rules a wired
-    Plotly Style carries; they are read first, so this box's own win.
+    Runs last, so a rule wins over a setting. A line that cannot be read, or
+    names a column that isn't there, is logged and skipped, and the chart
+    still draws; a series over amounts like 1,200 held as text stops it.
+    `inherited` is the rules a wired Plotly Style carries; they are read
+    first, so this box's own win.
     """
     text = "\n".join(part for part in (
         inherited, str(ctx.params.get("chart_rules", "") or "")) if part)
@@ -2423,11 +2775,14 @@ def _apply_chart_rules(ctx, fig, frame, raw, compare, kwargs, kind,
         return
 
     rules, problems = chart_rules.parse(text)
+    if not len(frame):
+        rules = [rule for rule in rules if rule.kind != "series"]
     if rules:
         x = kwargs.get("x") if isinstance(kwargs.get("x"), str) else ""
+        ys = kwargs.get("y") or ()
         problems += chart_rules.apply_rules(
             fig, rules, frame=frame, raw=raw, compare=compare, x=x,
-            ys=tuple(_column_list(kwargs.get("y"))),
+            ys=(ys,) if isinstance(ys, str) else tuple(ys), ctx=ctx,
             aggregate=_SUMMARISE.get(
                 str(ctx.params.get("summarise", "none")), ""),
             empty=("zero" if ctx.params.get("empty", "gap") == "zero"
@@ -2448,15 +2803,26 @@ def run(ctx, table, compare=None, style=None):
     # Read before anything is drawn, so a wrong thing on the style input
     # fails fast rather than after the chart is built.
     style_layers, style_rules = _incoming_style(ctx.params, style)
-    kwargs, ignored = _build(ctx.params, table, px)
-    # Group and total summarises what is drawn; `table` below stays raw.
-    drawn, totalled = _summarised(ctx, table, kwargs, kind)
+    # `read` is the table as the chart reads it: same rows, headings as text,
+    # amounts as numbers. The `table` output stays as it came in.
+    values, read = _named(ctx, table, kind)
+    kwargs, ignored, totals = {}, [], None
+    if len(table):
+        kwargs, ignored = _build(values, read, px, ctx=ctx)
+        # Group and total summarises what is drawn.
+        totals = _grouping(ctx, kwargs, kind)
+    how, totalled, *grouping = totals or ("", None)
+    read = _measured(ctx, read, kwargs, kind, how, lambda: _settings_alone(
+        ctx.params, style_layers, style_rules))
+    drawn = (_summarised(ctx, read, kwargs, kind, how, *grouping) if totals
+             else read)
     drawn = _empty_as_zero(ctx, drawn, kwargs, kind)
     _order_categories(kwargs, drawn, kind)
     try:
         # Building a figure is not thread-safe — see _figure_lock.
         with _figure_lock():
-            fig = getattr(px, kind)(drawn, **kwargs)
+            fig = (getattr(px, kind)(drawn, **kwargs) if len(table)
+                   else _no_rows(values))
     except ImportError as exc:
         # The one px argument with a dependency of its own: a trendline is
         # fitted by statsmodels, which plotly does not install with itself.
@@ -2467,6 +2833,7 @@ def run(ctx, table, compare=None, style=None):
             f"a {kwargs['trendline']} trendline needs the 'statsmodels' "
             f"package — add it via Tools > Manage Packages, or set "
             f"Trendline back to none ({exc})") from None
+    _keep_names(fig, drawn, kwargs)
     layout = _layout_updates(ctx.params, kind)
     if layout:
         fig.update_layout(**layout)
@@ -2474,10 +2841,11 @@ def run(ctx, table, compare=None, style=None):
     # top of it, so what is set here wins.
     _apply_style_layers(fig, style_layers)
     _apply_styling(fig, ctx.params)
-    _apply_chart_rules(ctx, fig, drawn, table, compare, kwargs, kind,
+    _apply_chart_rules(ctx, fig, drawn, read, compare, kwargs, kind,
                        style_rules)
 
-    ctx.log(f"plotted {len(fig.data)} trace(s) ({kind})")
+    ctx.log(f"plotted {len(fig.data)} trace(s) ({kind})" if len(table)
+            else "no rows to draw")
     if ignored:
         ctx.log(f"a {kind} chart has no use for: {', '.join(ignored)}")
 
@@ -2485,43 +2853,72 @@ def run(ctx, table, compare=None, style=None):
     # it to plotly as post_script), and the clicked values come back through
     # this node's own "selected" param — so what the chart sends and what
     # the table below it filters on are the same thing by construction.
-    script = click_script(ctx.params)
+    picked = _selected(ctx.params.get("selected", ""))
+    column = click_column(values, kind)
+    if kind == "bar" and any(trace.orientation == "h" for trace in fig.data):
+        # lying bars have their names up the side, and send those
+        column = click_column({**values, "x": values.get("y")}, kind)
+    listed = (_as_listed(read[column], picked)
+              if picked and column in read.columns else picked)
+    script = click_script({**ctx.params, "selected": json.dumps(listed)})
     if script is not None:
         fig._flograph_post_script = script
-    picked = _selected(ctx.params.get("selected", ""))
-    filtered = table
+    filtered, whole = table, read
     if script is not None and picked:
-        column = click_column(ctx.params, kind)
-        if column and column in table.columns:
-            filtered = table[table[column].astype(str).isin(picked)]
+        if column and column in read.columns:
+            picked = _as_sent(read[column], picked)
+            kept = _clicked(read[column], picked).to_numpy()
+            filtered, read = table[kept], read[kept]
             ctx.log(f"click filter on {column!r}: kept {len(filtered)} of "
                     f"{len(table)} rows")
+            written = filtered.iloc[:, list(read.columns).index(column)]
+            if read[column].dtype.kind == "M" != written.dtype.kind and len(
+                    filtered):
+                # The page writes 2026-04-25 for a cell with 25/04/2026.
+                picked = [str(cell) for cell in written.dropna().unique()]
         elif column:
-            ctx.log(f"clicked values ignored: no column {column!r} in the "
-                    f"table")
-        else:
+            ctx.lost(f"The clicked values are not used, so every row goes "
+                     f"through: the table has no column {column!r}.")
+        elif len(table):
             # Nothing names the column a click reports from, so filtering
             # would be a guess. The values still flow out of "selected".
-            ctx.log("clicked values ignored: this chart has no column to "
-                    "filter on — set X (or Labels/Hierarchy/Color by)")
+            ctx.lost("The clicked values are not used, so every row goes "
+                     "through: this chart has no column to filter on. Set X "
+                     "(or Labels/Hierarchy/Color by).")
     if script is not None:
         for axis, entry in _view_range(ctx.params.get("view_range",
                                                       "")).items():
             # The card redraws the page from scratch on every run, so the
             # zoom it was showing goes back on the figure — or the chart
             # would spring back out while the table stayed filtered.
-            fig.update_layout({f"{axis}axis": {"range": entry["range"]}})
+            column = kwargs.get(axis)
+            entry = _to_scale(fig, axis, entry)
+            span = entry and _zoom_range(fig, axis, whole, column, entry)
+            if span is None:
+                ctx.log(f"the saved zoom of the {axis} axis fits nothing on "
+                        f"it any more, so all of it is shown")
+                continue
+            # An axis that runs backwards would go on finding its own ends.
+            fig.update_layout({f"{axis}axis": {"range": span,
+                                               "autorange": False}})
             if axis == totalled:
                 ctx.log(f"the zoomed {axis} axis shows totals, so it narrows "
                         f"the view but not the rows")
                 continue
-            column = kwargs.get(axis)
-            if not isinstance(column, str) or column not in table.columns:
+            if not isinstance(column, str) or column not in read.columns:
                 ctx.log(f"the zoomed {axis} axis is not one column, so it "
                         f"narrows the view but not the rows")
                 continue
             before = len(filtered)
-            filtered = filtered[_in_view(filtered, column, entry)]
+            kept = _in_view(read, column, _unlogged(fig, axis, entry)
+                            ).to_numpy(dtype=bool, na_value=False)
+            filtered, read = filtered[kept], read[kept]
             ctx.log(f"zoomed in on {column!r}: kept {len(filtered):,} of "
                     f"{before:,} rows")
+    side = fig.layout.yaxis
+    if side.range is None and side.autorange is None and any(
+            axis.matches == "y" for axis in fig.select_yaxes()):
+        # Facets share one Y axis, and with a range on X alone the page finds
+        # none for it, which leaves them blank.
+        side.autorange = True
     return {"figure": fig, "selected": picked, "table": filtered}

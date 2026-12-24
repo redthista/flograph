@@ -17,7 +17,7 @@ from flograph.core import (
     Graph, NodeInstance, NodeRegistry, NodeStatus, Page, parse_spec,
     serialization)
 from flograph.core.drop_output import settled_on_open
-from flograph.core.graph import Tile
+from flograph.core.graph import Frame, Tile
 from flograph.engine import (
     ExecutionEngine, cache_persistence, check_steps, scheduler)
 from flograph.engine.check import check
@@ -229,7 +229,8 @@ class Played:
         for node_id, fingerprint in cache.before.items():
             # still there, still the old one, and never called up to date
             assert graph.nodes[node_id].dirty and cache.get(node_id)
-            assert self.originals[node_id]["fingerprint"] == fingerprint
+            assert (self.originals[node_id]["fingerprint"] == fingerprint
+                    or fingerprint.startswith("behind:before:"))
             assert (cache.get(node_id).timestamp
                     == self.originals[node_id]["timestamp"])
             assert not graph.nodes[node_id].released
@@ -351,15 +352,12 @@ class Played:
         self.seen.append(("save", {
             n: meta["fingerprint"] for n, meta in saved.items()
             if n not in before}))
-        # below what has moved since they are like any that is out of date
-        kept = {n for n, fingerprint in before.items()
-                if saved[n]["fingerprint"] == fingerprint}
-        for node_id in before.keys() - kept:
-            assert saved[node_id]["fingerprint"].startswith("behind:")
-            self._parts_here()
+        for node_id, fingerprint in before.items():
+            # another one only below what has moved since
+            assert (saved[node_id]["fingerprint"] == fingerprint or
+                    saved[node_id]["fingerprint"].startswith("behind:before:"))
         self._open(path)
-        assert self.engine.cache.before.keys() == kept
-        assert before.keys() - kept <= self.engine.cache.behind
+        assert self.engine.cache.before.keys() == before.keys()
         self.nothing_is_wrong(path)
 
     def nothing_is_wrong(self, path):
@@ -700,9 +698,9 @@ def test_a_flow_run_in_part_says_which_results_are_whose(qtbot, chain):
     assert made["first"] == made["third"] == {"flograph": OLD, "step": "1.0"}
     assert made["second"] == {"flograph": NOW, "step": "9.0"}
     graph, engine = reopen(path, now)
-    # what is below it is no longer what the update alone has left behind
-    assert not engine.cache.before
-    assert engine.cache.behind == set(BELOW[1:])
+    # what is below it is still from before the update
+    assert list(engine.cache.before) == BELOW[1:]
+    assert not engine.cache.behind
     assert not graph.nodes["second"].dirty
     assert all(graph.nodes[node_id].dirty for node_id in BELOW[1:])
     assert value(engine, "second") == [1002] and value(engine, "third") == [3]
@@ -1037,11 +1035,69 @@ def test_a_save_in_the_middle_of_a_run(qtbot, tmp_path, library,
         assert saved[node_id]["fingerprint"].startswith("behind:")
         assert saved[node_id]["made"]["flograph"] == OLD
     graph, engine = reopen(path, now)
-    assert engine.cache.behind == {"gated", "last"}
-    assert not engine.cache.before and value(engine, "last") == [3]
+    assert list(engine.cache.before) == ["gated", "last"]
+    assert not engine.cache.behind and value(engine, "last") == [3]
     engine.run_all()
     settle(qtbot, engine)
     assert value(engine, "last") == [1003]
+
+
+@pytest.mark.parametrize("how", ["manual", "frame", "inactive"])
+def test_a_step_that_is_held_never_hands_on_a_corrected_figure(
+        qtbot, chain, library, old_flograph, how):
+    """What is above it has run since the update, and the flow is saved and
+    opened: its last result is still the one the update has put right."""
+    path, _now = chain
+    now = updated(library, STEPS[0], STEPS[1])
+
+    def opened(registry=now):
+        graph, engine = reopen(path, registry)
+        engine.frame_membership = lambda: {"F": ["second"]}
+        ran = []
+        engine.node_started.connect(lambda node_id, *_: ran.append(node_id))
+        return graph, engine, ran
+
+    graph, engine, ran = opened()
+    if how == "frame":
+        graph.add_frame(Frame("F", "Slow", manual=True))
+    elif how == "manual":
+        graph.set_manual("second", True)
+    else:
+        graph.set_active("second", False)
+    for turn in range(3):
+        engine.run_all()
+        settle(qtbot, engine)
+        assert ran == ([] if turn else ["first"])
+        assert list(engine.cache.before) == BELOW
+        assert not engine.cache.behind
+        assert all(graph.nodes[node_id].dirty for node_id in BELOW)
+        assert value(engine, "first") == [1001]
+        assert value(engine, "second") == [2] and value(engine, "from") == [3]
+        save(path, graph, engine)
+        assert [n for n, meta in in_file(path).items() if meta[
+            "fingerprint"].startswith("behind:before:")] == BELOW
+        assert [n for n, _meta in cache_persistence.resolve_entries(
+            graph, path)] == ["first"], "nor does flograph run work from it"
+        graph, engine, ran = opened()
+
+    # nor whoever still has the older flograph, or has a newer one by now
+    old_flograph(True)
+    graph, engine, _ran = opened(library)
+    assert all(graph.nodes[node_id].dirty for node_id in BELOW)
+    old_flograph(False)
+    graph, engine, ran = opened(updated(library, *STEPS[:2], answers=5000))
+    engine.run_all()
+    settle(qtbot, engine)
+    assert ran == ["first"] and list(engine.cache.before) == BELOW
+
+    graph, engine, ran = opened()
+    graph.set_active("second", True)
+    engine.run_to("second")
+    settle(qtbot, engine)
+    engine.run_all()
+    settle(qtbot, engine)
+    assert value(engine, "second") == [2002] and value(engine, "from") == [2003]
+    assert not engine.cache.before
 
 
 def test_a_slider_does_not_make_do_with_it(qtbot, tmp_path, library,
@@ -1412,6 +1468,22 @@ def test_the_opening_line_says_so_first(chain, window, library, monkeypatch):
     assert win.open_path(str(path), confirm=False)
     assert win.status_message().startswith(
         "Opened chain: 5 results are from a newer flograph · ")
+
+
+def test_no_check_starts_for_what_it_can_not_compare(qtbot, chain, window):
+    """What is left from before the update no longer stands next to what it
+    was made from. A flow with a held step would be checked for nothing each
+    time it is opened."""
+    path, now = chain
+    graph, engine = reopen(path, now)
+    engine.run_to("second")
+    settle(qtbot, engine)
+    save(path, graph, engine)
+    win = window(path, now)
+    assert list(win.engine.cache.before) == BELOW[1:]
+    assert win.status_message().startswith(
+        "Opened chain: 4 results are from before the update · ")
+    assert not win.what_changed.wanted(str(path))
 
 
 def test_the_window_shows_them_as_out_of_date(qtbot, chain, window):

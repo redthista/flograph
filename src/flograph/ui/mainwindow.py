@@ -4,6 +4,7 @@ import json
 import re
 import time
 import uuid
+from dataclasses import replace
 from pathlib import Path
 from typing import Optional
 
@@ -32,6 +33,8 @@ from flograph.core import (
 )
 from flograph.core.bypass import can_bypass
 from flograph.core.drop_output import can_drop_output, settled_on_open
+from flograph.core.losses import in_words
+from flograph.core.ports import is_flow
 from flograph.core.reportlinks import (
     card_text, embedded_nodes, nodes_by_label,
 )
@@ -39,6 +42,7 @@ from flograph.core import dotenv
 from flograph.core import serialization
 from flograph.core.corrections import number as version_number
 from flograph.core import user_nodes
+from flograph.engine import date_order
 from flograph.engine import (
     CacheLoadSignals, CacheSaveRunnable, CacheSaveSignals, ExecutionEngine,
     cache_persistence, is_exclusive,
@@ -80,6 +84,7 @@ from .inspector.inspector_dock import InspectorPanel
 from .navigator import NavigatorPanel
 from .flo import FloPanel
 from .selection import SelectionPanel
+from .properties import flow_panel
 from .properties.params_panel import ParamsPanel
 from .properties.shape_panel import ShapePropertiesPanel
 from .resource_monitor import ResourceMonitorWidget, format_seconds
@@ -125,6 +130,7 @@ class MainWindow(QMainWindow):
         # fails with "no secret named ..." — the file is right there, nothing
         # had loaded it — and `${` completes to nothing.
         dotenv.bind(self.graph, dotenv.default_path())
+        self.graph.set_date_order(date_order.for_this_pc())
         self.undo_stack = QUndoStack(self)
         self.scene = NodeGraphScene(self.graph, self.undo_stack,
                                     registry=registry, parent=self)
@@ -176,6 +182,15 @@ class MainWindow(QMainWindow):
         # the canvas tab whose zoom and place the view holds right now
         self._view_shows_tab = None
         self.engine = ExecutionEngine(self.graph, parent=self)
+        # Each failed node's error, for the fix it may carry (_fixes_for).
+        # Heard before the panels hear of it, which ask for that at once.
+        self._errors: dict = {}
+        self.engine.node_failed.connect(self._errors.__setitem__)
+        # and what each step was run on, since that offer is for no other
+        self._ran_on: dict = {}
+        self.engine.node_started.connect(
+            lambda node_id, *_: self._ran_on.__setitem__(
+                node_id, self._runs_on(node_id)))
         # what `![[flograph.status]]` and the other app facts read
         from flograph.core import app_facts
         app_facts.set_provider(self.graph, self._app_state)
@@ -190,6 +205,7 @@ class MainWindow(QMainWindow):
         self.engine.frame_membership = lambda: self.scene.flagged_frame_members()
         # the scene predates the engine, so it gets the cache handed to it
         self.scene.output_cache = self.engine.cache
+        self.scene.why_stopped = self._why_stopped
         # Late-arriving cache data. Opening registers spilled entries, so
         # every data-bearing card builds from its placeholder until the
         # value it shows comes back off disk — and until now nothing told a
@@ -702,7 +718,9 @@ class MainWindow(QMainWindow):
         # one tab group: all three answer "what is this node doing", and the
         # right-hand column is the only place tall enough for a code editor
         self.params_panel = ParamsPanel(self.graph, self.undo_stack,
-                                        cache=self.engine.cache)
+                                        cache=self.engine.cache,
+                                        this_flow=True)
+        self.params_panel.set_node(None)    # so, what is set for the flow
         self.shape_panel = ShapePropertiesPanel(self.graph, self.scene)
         # one dock, two faces: a node's params, or a selected shape's style.
         # Nodes and shapes are never both the sole selection, so the stack
@@ -726,6 +744,9 @@ class MainWindow(QMainWindow):
         self.log_console = LogConsole(self.graph, self.engine)
         # a node's name in the log is a link to the node
         self.log_console.node_requested.connect(self._go_to_node)
+        self.log_console.fixes_for = self._fixes_for
+        self.log_console.why_stopped = self._why_stopped
+        self.log_console.fix_requested.connect(self._put_fix_in_front)
         self.log_dock = QDockWidget("Log", host)
         self.log_dock.setObjectName("dock_log")
         self.log_dock.setWidget(self.log_console)
@@ -798,6 +819,9 @@ class MainWindow(QMainWindow):
         # on its own at the bottom: it is a wide, table-shaped panel, so it
         # wants the window's full width rather than a 420px column
         self.inspector_panel = InspectorPanel(self.graph, self.engine)
+        self.inspector_panel.fixes_for = self._fixes_for
+        self.inspector_panel.why_stopped = self._why_stopped
+        self.inspector_panel.fix_requested.connect(self._put_fix_in_front)
         self.inspector_dock = QDockWidget("Inspector", host)
         self.inspector_dock.setObjectName("dock_inspector")
         self.inspector_dock.setWidget(self.inspector_panel)
@@ -1046,7 +1070,7 @@ class MainWindow(QMainWindow):
         file_menu.addSeparator()
         file_menu.addAction(self.action_quit)
 
-        edit_menu = self._menu_root.addMenu("&Edit")
+        edit_menu = self._edit_menu = self._menu_root.addMenu("&Edit")
         for action in (self.action_undo, self.action_redo):
             edit_menu.addAction(action)
         edit_menu.addSeparator()
@@ -1081,6 +1105,7 @@ class MainWindow(QMainWindow):
         tools_menu.addAction(self.action_node_packs)
         tools_menu.addAction(self.action_requirements)
         tools_menu.addAction(self.action_what_changed)
+        self._build_dates_menu(tools_menu)
         tools_menu.addAction(self.action_flo)
         tools_menu.addAction(self.action_ai_settings)
         tools_menu.addAction(self.action_secrets)
@@ -1333,6 +1358,23 @@ class MainWindow(QMainWindow):
         self.compact_nodes = enabled
         self.settings.setValue("canvas/compact_nodes", enabled)
         self.scene.set_compact_nodes(enabled)
+
+    def _build_dates_menu(self, tools_menu: QMenu) -> None:
+        """Tools: the flow's date order, as the Properties panel has it while
+        no node is selected (properties/flow_panel.py)."""
+        menu = self._dates_menu = tools_menu.addMenu(
+            "&Dates Like 03/04/2026 Are")
+        group = QActionGroup(menu)
+        for order, text in flow_panel.ORDERS.items():
+            action = group.addAction(menu.addAction(text))
+            action.setCheckable(True)
+            action.setData(order)
+            action.triggered.connect(
+                lambda _checked=False, order=order: flow_panel.choose_order(
+                    self.graph, self.undo_stack, order))
+        menu.aboutToShow.connect(lambda: [
+            action.setChecked(action.data() == flow_panel.order_of(self.graph))
+            for action in group.actions()])
 
     def _fill_theme_menu(self) -> None:
         """View ▸ Theme: one tick-one-of list. Rebuilt each time it opens,
@@ -2012,6 +2054,10 @@ class MainWindow(QMainWindow):
                 action.setEnabled(not busy and not self.start_screen_visible)
             self._run_end()
             message = "Run finished" if ok else "Run finished with errors"
+            lost = sum(1 for n in self._ran_this_run
+                       if n in self.graph.nodes and self.graph.nodes[n].lost)
+            if lost:
+                message += f", {in_words(lost)}"
             note = self._sources_note()
             message += note
             # Only pins the graph has moved on from get a mention. A frozen
@@ -2027,7 +2073,7 @@ class MainWindow(QMainWindow):
             if busy:
                 message += f" · {CHECKING_SOURCES}"
             self.show_status(message, 0 if busy
-                             else 15000 if pins or note else 5000)
+                             else 15000 if pins or note or lost else 5000)
             # Stop ended the run without waiting for what was still running
             # (AE5); say so rather than leave a busy light unexplained.
             self._say_what_stop_left()
@@ -2104,6 +2150,9 @@ class MainWindow(QMainWindow):
         self.graph.events.param_changed.connect(
             lambda node_id, *_: self._note_report_change(node_id))
         self.graph.events.dirty_changed.connect(self._note_report_freshness)
+        # a table in a report is put in order, and coloured, as it is drawn
+        self.graph.events.date_order_changed.connect(
+            lambda _order: self._note_report_change(None))
         self.graph.events.preview_enabled_changed.connect(
             self._on_preview_enabled_changed)
 
@@ -2555,10 +2604,9 @@ class MainWindow(QMainWindow):
         if item is None:
             return
         entry = self.engine.cache.get(node_id)
-        if entry is None:
-            item.set_card_value(None, has_value=False)
-        else:
-            item.set_card_value(entry.outputs.get("value"))
+        # not there yet: never run, or still in the file
+        outputs = entry.outputs if entry is not None else {}
+        item.set_card_value(outputs.get("value"), "value" in outputs)
 
     @perf.timed('card: slicer')
     def _on_slicer_node_succeeded(self, node_id: str) -> None:
@@ -3958,9 +4006,147 @@ class MainWindow(QMainWindow):
 
     def _on_node_failed(self, node_id: str, error) -> None:
         if node_id in self.graph.nodes:
+            error = replace(error, message=(self._why_stopped(node_id)
+                                            or error.message))
             self.show_status(
                 f"{self.graph.nodes[node_id].label}: {error.message}", 8000)
         self.editor_panel.on_node_failed(node_id, error)
+        node = self.graph.nodes.get(node_id)
+        if node is not None and card_kind(node) == "grid":
+            self._on_grid_node_succeeded(node_id)   # show what it stopped at
+
+    # A step that stopped may know the step that puts it right: what the
+    # Inspector's button, the link in the Log and the node's menu offer.
+
+    def _runs_on(self, node_id: str) -> tuple:
+        """What a step is given, as far as it shows without a look at the
+        values: its script and settings, the flow's date order, and where its
+        inputs come from, with whether each is out of date."""
+        node = self.graph.nodes[node_id]
+        looks = {p.name for p in node.spec.params if p.cosmetic}
+        return (node.spec, {name: value for name, value in node.params.items()
+                            if name not in looks},
+                {(conn.dst_port, conn.src_node, conn.src_port,
+                  self.graph.nodes[conn.src_node].dirty)
+                 for conn in self.graph.in_connections(node_id)
+                 if not is_flow(conn.dst_port)}, self.graph.date_order)
+
+    def _fixes_for(self, node_id: str) -> list[dict]:
+        """The fix a failed node's error carries (NodeError.fix), while it can
+        go in as the flow stands and the step is as it was when it stopped.
+        Two where a column can be read two ways: the other one is its "or".
+        With each, what it would add, as "about" and as a tooltip. Asked for
+        on every selection, so it looks at this one node."""
+        node, error = self.graph.nodes.get(node_id), self._errors.get(node_id)
+        if (node is None or error is None or not error.fix
+                or node.status is not NodeStatus.ERROR
+                or node.status_message != error.message
+                or node.locked or self._changed_since(node_id)):
+            return []
+        ways, other = [error.fix], error.fix.get("or")
+        # whole, as engine.errors asks of the first, and to be told from it
+        if (isinstance(other, dict) and isinstance(other.get("params"), dict)
+                and isinstance(other["params"].get("columns", ""), str)
+                and isinstance(other.get("type_id"), str)
+                and isinstance(other.get("label"), str)
+                and other["label"].strip() not in ("", error.fix["label"])):
+            ways.append({**other, "port": error.fix["port"]})
+        said = [(fix, self._fix_in_words(fix)) for fix in ways
+                if self.scene.can_put_in_front(node_id, fix)]
+        return [{**fix, "about": about, "tip":
+                 f"In front of this step: {about}. Undo takes it out again."}
+                for fix, about in said]
+
+    def _changed_since(self, node_id: str) -> bool:
+        """Whether a step has other settings or another input by now than
+        when it ran."""
+        return self._ran_on.get(node_id) != self._runs_on(node_id)
+
+    def _why_stopped(self, node_id: str) -> str:
+        """The reason a failed step gave, for the places that show it. It may
+        speak of the buttons, which are there only as long as the offer is:
+        without them it says what to do by hand, and what is in the way."""
+        node, error = self.graph.nodes.get(node_id), self._errors.get(node_id)
+        if node is None:
+            return ""                   # deleted while it ran
+        if (error is None or not error.fix
+                or node.status_message != error.message
+                or self._fixes_for(node_id)):
+            return node.status_message
+        said = error.by_hand or error.message
+        if self._changed_since(node_id):
+            said += (" This step or its input has changed since then: run "
+                     "it again.")
+        elif node.locked and self.scene.can_put_in_front(node_id, error.fix):
+            said += (" This step is locked: once you unlock it, one click "
+                     "does that.")
+        return said
+
+    def _fix_in_words(self, fix: dict) -> str:
+        """'revenue as float, Thousands mark ","': the settings a fix brings,
+        as the Properties panel names them."""
+        spec = self.registry.get(fix["type_id"])
+        params = {**spec.default_params(), **fix["params"]}
+        said = [f"{params['columns']} as {params['to']}"
+                if "columns" in params and "to" in params else ""]
+        for p in spec.params:
+            value = params[p.name]
+            if (p.name in ("columns", "to") or value == p.default
+                    or not p.visible_for(params)):
+                continue
+            if isinstance(value, bool):
+                said.append(f'"{p.label}" {"ticked" if value else "unticked"}')
+            else:
+                said.append(f'{p.label} "{value}"')
+        return ", ".join(filter(None, said))
+
+    def _put_fix_in_front(self, node_id: str, label: str) -> None:
+        """Take a failed node's offer, the one that says `label`: one undo
+        step. It never runs by itself, so that what it added can be looked at
+        first."""
+        self._flush_pending_edits()
+        node = self.graph.nodes.get(node_id)
+        fix = next((fix for fix in self._fixes_for(node_id)
+                    if fix["label"] == label), None)
+        if node is None:
+            return
+        if fix is None:
+            self.show_status(
+                f"{node.label} has changed since then. Press Run to see where "
+                f"it stands", 8000)
+            return
+        self._onto_canvas_of(node)
+        there = set(self.graph.nodes)
+        added = self.scene.put_in_front(node_id, fix)
+        step = self.graph.nodes[added].label
+        run, picked = self._how_to_run(added, node_id)
+        self.scene.clearSelection()
+        self.scene.select_items([self.scene.node_items[n] for n in picked])
+        self.view.ensureVisible(self.scene.node_items[added], 40, 40)
+        self.show_status(
+            f"{fix['params']['columns']} added to {step}, in front of "
+            f"{node.label}. {run}" if added in there else
+            f"{step} added in front of {node.label}: {fix['about']}. {run}")
+
+    def _how_to_run(self, added: str, node_id: str) -> tuple[str, list[str]]:
+        """What to press for the stopped step to run again, with the step
+        `added` in front of it, and what is to be selected then. Run passes
+        by what runs only when asked, so it goes by the engine's own plan."""
+        from flograph.engine.scheduler import build_plan
+        flags, both = self.engine.run_flags(), [added, node_id]
+
+        def runs(*asked: str) -> bool:
+            return node_id in build_plan(self.graph, asked or self.graph.nodes,
+                                         self.engine.cache, asked, flags)
+        if runs():
+            return "Press Run", [added]
+        if runs(*both):
+            held = [self.graph.nodes[n].label for n in both if flags.manual(n)]
+            return (f"{' and '.join(held)} run{'s' * (len(held) == 1)} only "
+                    f"when asked. Press Run Selected"), both
+        return (f"Run leaves {self.graph.nodes[node_id].label} out for now: "
+                f"it, or a step before it, is frozen, switched off or runs "
+                f"only when asked"), [added]
 
     def _on_selection_changed(self) -> None:
         items = self.scene.selected_node_items()
@@ -4108,6 +4294,7 @@ class MainWindow(QMainWindow):
         self._flush_pending_edits()
         for node_id in self.graph.nodes:
             self.graph.mark_behind(node_id)     # each once: that is all of them
+            self.graph.set_lost(node_id, ())    # said of the result
         self.engine.cache.clear()
         # Reset is "discard everything", not "pretend nothing happened": the
         # cards were displaying values that just got thrown away, and every
@@ -4141,6 +4328,7 @@ class MainWindow(QMainWindow):
         self.engine.refresh(ids)
         for node_id in ids:
             self.engine.cache.evict(node_id)
+            self.graph.set_lost(node_id, ())
             item = self.scene.node_items.get(node_id)
             if item is not None:
                 item.clear_output()
@@ -5546,6 +5734,11 @@ class MainWindow(QMainWindow):
             "input it matches, by name and then by type, so everything below "
             "runs as if the node were not there. An output no input matches "
             "comes out empty, and a node that needs it will fail.")
+        fix_actions = {}
+        for fix in [] if many else self._fixes_for(node_id):
+            action = menu.addAction(fix["label"])
+            action.setToolTip(fix["tip"])
+            fix_actions[action] = fix["label"]
         drop_action = menu.addAction("Drop Output")
         drop_action.setCheckable(True)
         drop_action.setChecked(node.drop_output)
@@ -5793,6 +5986,8 @@ class MainWindow(QMainWindow):
             self._set_flag_on(
                 targets, "drop_output", wanted, SetDropOutputCommand,
                 "drop node outputs" if wanted else "keep node outputs")
+        elif chosen in fix_actions:
+            self._put_fix_in_front(node_id, fix_actions[chosen])
         elif chosen is bypass_action:
             self._set_bypass_on(ids, not node.bypassed)
         elif chosen is manual_action:
@@ -6633,7 +6828,6 @@ class MainWindow(QMainWindow):
     def _wire_fits(self, src_node: str, src_port: str,
                    dst_node: str, dst_port: str) -> bool:
         """Would Graph.connect accept this wire, without raising?"""
-        from flograph.core.ports import is_flow
         src = self.graph.nodes.get(src_node)
         dst = self.graph.nodes.get(dst_node)
         if src is None or dst is None:
@@ -6992,10 +7186,10 @@ class MainWindow(QMainWindow):
         self._sync_start_screen_chrome()
 
     def _sync_start_screen_chrome(self) -> None:
-        """The page tabs and the run buttons belong to a flow, and the start
-        screen has none on show: off while it is up, back when it goes. The
-        run keys go with the buttons, so F5 can't run a project that sits
-        hidden behind the screen."""
+        """The page tabs, the run buttons, Edit and the dates' order belong
+        to a flow, and the start screen has none on show: off while it is up,
+        back when it goes. The keys go with them, so F5 can't run a project
+        that sits hidden behind the screen, nor Ctrl+V paste into it."""
         showing = self.start_screen_visible
         # the host, so a second row goes with the bar it belongs to
         self.page_bar_host.setVisible(not showing)
@@ -7009,7 +7203,9 @@ class MainWindow(QMainWindow):
         for action in (self.action_run, self.action_run_selected):
             action.setEnabled(idle and not showing)
         for action in (self.action_reset_caches,
-                       self.action_reset_selected_caches):
+                       self.action_reset_selected_caches,
+                       *(action for menu in (self._edit_menu, self._dates_menu)
+                         for action in (menu.menuAction(), *menu.actions()))):
             action.setEnabled(not showing)
 
     def _open_example(self, path: Path) -> None:
@@ -7244,6 +7440,9 @@ class MainWindow(QMainWindow):
         has another result for by now, because it was saved in another window.
         They are told apart by when they were worked out, which a save from
         here leaves as it is.
+
+        `ids` may be Report.same(): the notes and the date order the check
+        came upon are then taken over with them.
         """
         if self.undo_stack.cleanIndex() < 0:
             return []
@@ -7252,9 +7451,10 @@ class MainWindow(QMainWindow):
         except OSError:
             return []
         cache = self.engine.cache
+        same = [n for n in ids if n in in_file and n in cache.before
+                and in_file[n][1] == cache.get(n).timestamp]
         adopted = self.engine.adopt(
-            [n for n in ids if n in in_file and n in cache.before
-             and in_file[n][1] == cache.get(n).timestamp])
+            {n: ids[n] for n in same} if isinstance(ids, dict) else same)
         if adopted:
             self._refresh_stale_pins()
         return adopted
@@ -7418,6 +7618,8 @@ class MainWindow(QMainWindow):
         # project's own entries are registered right after (open_path ->
         # _restore_cache).
         self.engine.cache.clear()
+        self._errors.clear()
+        self._ran_on.clear()
         self._suggested_name = None
         self._restoring_pages = True
         # Folding is re-derived from scratch on every graph event, which is
@@ -7452,6 +7654,10 @@ class MainWindow(QMainWindow):
         self.graph.env_path = loaded.env_path
         self.graph.env = dict(loaded.env)
         self.graph.env_keys = list(loaded.env_keys)
+        # A file from before flows had an order takes this PC's. That is not
+        # an edit: the file is not marked changed by opening it.
+        self.graph.set_date_order(loaded.date_order
+                                  or date_order.for_this_pc())
         self.graph.folded_page_groups = set(loaded.folded_page_groups)
         self.graph.canvases_folded = loaded.canvases_folded
         self.graph.canvas_views = dict(loaded.canvas_views)

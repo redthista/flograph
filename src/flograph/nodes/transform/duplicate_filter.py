@@ -7,7 +7,7 @@ a duplicate.
 NODE = {
     "label": "Duplicate Row Filter",
     "category": "Transform",
-    "version": "1.0",
+    "version": "1.1",
     "inputs": [("table", "dataframe")],
     "outputs": [("unique", "dataframe"), ("duplicates", "dataframe")],
 }
@@ -20,16 +20,11 @@ PARAMS = [
 
 
 def run(ctx, table):
-    columns_raw = ctx.params["columns"].strip()
-    subset = None
-    if columns_raw:
-        subset = [c.strip() for c in columns_raw.split(",") if c.strip()]
-        missing = [c for c in subset if c not in table.columns]
-        if missing:
-            raise ValueError(f"columns not in table: {missing}")
+    from flograph.core.headings import find_all
 
+    subset = find_all(table, ctx.params["columns"], ctx, each=True)
     keep = ctx.params["keep"]
-    mask = table.duplicated(subset=subset,
+    mask = table.duplicated(subset=subset or None,
                             keep=False if keep == "none" else keep)
     ctx.log(f"removed {int(mask.sum())} of {len(table)} rows as duplicates")
     return {"unique": table[~mask], "duplicates": table[mask]}
