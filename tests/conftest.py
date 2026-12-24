@@ -76,16 +76,27 @@ atexit.register(shutil.rmtree, _SETTINGS_DIR, ignore_errors=True)
 # box twice as wide as a letter, so anything measured from text comes out
 # wrong and the tests about fitting fail. Hand it the ones the app really
 # uses. A folder of its own rather than C:/Windows/Fonts, because the default
-# is the first family by name, which there is a narrow display face.
+# is the first family by name, which there is a narrow display face. One folder
+# for every run, filled once and left there: Qt has the files open until the
+# process is gone, so a run can't clear up its own, and 7,000 of them had taken
+# 90 GB.
 if sys.platform == "win32" and "QT_QPA_FONTDIR" not in os.environ:
-    _FONT_DIR = tempfile.mkdtemp(prefix="flograph-test-fonts-")
+    _FONT_DIR = Path(tempfile.gettempdir()) / "flograph-test-fonts"
+    _FONT_DIR.mkdir(exist_ok=True)
     _FONTS = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "Fonts"
     for _name in ("segoeui.ttf", "segoeuib.ttf", "segoeuii.ttf",
                   "segoeuiz.ttf", "seguisym.ttf", "seguiemj.ttf"):
-        if (_FONTS / _name).is_file():
-            shutil.copy(_FONTS / _name, _FONT_DIR)
-    os.environ["QT_QPA_FONTDIR"] = _FONT_DIR
-    atexit.register(shutil.rmtree, _FONT_DIR, ignore_errors=True)
+        _font, _copy = _FONTS / _name, _FONT_DIR / _name
+        if _font.is_file() and not (
+                _copy.is_file()
+                and _copy.stat().st_size == _font.stat().st_size):
+            _part = _FONT_DIR / f"{_name}.{os.getpid()}"
+            shutil.copy(_font, _part)
+            try:
+                os.replace(_part, _copy)        # whole, or not there at all
+            except OSError:                     # another run has it open
+                _part.unlink(missing_ok=True)
+    os.environ["QT_QPA_FONTDIR"] = str(_FONT_DIR)
 
 # How wide the Table ribbon may be before it no longer fits the full editor
 # and shows icons alone. Measured in Segoe UI on Windows. A bare Linux has only
