@@ -46,7 +46,7 @@ from .context import CancellationToken
 from .errors import NodeError
 from .runstats import (SAMPLE_MS, NodeRun, ProcessSampler, RunHistory,
                        RunRecord)
-from .worker import NodeRunnable, WorkerSignals
+from .worker import NodeRunnable, WorkerSignals, start_job
 
 
 # How long after the last reactive edit its re-run starts. Long enough that a
@@ -1816,9 +1816,10 @@ class ExecutionEngine(QObject):
             signals.warmed.connect(self._on_entry_warmed)
             signals.finished.connect(self._on_warm_finished)
             self._warm_signals.append(signals)
-            self.pool.start(CacheWarmRunnable(
+            job = CacheWarmRunnable(
                 {nid: self.cache.get(nid) for nid in node_ids},
-                signals, generation))
+                signals, generation)
+            start_job(self.pool, job, signals)
         return True
 
     def warm_entries(self, node_ids: list[str]) -> bool:
@@ -2664,7 +2665,7 @@ class ExecutionEngine(QObject):
         self.graph.set_status(node_id, NodeStatus.RUNNING)
         self._plan_done += 1
         self.node_started.emit(node_id, self._plan_done, self._plan_total)
-        self.pool.start(NodeRunnable(
+        job = NodeRunnable(
             node_id=node_id,
             source=node.source,
             params=params,
@@ -2675,7 +2676,8 @@ class ExecutionEngine(QObject):
             signals=signals,
             reading=inflight.reading,
             lost=inflight.lost,
-        ))
+        )
+        start_job(self.pool, job, signals)
         return None
 
     def _reading_for(self, node: NodeInstance, params: dict,

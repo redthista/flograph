@@ -91,6 +91,8 @@ class CacheWarmRunnable(QRunnable):
                 outputs = None
             self.signals.warmed.emit(node_id, outputs, self.generation)
         self.signals.finished.emit(self.generation)
+        # see worker.start_job, and the end of NodeRunnable.run
+        self.signals = self.entries = None
 
 
 class CacheSaveSignals(QObject):

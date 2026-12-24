@@ -11,14 +11,16 @@ it. `print()` is the one that matters: see _StreamRouter.
 """
 from __future__ import annotations
 
+import contextlib
 import io
 import re
 import sys
 import threading
 import time
+import weakref
 from typing import Any, Callable, Mapping, Optional
 
-from PySide6.QtCore import QObject, QRunnable, Signal
+from PySide6.QtCore import QObject, QRunnable, QThreadPool, Signal
 
 from flograph.core.datatypes import validate_value
 from flograph.core.losses import Lost
@@ -26,7 +28,7 @@ from flograph.core.ports import PortSpec
 from flograph.core.script import NodeScriptError, compile_run
 from flograph.sources import Reading
 
-from .context import CancellationToken, NodeCancelled, RunContext
+from .context import CancellationToken, NodeCancelled, RunContext, leaving
 from .errors import NodeError, build_node_error
 
 
@@ -35,6 +37,53 @@ class WorkerSignals(QObject):
     failed = Signal(str, object)           # node_id, NodeError
     logged = Signal(str, str, str)         # node_id, line, stream
     progressed = Signal(str, float)        # node_id, fraction 0..1
+
+
+#: What `start_job` holds: a weak reference to the job, its messenger, and the
+#: pool. A list per thread that starts jobs, so that each messenger is let go
+#: on the thread it was made on: the GUI thread, but for a step that runs a
+#: flow itself.
+_held = threading.local()
+
+
+def start_job(pool: QThreadPool, job: QRunnable, signals: QObject) -> None:
+    """Give `job` to `pool`, and keep `signals`, its messenger, until the job
+    is over. Then let it go on this thread, which must be the one it was made
+    on. The job sets its own `signals` to None at the end of its `run`.
+
+    Qt deletes a finished job on the pool thread, and a messenger nobody else
+    held went with it there. An engine deleted at that moment tells every
+    object that was sending to it, that messenger among them: two threads were
+    taking one object apart, and the process ended (flograph issue #168).
+
+    The pool's Python object is kept too: PySide hangs a waiting job on it, and
+    when it was collected along with an engine, the job ran emptied.
+
+    What is over is let go when the next job starts, so the messengers of the
+    last ones started stay until then.
+    """
+    _held.messengers = [
+        held for held in getattr(_held, "messengers", ())
+        if getattr(held[0](), "signals", None) is not None]
+    _held.messengers.append((weakref.ref(job), signals, pool))
+    pool.start(job)
+
+
+def see_steps_out() -> None:
+    """Tell every step to stop, and wait until they have: for leaving the
+    process.
+
+    A step stops at the next thing it says, or at its check_cancelled(). One
+    in the middle of a single long call is waited for, as Qt would do itself a
+    moment later. By then PySide's clearing up at exit has deleted the
+    messenger the step reports through, which now and then ended the process
+    with an error (flograph issue #168).
+    """
+    leaving.set()
+    try:
+        QThreadPool.globalInstance().waitForDone()
+    finally:
+        leaving.clear()
 
 
 class _LineWriter(io.TextIOBase):
@@ -251,8 +300,8 @@ class NodeRunnable(QRunnable):
 
     def run(self) -> None:  # executes on a pool thread
         node_id = self.node_id
-        stdout = _LineWriter(lambda line: self.signals.logged.emit(node_id, line, "stdout"))
-        stderr = _LineWriter(lambda line: self.signals.logged.emit(node_id, line, "stderr"))
+        stdout = _LineWriter(lambda line: self._log(node_id, line, "stdout"))
+        stderr = _LineWriter(lambda line: self._log(node_id, line, "stderr"))
         _acquire_streams(stdout, stderr)
         try:
             run_fn = compile_run(self.source, node_id)
@@ -261,8 +310,8 @@ class NodeRunnable(QRunnable):
                 params=self.params,
                 variables=self.variables,
                 token=self.token,
-                log=self.signals.logged.emit,
-                progress=self.signals.progressed.emit,
+                log=self._log,
+                progress=self._progress,
                 lost=self.lost,
             )
             guard_tables()
@@ -291,9 +340,38 @@ class NodeRunnable(QRunnable):
             # Order matters: the buffered partial lines are flushed while this
             # thread still owns its sinks, or the last line of a node that did
             # not end in a newline would be routed to the fallback instead.
-            stdout.flush_remainder()
-            stderr.flush_remainder()
+            for stream in (stdout, stderr):
+                with contextlib.suppress(NodeCancelled):
+                    stream.flush_remainder()
             _release_streams()
+            # Given up before the job itself goes, so that this thread is not
+            # the last to hold it (see start_job).
+            self.signals = None
+            # PySide never lets go of a job that is over before `pool.start`
+            # has returned, a few in every hundred quick ones. Each kept its
+            # input tables for as long as the engine lived.
+            self.inputs = self.reading = None
+
+    def _log(self, node_id: str, line: str, stream: str) -> None:
+        self._say("logged", node_id, line, stream)
+
+    def _progress(self, node_id: str, fraction: float) -> None:
+        self._say("progressed", node_id, fraction)
+
+    def _say(self, signal: str, *what: Any) -> None:
+        """Hand on what the step says. While flograph is leaving, stop the
+        step here instead: one that never calls check_cancelled() has no other
+        place to be stopped at.
+
+        Once the step is over this raises, and must: Watch Folder's warning
+        that files will come again takes another way out on hearing it, and a
+        thread the step left behind ends by it."""
+        signals = self.signals
+        if signals is None:
+            raise RuntimeError("this step is over, and its log is closed")
+        if leaving.is_set():
+            raise NodeCancelled()
+        getattr(signals, signal).emit(*what)
 
     def _normalize(self, result: Any) -> dict[str, Any]:
         """Map run()'s return value onto the declared output ports, validating

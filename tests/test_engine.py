@@ -1,10 +1,15 @@
 """Engine tests. pytest-qt provides the Qt event loop glue (qtbot); workers
 run on the real thread pool, results arrive via queued signals."""
+import gc
+import threading
+import weakref
+
 import pytest
-from PySide6.QtCore import QTimer
+from PySide6.QtCore import QThreadPool, QTimer
 
 from flograph.core import Graph, NodeStatus, parse_spec, NodeInstance
-from flograph.engine import ExecutionEngine, build_plan
+from flograph.engine import ExecutionEngine, build_plan, scheduler, worker
+from flograph.engine.context import CancellationToken, leaving
 
 TAGGED = """
 NODE = {{
@@ -339,3 +344,174 @@ def run(ctx):
     qtbot.wait(500)
     assert ran == []            # the queued request went with the cancel
     assert other.dirty
+
+
+class TestAFinishedStepsMessenger:
+    """Qt deletes a finished job on the pool thread, and its messenger used to
+    go with it. When the engine was deleted at that moment, two threads took
+    one object apart and the process ended (flograph issue #168)."""
+
+    @pytest.fixture
+    def let_go_on(self, monkeypatch):
+        """The thread each messenger was let go on."""
+        threads = []
+
+        class Watched(scheduler.WorkerSignals):
+            def __init__(self):
+                super().__init__()
+                weakref.finalize(
+                    self, lambda: threads.append(threading.get_ident()))
+
+        monkeypatch.setattr(scheduler, "WorkerSignals", Watched)
+        return threads
+
+    def test_it_is_let_go_on_the_windows_own_thread(
+            self, qtbot, let_go_on):
+        graph = Graph()
+        node = tagged_node("a")
+        graph.add_node(node)
+        engine, _ran = make_engine(graph)
+        for _ in range(30):
+            graph.mark_dirty(node.id)
+            assert wait_run(qtbot, engine, engine.run_all)
+            engine.pool.waitForDone()
+        assert len(let_go_on) >= 25
+        assert set(let_go_on) == {threading.get_ident()}
+
+    def test_none_are_kept_once_their_steps_are_over(self, qtbot, let_go_on):
+        graph = Graph()
+        node = tagged_node("a")
+        graph.add_node(node)
+        engine, _ran = make_engine(graph)
+        for _ in range(10):
+            graph.mark_dirty(node.id)
+            assert wait_run(qtbot, engine, engine.run_all)
+            engine.pool.waitForDone()
+        # the last one stays until the next step starts
+        assert len(worker._held.messengers) <= 1
+
+    def test_a_job_slow_to_go_does_not_take_it_along(self, qtbot, let_go_on):
+        """Something in the job can take its time to be deleted, and the next
+        step may start meanwhile."""
+        going, go_on = threading.Event(), threading.Event()
+
+        class Lingers:
+            def __del__(self):
+                going.set()
+                go_on.wait(5)
+
+        pool = QThreadPool()
+        start(pool, {"held": Lingers()})
+        assert going.wait(5)
+        start(pool)                     # lets go of what is over
+        go_on.set()
+        assert pool.waitForDone(5000)
+        start(pool)
+        assert pool.waitForDone(5000)
+        assert len(let_go_on) >= 2
+        assert set(let_go_on) == {threading.get_ident()}
+
+    def test_an_engine_on_another_thread_leaves_them_alone(self, qtbot):
+        """A step that runs a flow itself makes an engine on its own thread."""
+        def run_one():
+            pool = QThreadPool()
+            messenger = start(pool)
+            assert pool.waitForDone(5000)
+            return messenger
+
+        mine = run_one()
+        thread = threading.Thread(target=run_one)
+        thread.start()
+        thread.join()
+        assert mine() is not None        # not deleted over there
+        run_one()
+        assert mine() is None            # the next job here lets it go
+
+    def test_a_job_left_behind_holds_no_table(self, qtbot):
+        """PySide never lets go of a few quick jobs in every hundred, and each
+        kept its inputs for as long as the engine lived."""
+        class Table:
+            pass
+
+        table = Table()
+        job, _signals = make_job(value=table)
+        gone = weakref.ref(table)
+        del table
+        job.run()
+        assert job.signals is None
+        assert gone() is None
+
+    def test_a_warm_gives_it_up_too(self, qtbot):
+        job = scheduler.CacheWarmRunnable({}, scheduler.CacheWarmSignals())
+        job.run()
+        assert job.signals is None
+
+    def test_the_log_is_closed_once_the_step_is_over(self, qtbot):
+        """It says so, rather than lose the line: Watch Folder goes by that."""
+        kept = []
+        job, signals = make_job(source=TAGGED.format(label="a").replace(
+            "    ctx.log(\"ran\")", "    value.append(ctx)\n    return 1"),
+            value=kept)
+        heard = []
+        signals.logged.connect(lambda *said: heard.append(said))
+        job.run()
+        with pytest.raises(RuntimeError, match="its log is closed"):
+            kept[0].log("late")
+        with pytest.raises(RuntimeError, match="its log is closed"):
+            kept[0].progress(0.5)
+        assert heard == []
+
+    def test_half_a_line_while_leaving_clears_up_all_the_same(self, qtbot):
+        """The step is over when that half line is sent, and is refused."""
+        job, _signals = make_job(source=TAGGED.format(label="a").replace(
+            "    ctx.log(\"ran\")",
+            "    from flograph.engine import context\n"
+            "    print('half', end='')\n    context.leaving.set()"))
+        try:
+            job.run()
+        finally:
+            leaving.clear()
+        assert job.signals is None
+        assert worker._routers is None      # print() goes where it did before
+
+    def test_jobs_that_wait_survive_the_engine(self, qtbot):
+        """PySide hangs them on the pool's Python object. When that went with
+        an engine, they ran with nothing in them."""
+        class Engine:
+            pass
+
+        ran, gate = [], threading.Event()
+        engine = Engine()
+        engine.itself = engine              # left to the collector, as real ones
+        engine.pool = pool = QThreadPool.globalInstance()
+        workers = pool.maxThreadCount()
+        source = TAGGED.format(label="a").replace(
+            "    ctx.log(\"ran\")",
+            "    value[1].wait(10); value[0].append(1); return 1")
+        pool.setMaxThreadCount(1)
+        try:
+            for _ in range(4):
+                job, signals = make_job(source=source, value=(ran, gate))
+                worker.start_job(pool, job, signals)
+            del engine, pool, job, signals
+            gc.collect()
+        finally:
+            gate.set()
+            QThreadPool.globalInstance().waitForDone(20000)
+            QThreadPool.globalInstance().setMaxThreadCount(workers)
+        assert ran == [1] * 4
+
+
+def make_job(params=None, source=None, value=1):
+    node = tagged_node("a")
+    signals = scheduler.WorkerSignals()
+    return worker.NodeRunnable(
+        node.id, source or node.source, params or {}, {"value": value},
+        list(node.spec.outputs), CancellationToken(), signals), signals
+
+
+def start(pool, params=None):
+    """Start a job, and give a weak reference to its messenger."""
+    job, signals = make_job(params)
+    worker.start_job(pool, job, signals)
+    return weakref.ref(signals)

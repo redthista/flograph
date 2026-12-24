@@ -117,6 +117,8 @@ def _tear_down(window) -> None:
     from PySide6.QtCore import QCoreApplication, QEvent
     from PySide6.QtWidgets import QApplication
 
+    from flograph.engine.worker import see_steps_out
+
     # views already handed to deleteLater die the ordinary way first
     QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
     try:
@@ -134,6 +136,8 @@ def _tear_down(window) -> None:
     if shiboken6.isValid(window):
         _release_gl_context()
         shiboken6.delete(window)
+    # A step may still be running, and must not outlive what it reports through.
+    see_steps_out()
     QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
 
 

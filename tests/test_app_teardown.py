@@ -5,13 +5,20 @@ had gone and Qt WebEngine aborted the process on close ("Failed to restore
 OpenGL context after clean-up."). What can be checked headlessly is the
 order: web views and the window are gone before `main()` returns.
 """
+import threading
+import time
+
 import pytest
 import shiboken6
+from PySide6.QtCore import QThreadPool
 from PySide6.QtWidgets import (
     QGraphicsProxyWidget, QGraphicsScene, QGraphicsView, QVBoxLayout, QWidget,
 )
 
 from flograph.app import _tear_down
+from flograph.core import Graph, NodeInstance, parse_spec
+from flograph.engine import ExecutionEngine
+from flograph.engine.context import CancellationToken
 
 pytest.importorskip("PySide6.QtWebEngineWidgets")
 
@@ -81,3 +88,56 @@ def test_no_gl_context_is_current_when_a_web_view_is_deleted(qapp, monkeypatch):
     assert deleted, events
     for i in deleted:
         assert i > 0 and events[i - 1] == "released", events
+
+
+def test_a_step_still_running_is_seen_out(qapp):
+    """A step reports through a Qt object from its own thread. Leaving while
+    it does so let Python's exit delete that object under it, and the process
+    ended with an error (flograph issue #168)."""
+    started, over = threading.Event(), threading.Event()
+
+    def step():
+        started.set()
+        time.sleep(0.3)
+        over.set()
+
+    window = QWidget()
+    QThreadPool.globalInstance().start(step)
+    assert started.wait(5)
+    _tear_down(window)
+    assert over.is_set()
+
+
+@pytest.mark.parametrize("says", [
+    "ctx.log('a')", "print('a')", "ctx.progress(n % 2)",
+    "ctx.check_cancelled()"])
+def test_a_long_step_does_not_keep_the_process(qtbot, says):
+    """Nobody can press Stop once the window has gone, so a step is told to
+    stop at the next thing it says. It used to be cut off there by the crash's
+    milder form, an error about a deleted signal source."""
+    spec = parse_spec(f"""
+NODE = {{"label": "Long", "category": "Test", "inputs": [],
+        "outputs": [("value", "any")]}}
+def run(ctx):
+    import time
+    ctx.log("begun")
+    end = time.monotonic() + 30
+    n = 0
+    while time.monotonic() < end:
+        n += 1
+        {says}
+        time.sleep(0.01)
+    return n
+""", "test.long")
+    graph = Graph()
+    graph.add_node(NodeInstance.create(spec))
+    window = QWidget()
+    engine = ExecutionEngine(graph, parent=window)
+    with qtbot.waitSignal(engine.node_log, timeout=10000):
+        engine.run_all()
+    started = time.monotonic()
+    _tear_down(window)
+    assert time.monotonic() - started < 15
+    assert QThreadPool.globalInstance().activeThreadCount() == 0
+    # only while leaving: what runs next in this process is not told to stop
+    assert not CancellationToken().cancelled

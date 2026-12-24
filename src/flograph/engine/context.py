@@ -17,6 +17,11 @@ PROGRESS_MIN_STEP = 0.01    # a percentage point — finer than any LED can show
 PROGRESS_MIN_INTERVAL = 0.25  # seconds; lets a slow drip still tick
 
 
+#: Set while flograph is leaving (see worker.see_steps_out): every step is to
+#: stop then, whichever run it belongs to.
+leaving = threading.Event()
+
+
 class NodeCancelled(Exception):
     """Raised inside a node's run() by ctx.check_cancelled()."""
 
@@ -30,7 +35,7 @@ class CancellationToken:
 
     @property
     def cancelled(self) -> bool:
-        return self._event.is_set()
+        return self._event.is_set() or leaving.is_set()
 
 
 class RunContext:
