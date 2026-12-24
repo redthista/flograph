@@ -832,7 +832,6 @@ class FloPanel(QWidget):
         """Drop the conversation; a worker still out is cut loose."""
         if self.bridge is not None:
             self.bridge.close()
-            self.bridge.deleteLater()
         if self.toolbox is not None:
             self.toolbox.end_turn()   # a stopped turn's undo step stays whole
         self.chat = self.toolbox = self.bridge = None
@@ -889,14 +888,15 @@ class FloPanel(QWidget):
                                        else None),
                                suggest_code=self.suggest_code,
                                apply_code=self.action_apply_code.isChecked())
-        self.bridge = TurnBridge(self)
-        self.bridge.event.connect(self._on_event)
-        self.bridge.finished.connect(self._on_finished)
-        self.bridge.failed.connect(self._on_failed)
+        self.bridge = bridge = TurnBridge(self)
+        bridge.said.connect(self._on_event)
+        bridge.finished.connect(self._on_finished)
+        bridge.failed.connect(self._on_failed)
         self.chat = Conversation(connection, self.toolbox,
                                  tool_mode=profile.tool_mode or "auto",
-                                 on_ui=self.bridge.on_ui,
-                                 before_send=self._before_send,
+                                 on_ui=bridge.on_ui,
+                                 before_send=lambda entry: self._before_send(
+                                     entry, bridge),
                                  stream=True)
         self._chat_profile = profile.chat_dict()
         return True
@@ -1060,12 +1060,15 @@ class FloPanel(QWidget):
         self._set_busy(True)
         chat, bridge = self.chat, self.bridge
         bridge.start(lambda: chat.send(message, cancelled=lambda: self._cancel,
-                                       on_event=bridge.event.emit))
+                                       on_event=bridge.tell))
 
-    def _before_send(self, entry: dict) -> bool:
-        """On the worker thread, just before a request goes."""
-        turn, bridge = self._turn, self.bridge
-        if turn.get("confirm") and bridge is not None:
+    def _before_send(self, entry: dict, bridge: TurnBridge) -> bool:
+        """On the worker thread, just before a request goes. `bridge` is the
+        request's own: a chat since dropped starts no new one."""
+        turn = self._turn
+        if bridge.closed:
+            return False
+        if turn.get("confirm"):
             if not bridge.on_ui(lambda: self._confirm(entry, turn)):
                 return False
         self.send_log.write(entry, turn.get("meta", {}))
@@ -1107,7 +1110,7 @@ class FloPanel(QWidget):
         self.progress.setText(f"{self._doing}…  {seconds} s")
 
     def _on_event(self, event: Event) -> None:
-        if self._cancel:
+        if self._cancel or self.bridge is None:     # of a chat since dropped
             return
         if event.kind == "thinking":
             self._doing = "Thinking"
@@ -1148,6 +1151,8 @@ class FloPanel(QWidget):
             self._live = None
 
     def _on_failed(self, message: str) -> None:
+        if self.bridge is None:                     # of a chat since dropped
+            return
         self._drop_live()
         if self.toolbox is not None:
             self.toolbox.end_turn()

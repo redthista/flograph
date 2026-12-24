@@ -53,6 +53,7 @@
 | Fix | **Windows: the single-file build starts** | `scripts/build_onefile.py` wrote the bundle in the legacy encoding, so one built on Windows stopped at a syntax error. |
 | Fix | **Windows: smaller fixes** | Ctrl+Shift+= inserts rows in a table again; the Storage Treemap example trims the folders every path shares; and `FLOGRAPH_WEB_LOG` records Qt's own messages. |
 | Fix | **Closing flograph while a step is running** | If you closed the window while a step was running, or just as it finished, flograph could now and then end with a crash instead of closing. It now tells the running steps to stop first. A step in the middle of one long call, such as a database read, is still waited for. |
+| Fix | **Leaving Flo while it is writing** | If you started a new chat, opened another flow or closed the window while Flo was writing its answer, flograph could now and then end with a crash. It no longer does, and a last word of the old answer no longer turns up in the new chat. |
 | Fix | **Memory no longer grows as quick steps run again** | When several quick steps ran side by side, a few in every hundred kept the tables they were given in memory until flograph was closed. With large tables and many runs in a day that added up to a lot. |
 
 ## 0.1.31
