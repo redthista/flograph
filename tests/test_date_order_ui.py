@@ -183,16 +183,22 @@ def test_a_report_card_follows_it(qtbot, flow):
     graph.connect("dues", "table", "card", "a")
     graph.set_param("card", "text", "![[a]]")
     flow.resize(1200, 800)
-    flow.show()             # one out of sight is drawn when it is seen
+    flow.show()
+    # One out of sight is drawn when it is seen, and how much of the canvas
+    # shows depends on the panels the window before this one was closed with.
+    flow.view.center_on_scene(
+        flow.scene.node_items["card"].sceneBoundingRect().center())
     run(qtbot, flow)
 
-    def dues():
-        view = flow.scene.node_items["card"]._report_view
-        return re.findall(r"\d\d/\d\d/2026", view.toPlainText())
+    def shown(dates):
+        card = flow.scene.node_items["card"]
+        text = card._report_view.toPlainText()
+        assert re.findall(r"\d\d/\d\d/2026", text) == dates, (
+            text, flow.scene.can_see(card), list(card.deferred_refreshes))
     first = ["04/03/2026", "03/04/2026", "02/05/2026"]
-    qtbot.waitUntil(lambda: dues() == first, timeout=10_000)
+    qtbot.waitUntil(lambda: shown(first), timeout=10_000)
     graph.set_date_order("month")
-    qtbot.waitUntil(lambda: dues() == first[::-1], timeout=10_000)
+    qtbot.waitUntil(lambda: shown(first[::-1]), timeout=10_000)
 
 
 class TestWhereAFlowGetsIt:

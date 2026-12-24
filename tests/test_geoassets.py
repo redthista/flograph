@@ -6,6 +6,7 @@ Plotly page flograph builds carries the files a map needs and points
 plotly at a local folder, so nothing is fetched.
 """
 import json
+import re
 
 import pytest
 
@@ -89,7 +90,9 @@ class TestPages:
         fig = go.Figure(go.Choropleth(locations=["FRA"], z=[1]))
         html = to_html(fig)
         assert '"world_110m"' in html
-        assert geoassets.LOCAL_TOPOJSON_URL in html
+        # read as a browser reads it: from 7.3 plotly writes "/" as \u002f
+        said = re.search(r'"topojsonURL": *("[^"]*")', html).group(1)
+        assert json.loads(said) == geoassets.LOCAL_TOPOJSON_URL
         head = html[:html.index("</head>")]
         assert "PlotlyGeoAssets" in head
 
