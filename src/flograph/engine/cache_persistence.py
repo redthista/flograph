@@ -41,7 +41,9 @@ from __future__ import annotations
 
 import copy
 import errno
+import functools
 import hashlib
+import io
 import json
 import os
 import pickle
@@ -93,42 +95,87 @@ CACHE_COMPRESS_LEVEL = 1
 
 
 def _with_post_script(reduced: tuple, script: str) -> Any:
-    """Unpickle a figure _OutputsPickler wrapped: rebuild it the way its own
-    __reduce__ said to, then put back the page script it was carrying."""
+    """A chart as projects saved before flograph issue #158 hold it. Nothing
+    writes this any more, but their blobs name it: it must stay importable at
+    this path."""
     obj = reduced[0](*reduced[1])
     obj._flograph_post_script = script
     return obj
 
 
+#: What flograph hangs on a Plotly figure beside its data: the page script and
+#: the settings Plotly is started with (see core/html).
+_ON_A_FIGURE = ("_flograph_post_script", "_flograph_config")
+
+
 class _OutputsPickler(pickle.Pickler):
-    """pickle.Pickler that keeps a chart's page script.
+    """pickle.Pickler that keeps what flograph hangs on a chart.
 
     A plotly figure pickles by rebuilding itself from its data
     (`Figure.__reduce__`), so an attribute set on it is lost — and
-    `_flograph_post_script` (see core/html) is how a Show Plotly, Plotly
-    Table or Gantt chart's clicks, lassos, zooms and double-clicks reach
-    flograph. A chart restored from a saved project, or read back after a
-    spill, came up with none of them: the saved selection still filtered
-    and nothing on the page could clear it.
+    `_flograph_post_script` is how a Show Plotly, Plotly Table or Gantt
+    chart's clicks, lassos, zooms and double-clicks reach flograph. A chart
+    restored from a saved project, or read back after a spill, came up with
+    none of them: the saved selection still filtered and nothing on the page
+    could clear it. `_flograph_config`, its Interactivity (JSON), went the
+    same way (flograph issue #158).
 
-    Only a figure carrying a script is touched, and only when its reduce is
-    the plain `(class, args)` pair plotly's is; anything else pickles as
-    before. Must stay importable at this path: the blob names it."""
+    Only a figure carrying one is touched, and only when its reduce is the
+    plain `(class, args)` pair plotly's is; anything else pickles as before.
+    They go in as the object's state, which every pickle reader puts back by
+    itself, so an older flograph reads the blob as well."""
 
     def reducer_override(self, obj: Any) -> Any:
         attrs = getattr(obj, "__dict__", None)
-        script = attrs.get("_flograph_post_script") if isinstance(attrs, dict) else None
-        if not script or not hasattr(obj, "to_plotly_json"):
+        if not isinstance(attrs, dict) or not hasattr(obj, "to_plotly_json"):
+            return NotImplemented
+        state = {name: attrs[name] for name in _ON_A_FIGURE if attrs.get(name)}
+        if not state:
             return NotImplemented
         reduced = obj.__reduce__()
         if not (isinstance(reduced, tuple) and len(reduced) == 2):
             return NotImplemented
-        return (_with_post_script, (reduced, script))
+        return (*reduced, state)
+
+
+def _figure(cls: Any, props: dict) -> Any:
+    """A Plotly figure from what one was saved as, maybe by another Plotly.
+
+    Plotly checks every name it is given, and the default look it puts on
+    each chart names every kind of chart there was. Plotly 7 dropped a few,
+    so it refused every chart 6 had saved, a plain bar chart as well
+    (flograph issue #157). Names it doesn't know may go from the look alone:
+    a chart that really is of a kind that is gone still fails to load, and
+    its step runs again."""
+    try:
+        return cls(props)
+    except ValueError:
+        layout = props.get("layout") or {}
+        if not layout.get("template"):
+            raise
+        from plotly.graph_objects import layout as parts
+        look = parts.Template(layout["template"], skip_invalid=True)
+        return cls({**props, "layout": {**layout, "template": look}})
+
+
+class _OutputsUnpickler(pickle.Unpickler):
+    """pickle.Unpickler that reads charts another Plotly saved (`_figure`)."""
+
+    def find_class(self, module: str, name: str) -> Any:
+        found = super().find_class(module, name)
+        if name in ("Figure", "FigureWidget") and module.startswith("plotly."):
+            return functools.partial(_figure, found)
+        return found
 
 
 def _dump(obj: Any, fh: Any) -> None:
-    """pickle.dump, keeping a figure's page script (_OutputsPickler)."""
+    """pickle.dump, keeping what flograph hangs on a figure (_OutputsPickler)."""
     _OutputsPickler(fh, protocol=pickle.HIGHEST_PROTOCOL).dump(obj)
+
+
+def _load(fh: Any) -> Any:
+    """pickle.load for whatever `_dump` wrote, now or in an older flograph."""
+    return _OutputsUnpickler(fh).load()
 
 
 class _ZlibSink:
@@ -1443,7 +1490,7 @@ def load_blob(project_path: str | Path, node_id: str) -> Any:
     data = _stored_bytes(project_path, node_id)
     if data[:1] != b"\x80":
         data = zlib.decompress(data)
-    return pickle.loads(data)
+    return _load(io.BytesIO(data))
 
 
 _stamps_read: dict[str, tuple] = {}
@@ -2010,7 +2057,7 @@ class KeepOut:
                 data = prev.blob_bytes(node_id)
                 if data[:1] != b"\x80":
                     data = zlib.decompress(data)
-                outputs = pickle.loads(data)
+                outputs = _load(io.BytesIO(data))
                 if self.clean(node_id, outputs) is not outputs:
                     return False
             watch = secrets.Watch(self.needles)
@@ -2081,7 +2128,7 @@ def _read_back(source: "Any", where: Stored) -> "dict | None":
         data = source.blob_bytes(where.node_id)
         if data[:1] != b"\x80":
             data = zlib.decompress(data)
-        outputs = where.pick(normalize_strings(pickle.loads(data)))
+        outputs = where.pick(normalize_strings(_load(io.BytesIO(data))))
     except Exception:
         return None
     return outputs if isinstance(outputs, dict) else None

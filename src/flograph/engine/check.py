@@ -22,7 +22,6 @@ import hashlib
 import io
 import json
 import os
-import pickle
 import time
 from collections import OrderedDict
 from dataclasses import asdict, dataclass, field
@@ -1226,7 +1225,7 @@ def _as_stored(value: Any) -> Any:
         held = io.BytesIO()
         cp._dump(value, held)
         held.seek(0)
-        return normalize_strings({"": pickle.load(held)})[""]
+        return normalize_strings({"": cp._load(held)})[""]
     except Exception:
         return value
 

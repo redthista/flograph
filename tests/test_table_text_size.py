@@ -79,8 +79,10 @@ class TestTextSize:
         set_table_text_size(7.0)
         # still sized to its text, not put back to one fixed line
         assert view.rows_size_to_content()
+        # or to the number beside it, which an app-wide style can make taller
         header = view.verticalHeader()
         assert view.rowHeight(0) == max(view.sizeHintForRow(0),
+                                        header.sectionSizeHint(0),
                                         header.minimumSectionSize())
 
 
