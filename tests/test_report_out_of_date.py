@@ -17,6 +17,8 @@ from flograph.engine.cache import OutputCache
 from flograph.ui.report.html import report_html
 from flograph.ui.report.render import render_card, render_report
 
+pytestmark = pytest.mark.usefixtures("plain_chart_pictures")
+
 SAVE = "flograph.io.save_report"
 
 #: the 5th of March 2026, at ten past nine in the morning, by the PC's clock

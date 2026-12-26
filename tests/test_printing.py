@@ -51,9 +51,13 @@ def forever(body: str) -> str:
 @pytest.fixture
 def gate(monkeypatch):
     """An event that a step can wait for: `from step_gate import gate`. And
-    `done`, a list for it to put down how far it got."""
+    `done`, a list for it to put down how far it got, and `there`, for it to
+    say that it has come to where it waits. What it prints doesn't tell that:
+    the window hears a line while the step is still inside that `print`, and
+    a Stop on hearing it can end the step there."""
     module = types.ModuleType("step_gate")
     module.gate, module.done = threading.Event(), []
+    module.there = threading.Event()
     monkeypatch.setitem(sys.modules, "step_gate", module)
     yield module.gate
     module.gate.set()
@@ -254,14 +258,15 @@ class TestTheEngine:
 
     def said_after_stop(self, qtbot, gate, body):
         """The lines of a step that is stopped before it gets to `body`."""
-        node = step("from step_gate import gate\nprint('begun')\n"
-                    f"gate.wait(60)\n{body}")
+        node = step("from step_gate import gate, there\nprint('begun')\n"
+                    f"there.set(); gate.wait(60)\n{body}")
         _graph, engine = flow_of(node)
         heard = []
         engine.node_lines.connect(
             lambda _nid, lines: heard.extend(line for line, _ in lines))
         with qtbot.waitSignal(engine.node_lines, timeout=20000):
             engine.run_all()
+        assert sys.modules["step_gate"].there.wait(20)
         engine.cancel()
         gate.set()
         qtbot.waitUntil(lambda: not engine.abandoned_nodes, timeout=20000)
@@ -325,8 +330,8 @@ class TestTheEngine:
             self, qtbot, gate, whose, does, closed):
         """Dataiku Upload says that the old files are gone before it puts the
         new one there. Ended at that line, it left the folder empty."""
-        node = step("import sys\nfrom step_gate import gate, done\n"
-                    "print('begun')\ngate.wait(60)\n"
+        node = step("import sys\nfrom step_gate import gate, done, there\n"
+                    "print('begun')\nthere.set(); gate.wait(60)\n"
                     "done.append('old one away')\n"
                     "ctx.log('cleared'); ctx.progress(0.5); print('on')\n"
                     "print('a warning', file=sys.stderr); ctx.lost('a row')\n"
@@ -338,6 +343,7 @@ class TestTheEngine:
             graph.set_code(node.id, node.source + "# mine\n")
         with qtbot.waitSignal(engine.node_lines, timeout=20000):
             engine.run_all()
+        assert sys.modules["step_gate"].there.wait(20)
         engine.cancel()
         if closed:              # New, or another flow opened
             graph.remove_node(node.id)

@@ -91,7 +91,7 @@ def without_plotly(html: str) -> str:
 
 
 @pytest.fixture(scope="module")
-def rendered(qapp):
+def rendered(qapp, plain_chart_pictures):
     go = pytest.importorskip("plotly.graph_objects")
     values = {
         "Chart": go.Figure(go.Bar(x=["a", "b"], y=[1, 2])),

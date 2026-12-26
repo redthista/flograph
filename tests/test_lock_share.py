@@ -222,7 +222,8 @@ def run(ctx):
 
 
 @pytest.mark.parametrize("body, stop", [
-    ("pass", False), ("1 / 0", False), ("time.sleep(0.5)", True)])
+    ("pass", False), ("1 / 0", False),
+    ("while True: ctx.check_cancelled(); time.sleep(0.01)", True)])
 def test_beside_the_real_engine(qtbot, clock, body, stop):
     """Whatever way a run ends, and with Qt's own event loop."""
     graph = Graph()

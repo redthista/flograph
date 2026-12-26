@@ -26,7 +26,9 @@ from pathlib import Path
 import pytest
 import shiboken6
 from PySide6 import QtCore, QtGui
-from PySide6.QtCore import QCoreApplication, QEvent, QSettings
+from PySide6.QtCore import (
+    QCoreApplication, QEvent, QSettings, Qt, QThreadPool,
+)
 
 
 class _UndoStack(QtGui.QUndoStack):
@@ -139,6 +141,19 @@ def _drain_qt_events(app):
     QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
 
 
+def _let_go(app, widgets):
+    """QTest leaves Ctrl, Shift or Alt held after a key or a click with one of
+    them, and the mouse button after a double click. The next test in the
+    process that asks what is held then gets Ctrl, and dragging a step doesn't
+    snap to the grid."""
+    if app.keyboardModifiers() != Qt.NoModifier:
+        from PySide6.QtTest import QTest
+        QTest.keyRelease(widgets.QWidget(), Qt.Key_Control)
+    if app.mouseButtons() != Qt.NoButton:
+        from PySide6.QtTest import QTest
+        QTest.mouseRelease(widgets.QWidget(), Qt.LeftButton)
+
+
 def pytest_sessionfinish(session, exitstatus):
     """Hand Qt its leftovers while Python can still take them back.
 
@@ -179,14 +194,37 @@ def _drain_qt_after_each_test():
     *later* test's event processing, where a running timer (an animation, say)
     fires into a half-deleted object and segfaults the suite. Collecting
     now, then draining deferred deletions while the interpreter state is
-    coherent, keeps teardown ordered."""
+    coherent, keeps teardown ordered.
+
+    A step is waited for first. Its test is over once the window has heard
+    that it ended, and its thread may not have put sys.stdout back by then:
+    what the next test's step prints would go to pytest instead."""
     yield
+    QThreadPool.globalInstance().waitForDone(5000)
     import sys
     app_module = sys.modules.get("PySide6.QtWidgets")
     app = app_module.QApplication.instance() if app_module else None
+    if app is not None:
+        _let_go(app, app_module)
     gc.collect()
     if app is not None:
         _drain_qt_events(app)
+
+
+@pytest.fixture(scope="module")
+def plain_chart_pictures():
+    """A plain box for each picture of a Plotly chart in a report.
+
+    A hidden browser page draws them. On a busy PC that can take too long, and
+    a chart without its picture is left out of the report. For tests that are
+    about something else; test_report_plotly.py has the pictures themselves."""
+    from flograph.ui.report import plotly_snapshot, render
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(plotly_snapshot, "snapshot",
+                      lambda figure, width, height, scale: (
+                          render.placeholder_png(round(width * scale),
+                                                 round(height * scale))))
+        yield
 
 
 class FakeContext:

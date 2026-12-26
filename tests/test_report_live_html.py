@@ -23,6 +23,8 @@ from flograph.ui.report import render as R
 from flograph.ui.report.html import report_html
 from flograph.ui.report.live import make_live
 
+pytestmark = pytest.mark.usefixtures("plain_chart_pictures")
+
 
 def sales():
     return pd.DataFrame({
