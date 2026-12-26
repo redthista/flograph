@@ -3,6 +3,7 @@ headers. The gestures are driven with real mouse events at the widgets Qt
 delivers them to — calling the handlers would prove nothing about whether
 Qt calls them."""
 import json
+import weakref
 
 import pytest
 from PySide6.QtCore import QEvent, QPoint, QPointF, Qt
@@ -209,6 +210,15 @@ class TestFrozenPanes:
         pane = view._frozen.pane_for(index)
         table = pane or view
         return table.viewport(), table.visualRect(index).center()
+
+    def test_they_are_the_grids_to_qt_as_well(self, qtbot):
+        """PySide watches a plain object that hears a signal, and goes through
+        its connections on the thread the object goes on. These go with the
+        grid, on whichever thread Python's collector runs (flograph issue
+        #225)."""
+        view, _model = self._frozen(qtbot)
+        assert view._frozen.parent() is view
+        assert weakref.getweakrefcount(view._frozen) == 0
 
     def test_handle_on_a_frozen_cell_fills_down_into_the_grid(self, qtbot):
         view, model = self._frozen(qtbot, rows=0, cols=1)

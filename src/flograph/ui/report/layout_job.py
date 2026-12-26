@@ -26,7 +26,11 @@ from __future__ import annotations
 import threading
 from typing import Callable, Optional
 
-from PySide6.QtCore import QCoreApplication, QObject, Qt, Signal, Slot
+# QEventLoop too, though only a job's thread makes one: PySide makes a class at
+# its first use, and two threads that come to it together crash.
+from PySide6.QtCore import (
+    QCoreApplication, QEventLoop, QObject, Qt, Signal, Slot,
+)
 
 #: jobs whose thread is still alive — parked or working. Pinned here so a
 #: job cannot be collected (on whichever thread Python's collector happens
@@ -70,16 +74,22 @@ class LayoutJob:
     The thread then waits. Whoever takes the result says what it has to
     outlive — `keep_for(document)` — or that it has nothing to outlive —
     `release()`.
+
+    `lays_out`: the work makes a document. Leaving flograph waits for those
+    (see `see_layouts_out`).
     """
 
     def __init__(self, generation: int, staged, work: Callable,
-                 on_done: Callable) -> None:
+                 on_done: Callable, lays_out: bool = False) -> None:
         self.generation = generation
         self.staged = staged
         self.work = work
         self.on_done = on_done
         self.result = None
         self.error: Optional[BaseException] = None
+        self.lays_out = lays_out
+        #: set once this job's thread has nothing left to do but wait
+        self._handed_over = threading.Event()
         self._release = threading.Event()
         self._thread = threading.Thread(
             target=self._run, name="flograph-report-layout", daemon=True)
@@ -90,8 +100,6 @@ class LayoutJob:
         self._thread.start()
 
     def _run(self) -> None:
-        from PySide6.QtCore import QEventLoop
-
         # Never run, only made: making one gives this thread the event
         # dispatcher a plain Python thread lacks, and without it every
         # timer the layout starts is a console warning.
@@ -109,6 +117,7 @@ class LayoutJob:
             # there is no one to hand the result to, or to draw it.
             self.result = None
             self._release.set()
+        self._handed_over.set()
         self._release.wait()
         del loop                        # on the thread that made it
         _LIVE.pop(id(self), None)
@@ -126,7 +135,17 @@ class LayoutJob:
         if document is None:
             self.release()
             return
-        document.destroyed.connect(self.release)
+        # A function, and never a method of this job: PySide watches the object
+        # a method belongs to, and takes the connection apart on the thread
+        # that object is freed on. The job is freed on its own thread as soon
+        # as it is released, while another is still deleting the document.
+        # And called on the spot: Python may delete a document on a step's
+        # thread, and Qt would then queue the call to the window's, to be
+        # made for a document that has gone. Either one crashed flograph
+        # (flograph issue #225).
+        released = self._release
+        document.destroyed.connect(lambda *_: released.set(),
+                                   Qt.DirectConnection)
 
 
 def adopt(document) -> None:
@@ -135,6 +154,21 @@ def adopt(document) -> None:
     app = QCoreApplication.instance()
     if document is not None and app is not None:
         document.moveToThread(app.thread())
+
+
+def see_layouts_out(timeout: float = 30.0) -> None:
+    """Wait for the documents that are still being laid out: for leaving the
+    process.
+
+    On the way out PySide deletes, on the main thread, every Qt object that
+    Python owns. A document that its own thread was still at work on went with
+    them, and closing flograph ended in a crash (flograph issue #225). A big
+    copy or a sort makes no document, and is not waited for."""
+    import time
+    end = time.monotonic() + timeout
+    for job in list(_LIVE.values()):
+        if job.lays_out:
+            job._handed_over.wait(max(0.0, end - time.monotonic()))
 
 
 def wait_idle(timeout: float = 30.0) -> bool:

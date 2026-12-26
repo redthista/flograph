@@ -154,9 +154,10 @@ class PagedPreview(QAbstractScrollArea):
 
     # ------------------------------------------------------------- contents
 
-    def set_report(self, document: QTextDocument, setup: PageSetup,
+    def set_report(self, document: Optional[QTextDocument],
+                   setup: Optional[PageSetup],
                    title: str = "", pages: Optional[int] = None) -> None:
-        """Show `document` laid out onto `setup`'s paper.
+        """Show `document` laid out onto `setup`'s paper; None for nothing.
 
         The document is paginated by giving it the body size — a
         QTextDocument has no page count until it has been told how tall a

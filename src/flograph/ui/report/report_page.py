@@ -441,6 +441,8 @@ class ReportPage(QWidget):
     def dispose(self) -> None:
         """Mandatory on page removal: core events hold strong refs and would
         keep calling into this widget after its Qt side is deleted."""
+        import shiboken6
+
         if self._disposed:
             return
         self._disposed = True
@@ -455,6 +457,11 @@ class ReportPage(QWidget):
         # a layout still running finds the page gone and drops its result
         self._layout_job = None
         self._stop_animations()
+        # Let go of here, on the window's thread. The page itself is left to
+        # Python's collector, which runs on whichever thread comes to it: a
+        # step's, more often than not, while one is looping.
+        if shiboken6.isValid(self.preview):
+            self.preview.set_report(None, None)
 
     # ------------------------------------------------------------- the body
 
@@ -773,7 +780,7 @@ class ReportPage(QWidget):
             return _lay_out(staged, setup, mode, title, css, web)
 
         self._layout_job = LayoutJob(generation, staged, work,
-                                     self._layout_done)
+                                     self._layout_done, lays_out=True)
         self._layout_job.start()
 
     def _layout_done(self, job) -> None:

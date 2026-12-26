@@ -7,17 +7,20 @@ resolve on the UI thread; the layout after them is done in the background,
 and the preview is swapped in when it is ready, under a thin loading bar.
 """
 import re
+import subprocess
+import sys
 import threading
 import time
+import weakref
 
 import pandas as pd
 import pytest
-from PySide6.QtCore import QRunnable, QThreadPool
-from PySide6.QtGui import QUndoStack
+from PySide6.QtCore import QRunnable, Qt, QThreadPool
+from PySide6.QtGui import QTextDocument, QUndoStack
 
 from flograph.core import Graph, Page
 from flograph.core.page_setup import PageSetup
-from flograph.ui.report.layout_job import wait_idle
+from flograph.ui.report.layout_job import LayoutJob, wait_idle
 from flograph.ui.report.preview import paginate, paginate_in_background
 from flograph.ui.report.render import finish_body, render_body, stage_report
 
@@ -233,6 +236,34 @@ class TestTablesAreBuiltInTheBackground:
         qtbot.wait(50)                  # the queued result arrives, harmlessly
 
 
+#: The first job starts just as the window makes an event loop of its own.
+TOGETHER = """
+import sys, time
+from PySide6 import QtCore
+from flograph.ui.report.layout_job import LayoutJob, _dispatcher
+app = QtCore.QCoreApplication([])
+job = LayoutJob(0, None, lambda staged: None, LayoutJob.release)
+_dispatcher()
+sys.setswitchinterval(0.0005)
+job.start()
+QtCore.QEventLoop()
+end = time.monotonic() + 30
+while job._thread.is_alive() and time.monotonic() < end:
+    app.processEvents()
+    time.sleep(0.001)
+sys.exit(job._thread.is_alive() or job.error is not None)
+"""
+
+
+def test_the_first_job_and_the_window_may_start_together():
+    """PySide makes a class at its first use, and two threads that came to
+    QEventLoop at once ended the process (flograph issue #225). In a process
+    of its own: in this one the class has long been made."""
+    result = subprocess.run([sys.executable, "-c", TOGETHER],
+                            capture_output=True, text=True, timeout=120)
+    assert result.returncode == 0, result.stderr
+
+
 class TestTheThreadOutlivesItsDocument:
     """A laid-out document draws with the fonts of the thread that laid it
     out, and Qt frees a thread's fonts when the thread ends. A pooled
@@ -253,6 +284,47 @@ class TestTheThreadOutlivesItsDocument:
         page.refresh_preview()
         qtbot.waitUntil(lambda: not job._thread.is_alive(), timeout=5000)
         assert id(job) not in layout_job._LIVE
+
+    def test_the_job_is_not_what_qt_is_connected_to(self, qtbot, env):
+        """PySide watches the object behind a connected method, and takes the
+        connection apart on the thread that object is freed on. A job is freed
+        on its own thread, while this one is still deleting the document:
+        flograph crashed within a few hundred previews (flograph issue #225).
+        """
+        page, _graph, _engine = env
+        page.request_preview()
+        job = page._layout_job
+        qtbot.waitUntil(lambda: page._layout_job is None, timeout=10000)
+        assert job._thread.is_alive()
+        assert weakref.getweakrefcount(job) == 0
+        assert job.lays_out             # what leaving flograph waits for
+
+    def test_it_is_released_on_the_spot_whoever_deletes_the_document(
+            self, qapp):
+        """Python may do so on a step's thread. Left to Qt the call was queued
+        to this one, for a document that had gone by the time it was made: a
+        crash, or a thread that never ended (flograph issue #225)."""
+        job, held = LayoutJob(0, None, None, None), [QTextDocument()]
+        job.keep_for(held[0])
+        assert not job._release.is_set()
+        step = threading.Thread(target=held.clear)
+        step.start()
+        step.join()                     # this thread hears of nothing
+        assert job._release.is_set()
+
+    def test_a_closed_page_lets_go_of_its_document_here(self, qtbot, env):
+        """The page is left to Python's collector, on any thread."""
+        page, _graph, _engine = env
+        page.request_preview()
+        job = page._layout_job
+        qtbot.waitUntil(lambda: page._layout_job is None, timeout=10000)
+        gone = []
+        page.preview.document().destroyed.connect(
+            lambda *_: gone.append(threading.get_ident()),
+            Qt.DirectConnection)
+        page.dispose()
+        assert gone == [threading.get_ident()]
+        qtbot.waitUntil(lambda: not job._thread.is_alive(), timeout=5000)
 
     def test_a_dropped_layout_lets_its_thread_go(self, qtbot, env):
         page, graph, _engine = env

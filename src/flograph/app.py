@@ -144,6 +144,11 @@ def _tear_down(window) -> None:
         shiboken6.delete(window)
     # A step may still be running, and must not outlive what it reports through.
     see_steps_out()
+    # Nor a report's preview that is still being laid out. Not imported for
+    # this: a window that never showed a report has none.
+    layouts = sys.modules.get("flograph.ui.report.layout_job")
+    if layouts is not None:
+        layouts.see_layouts_out()
     QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
 
 

@@ -9,6 +9,7 @@ clipboard carries the real values rather than the rounded display, and that
 """
 import re
 import threading
+import weakref
 
 import pandas as pd
 import pytest
@@ -629,6 +630,32 @@ class TestABigCopy:
             "else was copied before it was ready."]
         assert QGuiApplication.clipboard().text() == later != "before"
         assert big._sort_note.isHidden()
+
+    def test_the_first_of_two_takes_nothing_with_it(
+            self, qtbot, big, monkeypatch):
+        """Each hears the clipboard by itself. PySide doesn't watch either:
+        a copy may be let go on its own thread (flograph issue #225)."""
+        make, gates = table_copy.build, [threading.Event(), threading.Event()]
+        waiting = list(gates)
+
+        def build_later(cells, *args):
+            waiting.pop(0).wait(10)
+            return make(cells, *args)
+        monkeypatch.setattr(table_copy, "build", build_later)
+        big.copy_all()
+        qtbot.waitUntil(lambda: len(waiting) == 1)
+        first = weakref.ref(table_copy.CopyJob.latest)
+        assert weakref.getweakrefcount(first()) == 1            # this one
+        big.selectColumn(0)
+        big.copy_selection()
+        gates[0].set()
+        qtbot.waitUntil(lambda: first() is None)
+        QGuiApplication.clipboard().setText("later")
+        gates[1].set()
+        qtbot.waitUntil(lambda: bool(self.said))
+        no_copy_is_being_made(qtbot)
+        assert len(self.said) == 1 and "was dropped" in self.said[0]
+        assert QGuiApplication.clipboard().text() == "later"
 
     def test_the_last_of_two_big_ones_counts(self, qtbot, big, held):
         big.copy_all()

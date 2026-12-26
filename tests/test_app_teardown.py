@@ -108,6 +108,29 @@ def test_a_step_still_running_is_seen_out(qapp):
     assert over.is_set()
 
 
+@pytest.mark.parametrize("lays_out", [True, False])
+def test_a_report_being_laid_out_is_waited_for(qapp, lays_out):
+    """PySide deletes a document that is still being laid out with the rest,
+    as the process ends, and closing flograph ended in a crash (flograph issue
+    #225). A big copy makes none, and may take its time."""
+    from flograph.ui.report.layout_job import LayoutJob
+    begun, go_on, over = (threading.Event() for _ in range(3))
+
+    def work(_staged):
+        begun.set()
+        go_on.wait(0.5 if lays_out else 20)
+        over.set()
+    job = LayoutJob(0, None, work, LayoutJob.release, lays_out=lays_out)
+    job.start()
+    assert begun.wait(10)
+    _tear_down(QWidget())       # at once: a web view takes as long by itself
+    assert over.is_set() == lays_out
+    go_on.set()
+    job.release()
+    job._thread.join(10)
+    assert not job._thread.is_alive()
+
+
 def test_steps_are_told_before_the_window_goes(qapp, monkeypatch):
     """Taking a window apart beside steps that loop took ten seconds, and they
     were only told to stop after it."""

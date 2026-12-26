@@ -31,7 +31,7 @@ from __future__ import annotations
 
 from typing import Optional
 
-from PySide6.QtCore import QModelIndex, QPoint, Qt, QTimer
+from PySide6.QtCore import QModelIndex, QObject, QPoint, Qt, QTimer
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (QAbstractItemDelegate, QAbstractItemView,
                                QFrame, QHeaderView, QTableView)
@@ -183,10 +183,15 @@ class _Pane(QTableView):
         cell_menu(self._main, self.viewport(), pos)
 
 
-class FrozenPanes:
-    """The panes of one grid, and the arithmetic that lines them up."""
+class FrozenPanes(QObject):
+    """The panes of one grid, and the arithmetic that lines them up.
+
+    A QObject, and the grid's: it hears the grid's scroll bars. PySide watches
+    a plain Python object that does, and goes through its connections when the
+    object goes, which may be on a step's thread (flograph issue #225)."""
 
     def __init__(self, main) -> None:
+        super().__init__(main)
         self._main = main
         self.rows = 0
         self.cols = 0

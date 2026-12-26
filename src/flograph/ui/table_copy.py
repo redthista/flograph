@@ -429,13 +429,18 @@ class CopyJob:
         self.overtaken = False
         self._rested = 0.0
         CopyJob.latest = self
-        QGuiApplication.clipboard().dataChanged.connect(self._overtake)
-        LayoutJob(0, cells, self._work, self._done).start()
 
-    def _overtake(self) -> None:
-        # not by the big copy that was asked for after this one, which has
-        # its own note and its own last word
-        self.overtaken |= CopyJob.latest is self
+        # Only the latest: a later big copy has its own note and its own last
+        # word, and the one it took over from says nothing. A function of this
+        # copy's own and not a method: PySide watches the object a method
+        # belongs to, and this one may be freed on the copy's thread
+        # (flograph issue #225).
+        def overtake() -> None:
+            if CopyJob.latest is not None:
+                CopyJob.latest.overtaken = True
+        self._overtake = overtake
+        QGuiApplication.clipboard().dataChanged.connect(overtake)
+        LayoutJob(0, cells, self._work, self._done).start()
 
     def is_over(self) -> bool:
         return self.overtaken or CopyJob.latest is not self
