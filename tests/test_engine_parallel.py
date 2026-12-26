@@ -384,7 +384,8 @@ class TestRunStatistics:
     def test_a_concurrent_run_records_what_it_overlapped(self, qtbot, tmp_path):
         graph = Graph()
         for i in range(2):
-            add(graph, RENDEZVOUS, f"test.rv{i}", dir=str(tmp_path), peers=2)
+            add(graph, RENDEZVOUS, f"test.rv{i}", dir=str(tmp_path), peers=2,
+                chatter=200)
         engine = ExecutionEngine(graph)
         engine.max_workers = 4
 
@@ -393,10 +394,12 @@ class TestRunStatistics:
         assert record is not None
         assert record.peak_concurrency == 2
         assert all(run.concurrent == 2 for run in record.nodes)
-        # Their recorded windows intersect — which they must, since neither
-        # could return until it had seen the other. Not a wall-clock
-        # assertion: the rendezvous is what makes the overlap certain, and
-        # this only checks the record kept an honest note of it.
+        # Their recorded windows intersect, since neither could return until
+        # it had seen the other. A window starts when the step is handed to a
+        # thread, and is as long as its run() took. A thread that gets going
+        # late therefore shifts it, so the steps stay together for a good
+        # while after they have met (`chatter`), not for a tenth of a
+        # millisecond.
         first, second = record.nodes
         assert second.started < first.finished
         assert first.started < second.finished
