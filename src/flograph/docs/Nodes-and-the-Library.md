@@ -6,9 +6,22 @@ The **Node Library** dock (left) lists every node type by category. Type in
 the search box to filter, or press **Tab** on the canvas for the same search
 as a popup.
 
+You needn't know what a node is called. Type what you would call it, or what
+you want done: `vlookup` finds **Join**, `remove duplicates` finds
+**Duplicate Row Filter**, `if` finds **Conditional Column**. The word a node
+was found by stands beside its name. Nodes that have what you typed in their
+own name come first, and `fr` or `filtr` is enough for **Filter Rows**.
+
+When nothing matches, the search says so. It then lists the nearest, in case
+of a typing slip (`vlokup`) or a whole sentence (`read all csv files in a
+folder`), under **Nothing matches “…”. The nearest:**. If a node matches but
+can't take the wire you dropped, it says that too. Nodes of your own and nodes
+from a pack are found by their name and category.
+
 Right-click a node ▸ **Add to Favorites** (or **Ctrl+Shift+F** on a selected
-row) pins it in a **★ Favorites** section at the top and puts it first in the
-Tab popup. The star button beside the search box narrows the tree to
+row) pins it in a **★ Favorites** section at the top. In the Tab popup your
+favorites come first too, and once you type, first among nodes that match
+equally well. The star button beside the search box narrows the tree to
 favorites only. Favorites persist per machine.
 
 ## The Properties panel
@@ -109,7 +122,8 @@ JSON or Parquet file that Dataiku Source downloads is read as the same file
 would be from your disk.
 
 **Transform** — Select Columns, Filter Rows, Sort, Join, Group By,
-AsOf Join (match on the nearest timestamp), Expression, Concatenate,
+AsOf Join (match on the nearest timestamp), Expression (new columns by formula:
+sums, `if`, `round`, joining text), Concatenate,
 Missing Values, Duplicate Row Filter, Rename
 Columns, Pivot, Unpivot, Row Sampling, Convert Types, String Manipulation,
 Statistics, Data Profile, Numeric Binning (fixed-width, quantile or
@@ -118,6 +132,38 @@ Comparison (prior period / year-ago deltas and change), Cohort Analysis
 (first-seen cohorts and the retention matrix). What they do with numbers held
 as text, dates such as 03/04/2026 and blank cells is in
 [[Numbers Dates and Blanks|Numbers, Dates and Blanks]].
+
+**Group By** gives one row for each group. **Results** says what to work out,
+a line to each: a name, a calculation and a column.
+
+```
+Revenue = sum of amount
+Orders = rows
+Average price = mean of unit price
+Customers = distinct count of customer
+First order = min of day
+```
+
+The calculations are `sum`, `mean`, `median`, `min`, `max`, `std`, `count`,
+`distinct count`, `first` and `last`. `rows` is the number of rows and takes
+no column; `count` is the cells of a column that have something in them.
+`first` and `last` go by the order of the rows and pass over blank cells. The
+column is all that follows "of", with its spaces and commas. A name or a
+heading that has an `=` in it goes in backticks: `` sum of `a = b` ``. Without
+a name the heading is the line itself, such as *sum of amount*. A line that
+starts with `#` is a note.
+
+**Set Up Results…** under the box shows the same lines as a grid, where you
+choose the calculation and the column in each row. It writes what you would
+type, as one undo step, and leaves notes and lines it can't read as they are.
+
+While **Results** has text in it, **Aggregation** and **Value columns** are
+out of sight and play no part. Empty the box and they are back, with what
+they were set to: one calculation for all the value columns.
+
+A flograph older than 0.1.32 doesn't know **Results** and works out the one
+**Aggregation** instead, which gives other figures. Update every PC that runs
+the flow.
 
 Pivot and Crosstab put their rows and columns in the order in which the names
 first appear in the table, until you set the order to *sorted*. With several

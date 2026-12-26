@@ -2,7 +2,7 @@
 nodes with them."""
 from __future__ import annotations
 
-from PySide6.QtCore import QPointF, QRectF, Qt, QVariantAnimation, Signal
+from PySide6.QtCore import QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import (QBrush, QColor, QFont, QFontMetrics, QPainter,
                            QPainterPath, QPen)
 from PySide6.QtWidgets import QGraphicsItem, QGraphicsObject, QInputDialog
@@ -18,6 +18,7 @@ from .node_item import (COMPACT_MIN_H, COMPACT_NAME_FONT_SIZE, COMPACT_NAME_GAP,
                         COMPACT_STATUS_GAP, COMPACT_STATUS_H, COMPACT_W,
                         LED_RADIUS, PORT_EDGE_GAP, ROW_H, PortItem,
                         paint_status_led)
+from .running_lights import breathe
 from .stacking import COLLAPSED_FRAME_Z, FRAME_Z, z_for
 
 TITLE_H = 24.0
@@ -79,8 +80,7 @@ class FrameItem(QGraphicsObject):
         # Nodes this box stands in for while collapsed, in execution order.
         # Owned by the scene (see set_members); empty while expanded.
         self._members: list[str] = []
-        self._pulse = 0.0
-        self._pulse_anim = None
+        self._pulse = 0.0       # its lights, as this picture has them
 
     # ------------------------------------------------------------- geometry
 
@@ -161,6 +161,12 @@ class FrameItem(QGraphicsObject):
         in one square."""
         return bool(getattr(self.frame, "own_canvas", ""))
 
+    @property
+    def is_box(self) -> bool:
+        """Whether it is a small square standing for its steps, folded or a
+        model canvas, and so has no title bar, edges or run button."""
+        return self.collapsed or self.is_canvas
+
     def scene_rect(self) -> QRectF:
         """The region the frame occupies, in scene coordinates.
 
@@ -188,7 +194,7 @@ class FrameItem(QGraphicsObject):
 
     def boundingRect(self) -> QRectF:
         w, h = self.display_size()
-        if not self.collapsed:
+        if not self.is_box:
             return QRectF(-1, -1, w + 2, h + 2)
         # the name floats above the square and the status LED below it, both
         # outside the body — the same overhang a compact node's bounds allow
@@ -227,9 +233,10 @@ class FrameItem(QGraphicsObject):
 
         A collapsed frame is the exception: it is a small square standing in
         for its contents, with its name above it rather than a title bar
-        inside it, so it drags like the node it is pretending to be.
+        inside it, so it drags like the node it is pretending to be. So is
+        a model canvas.
         """
-        return True if self.collapsed else pos.y() < TITLE_H
+        return True if self.is_box else pos.y() < TITLE_H
 
     def _edge_at(self, pos: QPointF) -> str | None:
         """Which resize edge/corner (if any) a point grabs: "right",
@@ -239,7 +246,7 @@ class FrameItem(QGraphicsObject):
         straight into frame.rect, so grabbing the little box's edge would
         overwrite the expanded region with 60x60 and lose it for good.
         """
-        if self.collapsed:
+        if self.is_box:
             return None
         w, h = self._size
         near_right = w - EDGE_MARGIN <= pos.x() <= w + EDGE_MARGIN
@@ -315,7 +322,7 @@ class FrameItem(QGraphicsObject):
         """The play glyph in the title bar. Empty while collapsed — 60px of
         square has no room for a title, a chevron and a play button, so the
         square keeps the chevron and running moves to the context menu."""
-        if self.collapsed:
+        if self.is_box:
             return QRectF()
         w, _h = self._size
         return QRectF(w - RUN_BTN - 4.0, (TITLE_H - RUN_BTN) / 2, RUN_BTN, RUN_BTN)
@@ -376,7 +383,7 @@ class FrameItem(QGraphicsObject):
         # rather than as pale nodes on a normal backdrop.
         if not self.frame.active:
             painter.setOpacity(DISABLED_FRAME_OPACITY)
-        if self.collapsed or self.is_canvas:
+        if self.is_box:
             self._paint_collapsed(painter)
             return
         w, h = self._size
@@ -465,6 +472,11 @@ class FrameItem(QGraphicsObject):
         collapsed frame reads as a node on the canvas instead of as a small
         frame.
         """
+        # Running with nothing finished yet there is no fraction to draw, so
+        # the lights breathe instead, as a node's does.
+        status, progress, _stale = self.aggregate()
+        self._pulse = (breathe(self) if status == NodeStatus.RUNNING
+                       and not progress else 0.0)
         width, height = self.display_size()
         body = QRectF(0, 0, width, height)
         color = QColor(self.frame.color)
@@ -553,14 +565,7 @@ class FrameItem(QGraphicsObject):
 
     def refresh_status(self) -> None:
         """Re-read the members' statuses — called when any of them changes,
-        and on collapse. Drives the pulse the same way a node's does: a frame
-        that is running but has nothing finished yet has no fraction to draw,
-        so it breathes instead."""
-        status, progress, _stale = self.aggregate()
-        if self.collapsed and status == NodeStatus.RUNNING and not progress:
-            self._start_pulse()
-        else:
-            self._stop_pulse()
+        and on collapse."""
         self._refresh_status_tooltip()
         self.update()
 
@@ -743,36 +748,6 @@ class FrameItem(QGraphicsObject):
             if isinstance(child, PortItem):
                 child.setVisible(visible)
 
-    # --------------------------------------------------------------- pulse
-
-    def _start_pulse(self) -> None:
-        """Breathe the indicators while the frame is running but has nothing
-        finished to show. Mirrors NodeItem's pulse exactly, teardown
-        included — a QVariantAnimation left running past its item is the
-        known crash-on-shutdown in this codebase."""
-        if self._pulse_anim is not None:
-            return
-        anim = QVariantAnimation()
-        anim.setStartValue(0.0)
-        anim.setEndValue(1.0)
-        anim.setDuration(1200)
-        anim.setLoopCount(-1)
-
-        def tick(value: float) -> None:
-            self._pulse = value * 2 if value <= 0.5 else (1 - value) * 2
-            self.update()
-
-        anim.valueChanged.connect(tick)
-        anim.start()
-        self._pulse_anim = anim
-
-    def _stop_pulse(self) -> None:
-        if self._pulse_anim is not None:
-            self._pulse_anim.stop()
-            self._pulse_anim.deleteLater()
-            self._pulse_anim = None
-        self._pulse = 0.0
-
     # ------------------------------------------------------------ behaviour
 
     def hoverEnterEvent(self, event) -> None:
@@ -813,7 +788,7 @@ class FrameItem(QGraphicsObject):
                 self.setCursor(Qt.SizeHorCursor)
             elif edge == "bottom":
                 self.setCursor(Qt.SizeVerCursor)
-            elif self.chrome_at(event.pos()) and not self.collapsed:
+            elif self.chrome_at(event.pos()) and not self.is_box:
                 # now that the title bar is the only handle, it is the one
                 # part that has to advertise itself
                 self.setCursor(Qt.SizeAllCursor)
@@ -1000,8 +975,14 @@ class FrameItem(QGraphicsObject):
             moves = {}
             for item, offset in self._grabbed:
                 old = self._press_pos + offset
-                moves[item.node.id] = ((old.x(), old.y()),
-                                       (item.pos().x(), item.pos().y()))
+                # A locked step refuses to be dragged. One that is folded
+                # away goes along all the same: left behind, it would be
+                # outside its frame once that is unfolded, and would run
+                # although the frame is switched off.
+                new = (item.pos()
+                       if scene.box_over("node", item.node.id) is None
+                       else self.pos() + offset)
+                moves[item.node.id] = ((old.x(), old.y()), (new.x(), new.y()))
             nested = {item.frame.id: (item.pos().x(), item.pos().y(),
                                       *item._size)
                       for item, _offset in self._grabbed_frames}

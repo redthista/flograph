@@ -206,7 +206,9 @@ def pattern_problem(value: Any, pattern: str, message: str = "") -> Optional[str
         return f"the pattern {pattern!r} is not a valid regular expression ({exc})"
     if ok:
         return None
-    return str(message or "").strip() or f"{text!r} does not match {pattern!r}"
+    # The text is not repeated: the box may hide it, and shows it if not.
+    return (str(message or "").strip()
+            or f"The text does not match the pattern {pattern!r}")
 
 
 def reduce_bound(source: Any, high: bool, ctx: Any = None) -> Any:

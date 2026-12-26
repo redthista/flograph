@@ -252,7 +252,8 @@ class TestEngineRecords:
         graph, _ = flow
         engine = ExecutionEngine(graph)
         record = run(qtbot, engine)
-        assert record.wall_time >= record.node_time
+        # not the steps' times added up: two of these run side by side
+        assert record.wall_time >= max(node.finished for node in record.nodes)
 
     def test_a_second_run_records_what_it_skipped(self, qtbot, flow):
         graph, _ = flow

@@ -21,6 +21,7 @@ submits held edits.
 from __future__ import annotations
 
 import weakref
+from functools import wraps
 from typing import Optional
 
 import shiboken6
@@ -32,10 +33,14 @@ from PySide6.QtWidgets import (QAbstractItemDelegate, QAbstractItemView,
                                QApplication, QStyle, QTableView,
                                QToolTip)
 
-from flograph.core.sheet import COLUMN_TYPES, set_extra_date_formats, translate
+from flograph.core.sheet import (COLUMN_TYPES, is_formula,
+                                 set_extra_date_formats)
+from flograph.core.sheet.paste import arrange_block, special_block
 
+from .. import table_copy
 from .clipboard import (MIME_CELLS, block_to_html, block_to_tsv, decode_cells,
-                        encode_cells, parse_paste_text)
+                        decode_places, decode_text_columns, encode_cells,
+                        is_plain, mark_codes, parse_paste_text, text_columns)
 from .delegates import CellEdit, SheetDelegate
 from .model import SheetModel
 
@@ -43,6 +48,8 @@ _ORG = "flograph"
 _APP = "flograph"
 AUTOSIZE_SETTING = "table_node/autosize_columns"
 DATE_FORMATS_SETTING = "table_node/date_formats"
+_OUT_OF_SIGHT = ("What is selected is out of sight. Select cells that are on "
+                 "show.")
 
 # How long after the last change the automatic column fit runs. Short enough
 # to feel immediate when you stop typing, long enough that a burst of edits
@@ -83,6 +90,21 @@ def _flow_of(host):
     """The graph a grid's table is in, or None (yet). The pop-out editor's
     host stands before the card's own."""
     return getattr(getattr(host, "_inner", host), "_graph", None)
+
+
+def _once_a_refresh(method):
+    """For an answer that goes through all that is selected, rows by the
+    thousand after a click on a heading. Most commands need one to say
+    whether they apply, so while SheetActions.refresh asks them all, each
+    is worked out once."""
+    @wraps(method)
+    def answer(self):
+        if self._answers is None:
+            return method(self)
+        if method not in self._answers:
+            self._answers[method] = method(self)
+        return self._answers[method]
+    return answer
 
 
 def paint_hidden_mark(painter, rect, before: bool, after: bool,
@@ -276,6 +298,7 @@ class SpreadsheetView(QTableView):
     _filter_names: list = []        # the columns, as the filters count them
     _filtered_rows: frozenset = frozenset()
     _folded_rows: frozenset = frozenset()
+    _answers: Optional[dict] = None     # see _once_a_refresh
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
@@ -404,6 +427,8 @@ class SpreadsheetView(QTableView):
             old.outline_changed.disconnect(self._apply_outline)
             old.dataChanged.disconnect(self._apply_outline)
             old.dataChanged.disconnect(self._apply_hidden)
+            old.rowsInserted.disconnect(self._sync_frozen_rows)
+            old.modelReset.disconnect(self._sync_frozen_rows)
             old.dataChanged.disconnect(self._refit_soon)
             old.row_heights_changed.disconnect(self.apply_row_heights)
             old.dataChanged.disconnect(self._reapply_filter)
@@ -426,6 +451,11 @@ class SpreadsheetView(QTableView):
             model.outline_changed.connect(self._apply_outline)
             model.dataChanged.connect(self._apply_outline)
             model.dataChanged.connect(self._apply_hidden)
+            # queued: the frozen panes hear of new rows after the grid does
+            model.rowsInserted.connect(self._sync_frozen_rows,
+                                       Qt.QueuedConnection)
+            model.modelReset.connect(self._sync_frozen_rows,
+                                     Qt.QueuedConnection)
             model.dataChanged.connect(self._refit_soon)
             model.row_heights_changed.connect(self.apply_row_heights)
             model.dataChanged.connect(self._reapply_filter)
@@ -553,30 +583,158 @@ class SpreadsheetView(QTableView):
 
     # ---------------------------------------------------------- selection
 
+    def _selected_blocks(self) -> list[tuple[int, int, int, int]]:
+        """The selection (or the current cell) as (row0, col0, row1, col1)
+        blocks. Not selectedIndexes(), which makes an object of every cell
+        and asks the model about each: a column of 10,000 rows took 20 ms."""
+        selection, current = self.selectionModel(), self.currentIndex()
+        blocks = [(r.top(), r.left(), r.bottom(), r.right())
+                  for r in selection.selection()] if selection else []
+        if not blocks and current.isValid():
+            blocks = [(current.row(), current.column()) * 2]
+        return blocks
+
     def _selection_rect(self) -> Optional[tuple[int, int, int, int]]:
         """Bounding (row0, col0, row1, col1) of the selection (or current
         cell). Gaps in a ctrl-click selection are included, like Excel."""
-        selection = self.selectionModel()
-        indexes = selection.selectedIndexes() if selection else []
-        if not indexes:
-            current = self.currentIndex()
-            if not current.isValid():
-                return None
-            indexes = [current]
-        rows = [index.row() for index in indexes]
-        cols = [index.column() for index in indexes]
-        return min(rows), min(cols), max(rows), max(cols)
+        blocks = self._selected_blocks()
+        if not blocks:
+            return None
+        tops, lefts, bottoms, rights = zip(*blocks)
+        return min(tops), min(lefts), max(bottoms), max(rights)
+
+    # A command must not touch what nobody can see: a filter's own rows are
+    # often picked to be deleted or filled, with others in between. So each
+    # one asks these for its cells and not the selection, which has them all.
+
+    def on_show(self, rows, cols) -> tuple[list[int], list[int]]:
+        """Those of `rows` and `cols` that aren't filtered out, folded away
+        or hidden."""
+        gone = self._filtered_rows.union(self._folded_rows,
+                                         self._user_hidden_rows())
+        return ([r for r in rows if r not in gone],
+                [c for c in cols if not self.column_user_hidden(c)])
+
+    @_once_a_refresh
+    def picked_cells(self) -> list[tuple[int, int]]:
+        """The selected cells (or the current one) that are on show."""
+        cells = {(r, c) for r0, c0, r1, c1 in self._selected_blocks()
+                 for r in range(r0, r1 + 1) for c in range(c0, c1 + 1)}
+        rows, cols = map(set, self.on_show({r for r, _c in cells},
+                                           {c for _r, c in cells}))
+        return sorted((r, c) for r, c in cells if r in rows and c in cols)
+
+    def selected_block(self) -> Optional[tuple[list[int], list[int]]]:
+        """The rows and the columns on show in the block around the
+        selection (see _selection_rect), or None, and why, where there are
+        none."""
+        rect = self._selection_rect()
+        if rect is None:
+            return None
+        rows, cols = self.on_show(range(rect[0], rect[2] + 1),
+                                  range(rect[1], rect[3] + 1))
+        if rows and cols:
+            return rows, cols
+        self.say(_OUT_OF_SIGHT)
+        return None
+
+    def places_from(self, start: int, count: int, *, rows: bool) -> list[int]:
+        """The next `count` rows, or columns, on show from `start` on, and
+        past the table's end the new ones it takes."""
+        model = self.sheet_model()
+        end = model.rowCount() if rows else model.columnCount()
+        ahead = range(start, end)
+        shown = (self.on_show(ahead, ())[0] if rows
+                 else self.on_show((), ahead)[1])[:count]
+        return shown + list(range(end, end + count - len(shown)))
+
+    def paste_places(self, height: int, width: int
+                     ) -> Optional[tuple[list[int], list[int]]]:
+        """The rows and the columns a copied block of this size goes to: on
+        from the selection's corner. A single cell goes to the whole
+        selection."""
+        if self._selection_rect() is None:
+            rows = cols = [0]
+        else:
+            block = self.selected_block()
+            if block is None or (height, width) == (1, 1):
+                return block
+            rows, cols = block
+        return (self.places_from(rows[0], height, rows=True),
+                self.places_from(cols[0], width, rows=False))
+
+    @staticmethod
+    def _spread(block, rows, cols, gap) -> list[list]:
+        """`block` for a writer of whole blocks, when it goes to these rows
+        and columns: `gap` where that leaves some out in between."""
+        out = [[gap] * (cols[-1] - cols[0] + 1)
+               for _ in range(rows[-1] - rows[0] + 1)]
+        for row, line in zip(rows, block):
+            for col, cell in zip(cols, line):
+                out[row - rows[0]][col - cols[0]] = cell
+        return out
+
+    def _put(self, rows, cols, block, formats=None, copied: bool = False,
+             text=()) -> None:
+        """Paste `block` into these rows and columns as one edit. `text` are
+        the columns of it that the clipboard says hold text: one that is
+        pasted into an empty column of type Auto makes it a Text column,
+        where 007 stays 007."""
+        model = self.sheet_model()
+        if model.read_only:
+            return
+        known, every = model.columnCount(), range(model.rowCount())
+        text = [cols[i] for i in text
+                if cols[i] >= known or model.column_type(cols[i]) == "auto"
+                and not any(model.cell_source(r, cols[i]).strip()
+                            for r in every)]
+        model.set_cells(
+            (rows[0], cols[0]), self._spread(block, rows, cols, None),
+            cell_formats=formats and self._spread(formats, rows, cols, False),
+            copied=copied, as_text=text)
+        names = ", ".join(f"“{model.sheet.columns[c].name}”" for c in text
+                          if model.column_type(c) == "text")
+        if names:
+            sums = not copied and any(is_formula(cell) for line in block
+                                      for cell in line)
+            table_copy.say(self, (
+                f"The copied cells are marked as text, so these columns are "
+                f"now of type Text: {names}.") + (
+                " What begins with = is worked out here as a formula."
+                if sums else ""))
+        self._say_if_passed_over(rows, cols,
+                                 [r for r in rows if r not in every])
+
+    def _say_if_passed_over(self, rows, cols, new=()) -> None:
+        """Say what a paste into `rows` and `cols` left alone, and which of
+        the `new` rows that it made at the end a filter hides at once."""
+        said = []
+        if len(rows) <= rows[-1] - rows[0] or len(cols) <= cols[-1] - cols[0]:
+            said.append("Pasted into the cells on show. Those out of sight in "
+                        "between are as they were.")
+        n, hidden = len(new), len(new) - len(self.on_show(new, ())[0])
+        if hidden:
+            which = ("it" if n == 1 else "them" if hidden == n
+                     else f"{hidden} of them")
+            said.append(f"{n} row{' was' if n == 1 else 's were'} added at "
+                        f"the end, and the filter hides {which}.")
+        if said:
+            self.say(" ".join(said))
 
     def _step_current(self, drow: int, dcol: int) -> None:
         model = self.model()
         if model is None:
             return
         current = self.currentIndex()
-        row = (current.row() if current.isValid() else 0) + drow
-        col = (current.column() if current.isValid() else 0) + dcol
-        row = max(0, min(row, model.rowCount() - 1))
-        col = max(0, min(col, model.columnCount() - 1))
-        index = model.index(row, col)
+        row = current.row() if current.isValid() else 0
+        col = current.column() if current.isValid() else 0
+        # on to the next one on show: what is typed next goes there
+        rows, cols = self.on_show(
+            range(row + drow, model.rowCount() if drow > 0 else -1, drow)
+            if drow else (),
+            range(col + dcol, model.columnCount() if dcol > 0 else -1, dcol)
+            if dcol else ())
+        index = model.index(rows[0] if rows else row, cols[0] if cols else col)
         self.setCurrentIndex(index)
         if self.selectionModel() is not None:
             self.selectionModel().select(
@@ -584,24 +742,54 @@ class SpreadsheetView(QTableView):
 
     # ---------------------------------------------------------- clipboard
 
+    def edit_command(self, what: str) -> bool:
+        """Take one of the main window's Edit commands, and say whether it
+        was for the grid. Duplicate fills down and Rename edits the cell."""
+        run = {"cut": self.cut_selection, "copy": self.copy_selection,
+               "paste": self.paste_clipboard, "selectAll": self.selectAll,
+               "duplicate": self.fill_down_selection,
+               "rename": self.edit_current}.get(what)
+        if run is not None:
+            run()
+        return run is not None
+
     def copy_selection(self) -> None:
         model = self.sheet_model()
-        rect = self._selection_rect()
-        if model is None or rect is None:
+        block = self.selected_block() if model is not None else None
+        if block is None:
             return
-        row0, col0, row1, col1 = rect
-        values = [[model.value_text(r, c) for c in range(col0, col1 + 1)]
-                  for r in range(row0, row1 + 1)]
-        sources = [[model.cell_source(r, c) for c in range(col0, col1 + 1)]
-                   for r in range(row0, row1 + 1)]
-        styles = [[model.cell_format(r, c) or None
-                   for c in range(col0, col1 + 1)]
-                  for r in range(row0, row1 + 1)]
+        rows, cols = block
+        sources = [[model.cell_source(r, c) for c in cols] for r in rows]
+        styles = [[model.cell_format(r, c) or None for c in cols]
+                  for r in rows]
+        mime = self._mime_of(rows, cols)
+        mime.setData(MIME_CELLS, encode_cells(
+            (rows[0], cols[0]), sources, styles, places=block,
+            text=[i for i, c in enumerate(cols)
+                  if model.column_type(c) == "text"]))
+        QApplication.clipboard().setMimeData(mime)
+
+    def _mime_of(self, rows, cols, headings=()) -> QMimeData:
+        """What these cells show, for other programs. Text that Excel would
+        turn into something else is marked for it as in a result table, and
+        the status line says where that takes numbers along."""
+        model = self.sheet_model()
+        values = [[model.value_text(r, c) for c in cols] for r in rows]
+        # a date is held as text here, but is for Excel to read
+        held = [[isinstance(model.computed_value(r, c), str)
+                 and model.column_type(c) != "date" for c in cols]
+                for r in rows]
+        marks, numbered = mark_codes(values, held)
+        if headings:
+            values = [list(headings)] + values
+            marks = [[bool(h) and not is_plain(h) for h in headings]] + marks
+        if numbered:
+            table_copy.say(self, "Copied." + table_copy.as_text_note(
+                [model.sheet.columns[cols[i]].name for i in numbered]))
         mime = QMimeData()
         mime.setText(block_to_tsv(values))
-        mime.setHtml(block_to_html(values))
-        mime.setData(MIME_CELLS, encode_cells((row0, col0), sources, styles))
-        QApplication.clipboard().setMimeData(mime)
+        mime.setHtml(block_to_html(values, marks))
+        return mime
 
     def copy_selection_with_headers(self) -> None:
         """Like copy_selection, but with a column-header row on top — for
@@ -616,19 +804,16 @@ class SpreadsheetView(QTableView):
         if model is None or model.rowCount() == 0 or model.columnCount() == 0:
             return
         selection = self.selectionModel()
-        rect = (self._selection_rect()
-                if selection is not None and selection.hasSelection() else None)
-        row0, col0, row1, col1 = rect or (
-            0, 0, model.rowCount() - 1, model.columnCount() - 1)
-        headers = [model.headerData(c, Qt.Horizontal, Qt.DisplayRole)
-                  for c in range(col0, col1 + 1)]
-        values = [[model.value_text(r, c) for c in range(col0, col1 + 1)]
-                  for r in range(row0, row1 + 1)]
-        block = [headers] + values
-        mime = QMimeData()
-        mime.setText(block_to_tsv(block))
-        mime.setHtml(block_to_html(block))
-        QApplication.clipboard().setMimeData(mime)
+        block = (self.selected_block()
+                 if selection is not None and selection.hasSelection()
+                 else self.on_show(range(model.rowCount()),
+                                   range(model.columnCount())))
+        if block is None:
+            return
+        rows, cols = block
+        QApplication.clipboard().setMimeData(self._mime_of(rows, cols, [
+            model.headerData(c, Qt.Horizontal, Qt.DisplayRole)
+            for c in cols]))
 
     def cut_selection(self) -> None:
         self.copy_selection()
@@ -636,58 +821,27 @@ class SpreadsheetView(QTableView):
 
     def delete_selection(self) -> None:
         model = self.sheet_model()
-        if model is None:
-            return
-        selection = self.selectionModel()
-        indexes = selection.selectedIndexes() if selection else []
-        if not indexes and self.currentIndex().isValid():
-            indexes = [self.currentIndex()]
-        model.clear_cells((index.row(), index.column()) for index in indexes)
+        if model is not None and self.selected_block() is not None:
+            model.clear_cells(self.picked_cells())
 
     def paste_clipboard(self) -> None:
-        model = self.sheet_model()
-        if model is None:
-            return
-        rect = self._selection_rect()
-        row0, col0 = (rect[0], rect[1]) if rect else (0, 0)
+        """Ctrl+V. Cells copied in this app bring their formulas and their
+        formats, a plain cell's "none" too, as Excel's do."""
+        self.paste_special()
+
+    def _text_columns(self, values, width: int) -> list[int]:
+        """Which of the `width` columns that `values` from the clipboard go
+        to get text by its own word: out of a column of type Text here, or
+        out of cells that are marked as text."""
         mime = QApplication.clipboard().mimeData()
-        if mime is None:
-            return
-
         if mime.hasFormat(MIME_CELLS):
-            decoded = decode_cells(mime.data(MIME_CELLS).data())
-            if decoded is not None:
-                origin, cells = decoded
-                # an in-app paste brings the copied cells' formats, a plain
-                # cell's "none" too, as Excel's does
-                styles = self.clipboard_styles() or [[None] * len(row)
-                                                     for row in cells]
-                if (len(cells) == 1 and len(cells[0]) == 1 and rect
-                        and (rect[2] > row0 or rect[3] > col0)):
-                    # one copied cell over a bigger selection: replicate,
-                    # shifting relative refs per target cell
-                    block = [[translate(cells[0][0], r - origin[0],
-                                        c - origin[1])
-                              for c in range(col0, rect[3] + 1)]
-                             for r in range(row0, rect[2] + 1)]
-                    styles = [[styles[0][0]] * len(block[0])
-                              for _ in block]
-                else:
-                    block = [[translate(text, row0 - origin[0],
-                                        col0 - origin[1]) for text in row]
-                             for row in cells]
-                model.set_cells((row0, col0), block, cell_formats=styles,
-                                copied=True)
-                return
-
-        block = parse_paste_text(mime.text())
-        if not block:
-            return
-        if (len(block) == 1 and len(block[0]) == 1 and rect
-                and (rect[2] > row0 or rect[3] > col0)):
-            block = [[block[0][0]] * (rect[3] - col0 + 1)
-                     for _ in range(rect[2] - row0 + 1)]
-        model.set_cells((row0, col0), block)
+            found = decode_text_columns(mime.data(MIME_CELLS).data())
+        else:
+            found = text_columns(mime.html(), values) if mime.hasHtml() else []
+        found = [i for i in found if any(any(row[i:i + 1]) for row in values)]
+        if len(values) == len(values[0]) == 1 and found:
+            return list(range(width))
+        return found
 
     def fill_series(self) -> None:
         """Home ▸ Fill ▸ Series…: the Series dialog."""
@@ -702,34 +856,30 @@ class SpreadsheetView(QTableView):
         model = self.sheet_model()
         if model is None or not plan:
             return
-        r0 = min(origin[0] for origin, _v in plan)
-        c0 = min(origin[1] for origin, _v in plan)
+        size = 1 + max(len(values) for _origin, values in plan)
+        # the first cells stay as they are
+        lines = [[None, *values, *[None] * (size - 1 - len(values))]
+                 for _origin, values in plan]
+        rows, cols = map(list, zip(*(origin for origin, _values in plan)))
         if down:
-            r1 = max(origin[0] + len(v) for origin, v in plan)
-            c1 = max(origin[1] for origin, _v in plan)
+            lines = list(zip(*lines))
+            rows = self.places_from(rows[0], size, rows=True)
         else:
-            r1 = max(origin[0] for origin, _v in plan)
-            c1 = max(origin[1] + len(v) for origin, v in plan)
-        block = [[None] * (c1 - c0 + 1) for _ in range(r1 - r0 + 1)]
-        for (row, col), values in plan:
-            for k, value in enumerate(values, start=1):
-                r, c = (row + k, col) if down else (row, col + k)
-                block[r - r0][c - c0] = value
-        model.set_cells((r0, c0), block, copied=True)
+            cols = self.places_from(cols[0], size, rows=False)
+        model.set_cells((rows[0], cols[0]),
+                        self._spread(lines, rows, cols, None), copied=True)
 
     def fill_down_selection(self) -> None:
         """Ctrl+D: fill the selection from its top row; with a single row
         selected, fill from the row above (like Excel)."""
         model = self.sheet_model()
-        rect = self._selection_rect()
-        if model is None or rect is None:
+        block = self.selected_block() if model is not None else None
+        if block is None:
             return
-        row0, col0, row1, col1 = rect
-        cols = range(col0, col1 + 1)
-        if row1 > row0:
-            model.fill_down(row0, row1, cols)
-        elif row0 > 0:
-            model.fill_down(row0 - 1, row0, cols)
+        rows, cols = block
+        if len(rows) == 1:
+            rows = self.on_show(range(rows[0]), ())[0][-1:] + rows
+        model.fill_down(rows[0], rows[-1], cols, rows[1:])
 
     def edit_current(self) -> None:
         current = self.currentIndex()
@@ -1022,13 +1172,17 @@ class SpreadsheetView(QTableView):
         if autosize_default_enabled() and self.sheet_model() is not None:
             self.autosize_columns(persist=False)
 
-    def _on_section_resized(self, col: int, _old: int, new: int) -> None:
-        if self._applying_widths or new <= 0 or self.sheet_model() is None:
+    # A size that was 0 before is a row or column shown again, by a filter
+    # that came off for example. Nobody dragged it, so it is not kept.
+
+    def _on_section_resized(self, col: int, old: int, new: int) -> None:
+        if (self._applying_widths or old <= 0 or new <= 0
+                or self.sheet_model() is None):
             return
         self._pending_widths[col] = new
         self._width_commit_timer.start()
 
-    def _on_row_resized(self, row: int, _old: int, new: int) -> None:
+    def _on_row_resized(self, row: int, old: int, new: int) -> None:
         if new <= 0:
             # a row hidden here (a frozen one shows in a pane instead, a
             # filtered or folded one is out of sight): not a height
@@ -1037,7 +1191,7 @@ class SpreadsheetView(QTableView):
             for pane in self._frozen.panes().values():
                 if pane.rowHeight(row) != new:
                     pane.setRowHeight(row, new)
-        if self._applying_heights or new <= 0 or self.sheet_model() is None:
+        if self._applying_heights or old <= 0 or self.sheet_model() is None:
             return
         self._pending_heights[row] = new
         self._height_commit_timer.start()
@@ -1178,6 +1332,9 @@ class SpreadsheetView(QTableView):
             return True
         if event.key() in (Qt.Key_Delete, Qt.Key_Backspace, Qt.Key_F2):
             return True
+        if event.key() == Qt.Key_Escape:
+            # with nothing to end here it is the window's Stop
+            return self._fill.dragging or self.painting
         mods = event.modifiers()
         if (event.key() in (Qt.Key_Up, Qt.Key_Down, Qt.Key_Left, Qt.Key_Right)
                 and mods & Qt.ControlModifier):
@@ -1288,12 +1445,8 @@ class SpreadsheetView(QTableView):
 
     def _fill_targets(self) -> list:
         """The selected cells a Ctrl+Enter fills — none unless more than
-        one, and never a row a filter hides."""
-        selection = self.selectionModel()
-        if selection is None or self.sheet_model() is None:
-            return []
-        cells = [(i.row(), i.column()) for i in selection.selectedIndexes()
-                 if not self.row_filtered(i.row())]
+        one."""
+        cells = self.picked_cells() if self.sheet_model() is not None else []
         return cells if len(cells) > 1 else []
 
     @staticmethod
@@ -1331,19 +1484,18 @@ class SpreadsheetView(QTableView):
         return sections if clicked in sections else [clicked]
 
     def _touched_sections(self, pick_row: bool) -> list[int]:
-        selection = self.selectionModel()
-        indexes = selection.selectedIndexes() if selection else []
-        if not indexes and self.currentIndex().isValid():
-            indexes = [self.currentIndex()]
-        return sorted({index.row() if pick_row else index.column()
-                       for index in indexes})
+        side = 0 if pick_row else 1
+        return sorted({at for block in self._selected_blocks()
+                       for at in range(block[side], block[side + 2] + 1)})
 
+    @_once_a_refresh
     def selected_rows(self) -> list[int]:
         """Every row the selection touches (or the current cell's row), so
         a toolbar's delete acts on what the user picked; [] when nothing
         is picked at all."""
         return self._touched_sections(pick_row=True)
 
+    @_once_a_refresh
     def selected_columns(self) -> list[int]:
         """Every column the selection touches — see selected_rows."""
         return self._touched_sections(pick_row=False)
@@ -1648,21 +1800,25 @@ class SpreadsheetView(QTableView):
         self.selectionModel().select(selection,
                                      QItemSelectionModel.ClearAndSelect)
 
+    @_once_a_refresh
     def target_rows(self) -> list[int]:
         """The rows a row command acts on: every row the selection touches —
         except when whole columns are selected, which touch every row but
         mean "this column"; then just the current cell's row."""
+        rows = self.selected_rows()
         if self.whole_columns_selected() and not self.whole_rows_selected():
             current = self.currentIndex()
-            return [current.row()] if current.isValid() else []
-        return [r for r in self.selected_rows() if not self.row_filtered(r)]
+            rows = [current.row()] if current.isValid() else []
+        return self.on_show(rows, ())[0]
 
+    @_once_a_refresh
     def target_columns(self) -> list[int]:
         """The columns a column command acts on — see target_rows."""
+        cols = self.selected_columns()
         if self.whole_rows_selected() and not self.whole_columns_selected():
             current = self.currentIndex()
-            return [current.column()] if current.isValid() else []
-        return self.selected_columns()
+            cols = [current.column()] if current.isValid() else []
+        return self.on_show((), cols)[1]
 
     def select_selection_rows(self) -> None:
         """Shift+Space: widen the selection to whole rows."""
@@ -1672,17 +1828,25 @@ class SpreadsheetView(QTableView):
         """Ctrl+Space: widen the selection to whole columns."""
         self.select_columns(self.selected_columns())
 
+    @_once_a_refresh
     def whole_rows_selected(self) -> bool:
         selection = self.selectionModel()
-        rows = self.selected_rows()
-        return bool(selection is not None and rows) and all(
-            selection.isRowSelected(r) for r in rows)
+        blocks = selection.selection() if selection else ()
+        last = self.model().columnCount() - 1 if blocks else 0
+        # what a click on a heading selects; Qt asks about cell after cell
+        return bool(blocks) and (
+            all(b.left() == 0 and b.right() == last for b in blocks)
+            or all(selection.isRowSelected(r) for r in self.selected_rows()))
 
+    @_once_a_refresh
     def whole_columns_selected(self) -> bool:
         selection = self.selectionModel()
-        cols = self.selected_columns()
-        return bool(selection is not None and cols) and all(
-            selection.isColumnSelected(c) for c in cols)
+        blocks = selection.selection() if selection else ()
+        last = self.model().rowCount() - 1 if blocks else 0
+        return bool(blocks) and (
+            all(b.top() == 0 and b.bottom() == last for b in blocks)
+            or all(selection.isColumnSelected(c)
+                   for c in self.selected_columns()))
 
     # ------------------------------------------------- rows and columns
 
@@ -1868,15 +2032,13 @@ class SpreadsheetView(QTableView):
         """Ctrl+R: fill the selection from its left column; with one column
         selected, fill from the column to its left (like Excel)."""
         model = self.sheet_model()
-        rect = self._selection_rect()
-        if model is None or rect is None:
+        block = self.selected_block() if model is not None else None
+        if block is None:
             return
-        row0, col0, row1, col1 = rect
-        rows = [r for r in range(row0, row1 + 1) if not self.row_filtered(r)]
-        if col1 > col0:
-            model.fill_right(col0, col1, rows)
-        elif col0 > 0:
-            model.fill_right(col0 - 1, col0, rows)
+        rows, cols = block
+        if len(cols) == 1:
+            cols = self.on_show((), range(cols[0]))[1][-1:] + cols
+        model.fill_right(cols[0], cols[-1], rows, cols[1:])
 
     def paste_values(self) -> None:
         """Ctrl+Shift+V: paste what the copied cells *show*, not their
@@ -1886,32 +2048,38 @@ class SpreadsheetView(QTableView):
         if model is None or mime is None or not mime.hasText():
             return
         block = parse_paste_text(mime.text())
-        if not block:
-            return
-        rect = self._selection_rect()
-        row0, col0 = (rect[0], rect[1]) if rect else (0, 0)
-        model.set_cells((row0, col0), block,
-                        copied=mime.hasFormat(MIME_CELLS))
+        height, width = len(block), max(map(len, block), default=0)
+        places = self.paste_places(height, width) if block else None
+        if places is not None:
+            rows, cols = places
+            text = self._text_columns(block, len(cols))
+            if height == width == 1:        # it goes to all that is selected
+                block = [block[0] * len(cols)] * len(rows)
+            self._put(rows, cols, block, copied=mime.hasFormat(MIME_CELLS),
+                      text=text)
 
     def clipboard_cells(self):
-        """What is on the clipboard as cells: (values, sources, origin).
-        `values` is what the copied cells showed; `sources` and `origin`
-        are the raw cells and where they came from when they were copied in
-        this app (None otherwise). None when there is nothing to paste."""
+        """What is on the clipboard as cells: (values, sources, places).
+        `values` is what the copied cells showed; `sources` and `places`
+        are the raw cells and the rows and columns they came from when they
+        were copied in this app (None otherwise). None when there is nothing
+        to paste."""
         mime = QApplication.clipboard().mimeData()
         if mime is None:
             return None
         values = parse_paste_text(mime.text()) if mime.hasText() else []
-        sources = origin = None
+        sources = places = None
         if mime.hasFormat(MIME_CELLS):
-            decoded = decode_cells(mime.data(MIME_CELLS).data())
+            payload = mime.data(MIME_CELLS).data()
+            decoded = decode_cells(payload)
             if decoded is not None:
                 origin, sources = decoded
+                places = decode_places(payload, sources, origin)
                 if not values:
                     values = sources
         if not values:
             return None
-        return values, sources, origin
+        return values, sources, places
 
     def clipboard_styles(self):
         """The formats of cells copied in this app, or None."""
@@ -1933,35 +2101,35 @@ class SpreadsheetView(QTableView):
                       transpose: bool = False) -> bool:
         """Paste with Paste Special's choices (see core.sheet.paste) as one
         undo step. False when there was nothing to paste."""
-        from flograph.core.sheet.paste import arrange_block, special_block
         model = self.sheet_model()
         cells = self.clipboard_cells()
         if model is None or cells is None or not self.editable:
             return False
-        values, sources, origin = cells
-        rect = self._selection_rect()
-        row0, col0 = (rect[0], rect[1]) if rect else (0, 0)
-        fill_to = ((rect[2] - row0 + 1, rect[3] - col0 + 1)
-                   if rect else None)
+        values, sources, came_from = cells
+        places = self.special_places(values, transpose)
+        if places is None:
+            return False
+        rows, cols = places
+        fill_to = (len(rows), len(cols))
         styles = self.clipboard_styles()
         if styles is None and sources is not None:
             styles = [[None] * len(row) for row in sources]
         if what == "formats":
             if styles is None:
                 return False
-            model.paste_formats((row0, col0), arrange_block(
-                styles, transpose=transpose, fill_to=fill_to))
+            model.paste_formats((rows[0], cols[0]), self._spread(
+                arrange_block(styles, transpose=transpose, fill_to=fill_to),
+                rows, cols, False))
+            self._say_if_passed_over(rows, cols)
             return True
         with model.in_order():
             block = special_block(
-                values=values, sources=sources, origin=origin,
-                at=(row0, col0),
+                values=values, sources=sources, came_from=came_from,
+                places=places,
                 target=lambda r, c: (model.cell_source(r, c),
                                      model.computed_value(r, c)),
                 what=what, op=op, skip_blanks=skip_blanks,
-                transpose=transpose, fill_to=fill_to)
-        if not block:
-            return False
+                transpose=transpose)
         formats = None
         if what == "all" and op == "none" and styles is not None:
             formats = arrange_block(styles, transpose=transpose,
@@ -1969,9 +2137,16 @@ class SpreadsheetView(QTableView):
             formats = [[False if text is None else fmt
                         for text, fmt in zip(line, fmts)]
                        for line, fmts in zip(block, formats)]
-        model.set_cells((row0, col0), block, cell_formats=formats,
-                        copied=sources is not None)
+        self._put(rows, cols, block, formats, copied=sources is not None,
+                  text=(() if transpose or op != "none"
+                        else self._text_columns(values, len(cols))))
         return True
+
+    def special_places(self, values, transpose: bool
+                       ) -> Optional[tuple[list[int], list[int]]]:
+        """Where Paste Special puts what was copied (see paste_places)."""
+        size = len(values), max(map(len, values))
+        return self.paste_places(*(size[::-1] if transpose else size))
 
     def paste_transposed(self) -> None:
         """Paste with the copied rows turned into columns."""
@@ -1997,18 +2172,22 @@ class SpreadsheetView(QTableView):
         def filled(r, c):
             return bool(model.cell_source(r, c).strip())
 
-        def inside(r, c):
-            return 0 <= r < n_rows and 0 <= c < n_cols
-
-        r, c = row + drow, col + dcol
-        if not inside(r, c):
-            return
-        if filled(row, col) and filled(r, c):
-            while inside(r + drow, c + dcol) and filled(r + drow, c + dcol):
-                r, c = r + drow, c + dcol
+        if drow:
+            ahead = [(r, col) for r in self.on_show(range(
+                row + drow, n_rows if drow > 0 else -1, drow), ())[0]]
         else:
-            while inside(r + drow, c + dcol) and not filled(r, c):
-                r, c = r + drow, c + dcol
+            ahead = [(row, c) for c in self.on_show((), range(
+                col + dcol, n_cols if dcol > 0 else -1, dcol))[1]]
+        if not ahead:
+            return
+        at = 0
+        if filled(row, col) and filled(*ahead[0]):
+            while at + 1 < len(ahead) and filled(*ahead[at + 1]):
+                at += 1
+        else:
+            while at + 1 < len(ahead) and not filled(*ahead[at]):
+                at += 1
+        r, c = ahead[at]
         target = model.index(r, c)
         if extend:
             rect = self._selection_rect() or (row, col, row, col)
@@ -2153,11 +2332,8 @@ class SpreadsheetView(QTableView):
     def _special_scope(self):
         """Go To Special looks inside the selection when it is more than one
         cell, else at the whole sheet — Excel's rule."""
-        selection = self.selectionModel()
-        indexes = selection.selectedIndexes() if selection else []
-        if len(indexes) > 1:
-            return [(i.row(), i.column()) for i in indexes]
-        return None
+        cells = self.picked_cells()
+        return cells if len(cells) > 1 else None
 
     def select_special(self, kind: str, types=None) -> int:
         """Home ▸ Find & Select: select every cell of one kind (see
@@ -2195,6 +2371,8 @@ class SpreadsheetView(QTableView):
             within=self._special_scope(), skip_row=self.row_filtered,
             problem=lambda r, c: model.cell_problem(r, c) is not None,
             noted=lambda r, c: bool(model.note(r, c)))
+        cells = [cell for cell in cells
+                 if not self.column_user_hidden(cell[1])]
         if cells:
             self.select_cells(cells, pick.found_text(kind, len(cells)))
         else:
@@ -2224,9 +2402,7 @@ class SpreadsheetView(QTableView):
             return []
         rows = range(model.rowCount())
         out = []
-        for col in self.selected_columns():
-            if self.isColumnHidden(col):
-                continue
+        for col in self.on_show((), self.selected_columns())[1]:
             spec = model.sheet.columns[col]
             out.append((spec.name, spec.type,
                         [model.computed_value(r, col) for r in rows]))
@@ -2246,11 +2422,9 @@ class SpreadsheetView(QTableView):
             return ""
         cells = set()
         for span in selection.selection():
-            cols = [c for c in range(span.left(), span.right() + 1)
-                    if not self.isColumnHidden(c)]
-            for r in range(span.top(), span.bottom() + 1):
-                if not (self.row_filtered(r) or self.isRowHidden(r)):
-                    cells.update((r, c) for c in cols)
+            rows, cols = self.on_show(range(span.top(), span.bottom() + 1),
+                                      range(span.left(), span.right() + 1))
+            cells.update((r, c) for r in rows for c in cols)
         if len(cells) < 2:
             return ""
         values = {cell: model.computed_value(*cell) for cell in cells}
@@ -2274,20 +2448,42 @@ class SpreadsheetView(QTableView):
         if model is None or not self.editable:
             return
         self.commit_open_editor()
-        box = self._selection_rect()
-        if box is None:
+        shown = self.selected_block()
+        if shown is None:
             return
+        box = r0, c0, r1, c1 = (shown[0][0], shown[1][0],
+                                shown[0][-1], shown[1][-1])
+        down = r1 > r0
 
         def number(r: int, c: int) -> bool:
-            return is_number(model.computed_value(r, c))
+            # no total for a column out of sight
+            return (is_number(model.computed_value(r, c))
+                    and not (down and self.column_user_hidden(c)))
 
         def empty(r: int, c: int) -> bool:
+            # and none is written where it can't be seen
+            if self.row_filtered(r):
+                return False
+            if self.column_user_hidden(c):
+                return down
             return not str(model.cell_source(r, c) or "").strip()
 
-        r0, c0, r1, c1 = box
+        def note(rows, cols) -> str:
+            """That the total has more in it than can be seen."""
+            seen = self.on_show(rows, cols)
+            return ("" if (len(seen[0]), len(seen[1])) == (len(rows), len(cols))
+                    else "What is out of sight in between is in the total too.")
+
         if (r0, c0) == (r1, c1):
             pick = propose(func, r0, c0, number)
             self.start_formula(pick.text, pick.span)
+            above = left = 0
+            while number(r0 - above - 1, c0):
+                above += 1
+            while not above and number(r0, c0 - left - 1):
+                left += 1
+            if more := note(range(r0 - above, r0), range(c0 - left, c0)):
+                self.say(more)
             return
         result = totals(func, box, model.rowCount(), model.columnCount(),
                         number, empty)
@@ -2303,10 +2499,14 @@ class SpreadsheetView(QTableView):
         model.set_cells((top, left), block)
         self.setCurrentIndex(model.index(top, left))
         self.select_cells(sorted(result.cells))
+        said = [note(range(r0, r1 + 1), ()) if down
+                else note((), range(c0, c1 + 1))]
         if result.grows:
-            self.say("Added a row at the bottom for the totals — it flows "
-                     "on with the data. Data ▸ Total Row shows totals "
-                     "that don't.")
+            said.append("Added a row at the bottom for the totals — it flows "
+                        "on with the data. Data ▸ Total Row shows totals "
+                        "that don't.")
+        if any(said):
+            self.say(" ".join(filter(None, said)))
 
     def pivot_columns(self) -> list:
         """The columns a PivotTable is offered: the selected ones, or —
@@ -2321,7 +2521,7 @@ class SpreadsheetView(QTableView):
             return [(spec.name, spec.type,
                      [model.computed_value(r, c) for r in rows])
                     for c, spec in enumerate(model.sheet.columns)
-                    if not self.isColumnHidden(c)]
+                    if not self.column_user_hidden(c)]
         return self.chart_columns()
 
     def insert_pivot(self) -> None:
@@ -2433,12 +2633,13 @@ class SpreadsheetView(QTableView):
         clicked or dragged over get it. `sticky` (a double-click on the
         button) keeps the brush until Esc or the button again."""
         model = self.sheet_model()
-        rect = self._selection_rect()
-        if model is None or rect is None or not self.editable:
+        if model is None or not self.editable:
             return
-        r0, c0, r1, c1 = rect
-        block = [[model.cell_format(r, c) or None for c in range(c0, c1 + 1)]
-                 for r in range(r0, r1 + 1)]
+        shown = self.selected_block()
+        if shown is None:
+            return
+        block = [[model.cell_format(r, c) or None for c in shown[1]]
+                 for r in shown[0]]
         self._painter = {"block": block, "sticky": sticky}
         from .icons import sheet_icon
         from PySide6.QtGui import QCursor
@@ -2469,33 +2670,26 @@ class SpreadsheetView(QTableView):
         model = self.sheet_model()
         if painter is None or model is None:
             return
-        selection = self.selectionModel()
-        cells = {(i.row(), i.column())
-                 for i in (selection.selectedIndexes() if selection else [])}
-        if not cells and self.currentIndex().isValid():
-            cells = {(self.currentIndex().row(), self.currentIndex().column())}
+        cells = set(self.picked_cells())
         if cells:
             block = painter["block"]
             h, w = len(block), len(block[0])
             r0 = min(r for r, _c in cells)
             c0 = min(c for _r, c in cells)
-            r1 = max(r for r, _c in cells)
-            c1 = max(c for _r, c in cells)
-            out = [[block[(r - r0) % h][(c - c0) % w] if (r, c) in cells
-                    else False for c in range(c0, c1 + 1)]
-                   for r in range(r0, r1 + 1)]
-            model.paste_formats((r0, c0), out)
+            rows, cols = self.on_show(
+                range(r0, max(r for r, _c in cells) + 1),
+                range(c0, max(c for _r, c in cells) + 1))
+            out = [[block[i % h][j % w] if (r, c) in cells else False
+                    for j, c in enumerate(cols)] for i, r in enumerate(rows)]
+            model.paste_formats((r0, c0),
+                                self._spread(out, rows, cols, False))
         if not painter["sticky"]:
             self.stop_painter()
 
     def format_targets(self) -> list[tuple[int, int]]:
         """The cells a Font/Alignment command acts on: the selection, or
         the current cell."""
-        selection = self.selectionModel()
-        indexes = selection.selectedIndexes() if selection else []
-        if not indexes and self.currentIndex().isValid():
-            indexes = [self.currentIndex()]
-        return sorted({(i.row(), i.column()) for i in indexes})
+        return self.picked_cells()
 
     def current_format(self) -> dict:
         model = self.sheet_model()
@@ -2688,12 +2882,8 @@ class SpreadsheetView(QTableView):
         model = self.sheet_model()
         if model is None:
             return []
-        selection = self.selectionModel()
-        indexes = selection.selectedIndexes() if selection else []
-        if not indexes and self.currentIndex().isValid():
-            indexes = [self.currentIndex()]
         noted = set(model.note_cells())
-        return sorted({(i.row(), i.column()) for i in indexes} & noted)
+        return [cell for cell in self.picked_cells() if cell in noted]
 
     def delete_notes(self) -> None:
         """Delete Note: off every selected cell that has one."""
@@ -3052,6 +3242,12 @@ class SpreadsheetView(QTableView):
                    for col, allowed in self._filters.items())}
         self._sync_hidden_rows()
 
+    def _sync_frozen_rows(self, *_args) -> None:
+        """Qt moves what it hides down with the rows, but the frozen rows
+        are always the top ones."""
+        if self._frozen is not None:
+            self._sync_hidden_rows()
+
     def _sync_hidden_rows(self) -> None:
         """Show and hide rows for the filter, the folded groups and the
         frozen panes together."""
@@ -3167,6 +3363,9 @@ class SpreadsheetView(QTableView):
         self._apply_freeze()
         self._shown_hidden_rows = frozenset()
         self._apply_hidden()
+        # Qt goes on hiding the rows at the places it hid before the reset,
+        # and what is above does nothing where there is nothing to hide now
+        self._sync_hidden_rows()
         self._sized_rows = set()
         self.apply_row_heights()
 
@@ -3176,7 +3375,12 @@ class SpreadsheetView(QTableView):
 
     def edit(self, index, trigger=None, event=None):
         """A cell under a frozen pane is edited in the pane — an editor
-        opened here would sit behind it, out of sight."""
+        opened here would sit behind it, out of sight. One that is out of
+        sight itself is not edited at all."""
+        if index.isValid() and not all(
+                self.on_show([index.row()], [index.column()])):
+            self.say(_OUT_OF_SIGHT)
+            return True        # not False: Qt would look up what was typed
         if trigger is None:
             return super().edit(index)
         if self._frozen is not None:

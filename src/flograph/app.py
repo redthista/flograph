@@ -112,13 +112,19 @@ def _tear_down(window) -> None:
     to switch back to and the step is skipped, so the current context is
     released before every deletion: deleting one view can leave its own
     context current for the next.
+
+    Steps that still run are told to stop before any of it. Taking a large
+    window apart beside steps that loop took ten seconds, all of it for work
+    that nobody was waiting for.
     """
     import shiboken6
     from PySide6.QtCore import QCoreApplication, QEvent
     from PySide6.QtWidgets import QApplication
 
+    from flograph.engine.context import leaving
     from flograph.engine.worker import see_steps_out
 
+    leaving.set()           # see_steps_out clears it
     # views already handed to deleteLater die the ordinary way first
     QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
     try:

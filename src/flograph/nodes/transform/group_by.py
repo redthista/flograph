@@ -1,34 +1,56 @@
 """Group By
 
-Group rows and aggregate: one aggregation applied to the chosen value
-columns (or all numeric columns if left empty).
+One row for each group. Results says what to work out, a line to each:
 
-Rows with nothing in a group-by column are a group of their own. A column
-listed in both boxes comes out twice, the second time as `region_count`.
+    Revenue = sum of amount
+    Orders = rows
+    Average price = mean of unit price
+    Customers = distinct count of customer
+    First order = min of day
+
+`name = calculation of column`. The calculations are sum, mean, median, min,
+max, std, count, distinct count, first and last, and rows, which takes no
+column. *count* is the cells with something in them; for all rows, blanks
+included, use *rows*. *first* and *last* go by the order of the rows and pass
+over blank cells. The column is all that follows "of" and needs no quotes.
+A name or a heading with an = in it goes in backticks. Lines that start with #
+are notes.
+
+With Results empty, one **Aggregation** is applied to all the **Value
+columns**, or to every column of numbers if that is empty too. A column listed
+in both boxes comes out twice, the second time as `region_count`.
+
+Rows with nothing in a group-by column are a group of their own.
 
 Amounts held as text are not added up. The step stops, and offers to put
-Convert Types in front; with **Value columns** empty they are left out, and
-the log names them. Min and max stop too where the alphabet has it wrong (95
-above 320), but not for years, codes (1002, 1002A) and other text it has
-right. Of names they go by the alphabet, and of dates held as text by time: a
-cell that is no date (TBC) is left out, and said. Where every row is a group
-by itself, text goes through as it is.
+Convert Types in front. With Results and Value columns both empty they are
+left out, and the log names them. Min and max stop too where the alphabet has
+it wrong (95 above 320), but not for years, codes (1002, 1002A) and other text
+it has right. Of names they go by the alphabet, and of dates held as text by
+time: a cell that is no date (TBC) is left out, and said. With one Aggregation
+and every row a group by itself, text goes through as it is.
 """
 NODE = {
     "label": "Group By",
     "category": "Transform",
-    "version": "1.1",
+    "version": "1.2",
     "inputs": [("table", "dataframe")],
     "outputs": [("aggregated", "dataframe")],
 }
 PARAMS = [
     {"name": "by", "type": "columns", "label": "Group by",
      "default": "", "placeholder": "comma separated"},
+    {"name": "results", "type": "text", "label": "Results",
+     "default": "", "wizard": "results", "insert_columns": "inline",
+     "placeholder": "Revenue = sum of amount\nOrders = rows\n"
+                    "Customers = distinct count of customer"},
+    # for one calculation: they stand aside while Results has text
     {"name": "agg", "type": "choice", "label": "Aggregation",
      "options": ["sum", "mean", "median", "min", "max", "count", "std"],
-     "default": "sum"},
+     "default": "sum", "visible_when": {"results": ""}},
     {"name": "values", "type": "columns", "label": "Value columns",
-     "default": "", "placeholder": "empty = all numeric"},
+     "default": "", "placeholder": "empty = all numeric",
+     "visible_when": {"results": ""}},
 ]
 
 
@@ -53,85 +75,40 @@ def _values(ctx, table, by):
                      "and count, min or max if they hold text.")
 
 
-def _in_order(cells, label, ctx):
-    """Text as categories in order, which pandas can take the largest of:
-    dates by time, and anything else by the alphabet."""
-    import pandas as pd
+def _one(ctx, table, by):
+    """One Aggregation of all the Value columns: the table, and what to work
+    out as `worked_out` takes it."""
+    from flograph.core.amounts import is_number, ready
 
-    from flograph.core.dates import as_time
-
-    times = as_time(cells, label, ctx)
-    if times is not None:
-        cells = cells.where(times.notna())
-    elif cells.dtype == "category":
-        cells = cells.astype(object)
-    elif cells.dtype != object:
-        return cells
-    each = pd.DataFrame({"cell": cells, "by": cells if times is None
-                         else times}).dropna().drop_duplicates("cell")
-    try:
-        each = each.sort_values("by", kind="stable")["cell"].tolist()
-    except TypeError:
-        raise ValueError(
-            f"'{label}' holds different kinds of values side by side, such as "
-            f"numbers and words, so it has no smallest or largest. Convert "
-            f"it first with Convert Types.") from None
-    return pd.Series(pd.Categorical(cells, each, ordered=True),
-                     index=cells.index)
+    agg, values = ctx.params["agg"], _values(ctx, table, by)
+    # By position, as two columns may have the same heading.
+    places = [at for label in values
+              for at, name in enumerate(table.columns) if name == label]
+    as_is = [at for at in places if not is_number(table.iloc[:, at])
+             and table.dtypes.iloc[at].kind != "m"
+             and table.iloc[:, at].notna().any()]
+    if as_is and (agg not in ("sum", "min", "max")
+                  or table.duplicated(by).any()):
+        as_is = []          # else nothing is added up: they stay as they are
+    table = ready(table, [table.columns[at] for at in places
+                          if at not in as_is], agg, by, ctx)
+    return table, [(f"{name}_{agg}" if name in by else name,
+                    "first" if at in as_is else agg, name, table.iloc[:, at])
+                   for at in places for name in [table.columns[at]]]
 
 
 def run(ctx, table):
-    from flograph.core.amounts import is_number, ready
     from flograph.core.headings import find_all
-    from flograph.core.pairing import blank
+    from flograph.core.summarise import one_blank, wanted, worked_out
 
     by = find_all(table, ctx.params["by"], ctx)
     if not by:
         raise ValueError("no group-by columns listed")
-    agg = ctx.params["agg"]
-    values = _values(ctx, table, by)
-
-    table = table.reset_index(drop=True)    # row numbers may have a name
-    for label in by:
-        gone = blank(table[label])
-        if table[label][gone].nunique(dropna=False) > 1:
-            table[label] = table[label].mask(gone)      # "" and nothing at all
-
-    # By position, as two columns may have the same heading.
-    places = [at for label in values
-              for at, name in enumerate(table.columns) if name == label]
-    others = [at for at in places if not is_number(table.iloc[:, at])
-              and table.dtypes.iloc[at].kind != "m"
-              and table.iloc[:, at].notna().any()]
-    how, held = dict.fromkeys(range(len(places)), agg), {}
-    alone = others and agg in ("sum", "min", "max") \
-        and not table.duplicated(by).any()
-    if alone:       # nothing is added up: they stay as they are
-        how.update({places.index(at): "first" for at in others})
-    table = ready(table, [table.columns[at] for at in places
-                          if not alone or at not in others], agg, by, ctx)
-    cells = table.iloc[:, places].set_axis(range(len(places)), axis=1)
-    for at in cells if others and not alone and agg in ("min", "max") else ():
-        dtype = cells[at].dtype
-        if not is_number(cells[at]) and dtype.kind not in "mM" \
-                and not getattr(dtype, "ordered", False):
-            cells.isetitem(at, _in_order(
-                cells[at], table.columns[places[at]], ctx))
-            held[at] = dtype
-    try:
-        grouped = cells.groupby([table[label] for label in by], dropna=False,
-                                observed=True).agg(how if alone else agg)
-    except (TypeError, NotImplementedError):
-        if not others:
-            raise
-        raise ValueError(
-            f"The {agg} can't be worked out for what "
-            f"{' and '.join(str(table.columns[at]) for at in others)} "
-            f"holds. Choose count, or other Value columns.") from None
-    for at, dtype in held.items():
-        grouped[at] = grouped[at].astype(dtype)
-    grouped.columns = [f"{name}_{agg}" if name in by else name
-                       for name in table.columns[places]]
-    grouped = grouped.reset_index()
+    table, results = one_blank(table, by), ctx.params.get("results") or ""
+    if results.strip():
+        results = wanted(table, results, by, ctx)
+    else:
+        table, results = _one(ctx, table, by)
+    grouped = worked_out(table, by, results, ctx)
     ctx.log(f"{len(table)} rows -> {len(grouped)} groups")
     return grouped

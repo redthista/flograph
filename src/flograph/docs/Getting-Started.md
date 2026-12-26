@@ -74,17 +74,35 @@ in: open one, click a node to see the data on it, press **F5** to re-run.
 5. **Run.** **F5** runs everything; **F6** runs just the selection;
    right-click a node for *Run to this node*. Status lights read at a glance:
    grey idle, yellow queued, pulsing blue running, green done, hollow green
-   done but out of date, red error. An amber triangle is done as well, but the
-   step left something out: rest on it to read what.
+   done but out of date, red with a cross stopped. An amber triangle is done as
+   well, but the step left something out: rest on it to read what.
 6. **Save.** **Ctrl+S** writes a `.flograph` bundle containing the workflow
    and its saved results, so reopening can restore them without a re-run.
    If you choose **Save** before opening another project, creating a new
    one, opening an example or closing, flograph finishes the save first.
    A failed save keeps the current project open. **Stay in project** stops
    the switch while the background save continues.
+   Code you typed for a step but did not **Apply** isn't in the file. The
+   line at the bottom says so when you save, and flograph asks before it
+   closes or opens another project.
+   Whoever you hand the file to sees the saved tables too, with or without
+   `pyarrow` on their PC. A table saved by an older flograph needs its step
+   run again and the project saved before it opens without it.
+   Someone with a flograph older than 0.1.32 should update it before opening
+   the file: the large tables are missing there, and saving there can take
+   them out of the file.
 
 ## If something goes wrong
 
+- **A run ends with errors.** The line at the bottom says how many steps
+  stopped, and how many more wait for them. **F8** goes to the first one that
+  stopped, and to the next each time you press it. The **Inspector** says why.
+  For a step in a folded frame, or in a box whose tab is closed, it selects
+  the frame or the box and shows the step in the panels. A grey step below one
+  names the step it waits for: click the name to go there. If it wouldn't run
+  anyway, because a step is switched off or runs only when asked, it says that
+  instead. With nothing selected the Inspector lists every step that stopped,
+  except those you have switched off.
 - **A step stops with "is text, not numbers"**, or says that a date can't be
   day first. Select it and click the button in the **Inspector**, such as
   **Put Convert Types in front**, then press **Run**. See
@@ -94,8 +112,9 @@ in: open one, click a node to see the data on it, press **F5** to re-run.
   was left: **Restore** opens it as unsaved work, **Delete** throws it away,
   **Not Now** asks again next time. Restoring changes no file until you save.
   It brings back the flow and any saved results that still match it, but not
-  the undo history, nor results from runs since your last save. If the project
-  file has been saved again since, the restored flow opens as a separate copy.
+  the undo history, code you had not applied, nor results from runs since your
+  last save. If the project file has been saved again since, the restored flow
+  opens as a separate copy.
 - **A project file is damaged**, by a copy or sync that never finished, say.
   If the flow inside can still be read, flograph offers to open it as a new
   copy. The saved results are lost, so run it again. The damaged file is left

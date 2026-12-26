@@ -2,8 +2,9 @@
 
 A folder of Markdown files, shown on the canvas and on a dashboard page as a
 navigable wiki — a nav tree, a breadcrumb, and `[[wikilinks]]` that jump
-between pages. Point a model at its own user guide and the guide travels
-with the dashboard to whoever opens it.
+between pages. Point it at a model's own user guide and people read the
+guide beside the figures. The pages stay in their folder and are not saved in
+the flow, so whoever opens the flow on another PC needs that folder too.
 
 Set **Notes folder** to a directory of `.md` files. Leave it blank and the
 card shows flograph's own handbook (the same pages as **Help ▸
@@ -20,7 +21,7 @@ around the wiki never re-runs anything.
 NODE = {
     "label": "Markdown Wiki",
     "category": "Viz",
-    "version": "1.0",
+    "version": "1.1",
     "card": "wiki",
     "inputs": [("folder", "string", {"optional": True})],
     "outputs": [],

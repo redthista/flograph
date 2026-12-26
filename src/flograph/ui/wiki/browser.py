@@ -25,7 +25,7 @@ from PySide6.QtGui import QDesktopServices, QImage, QTextDocument
 from PySide6.QtWidgets import QTextBrowser
 
 from flograph.core.docpages import (
-    anchor_slug, catalog, render_links, sidebar,
+    WikiFolder, anchor_slug, catalog, render_links, sidebar,
 )
 
 from .. import theme
@@ -55,6 +55,12 @@ blockquote {{ color: {theme.dark_hex('NODE_SUBTEXT')};
 
 _NOT_FOUND = "# Page not found\n\nThere is no page called `{name}` in this folder."
 _EMPTY = "# Nothing here\n\nThis folder has no Markdown (`.md`) pages."
+_NO_FOLDER = ("# Notes not found\n\nThis card's notes are not on this PC. "
+              "It looks for them in `{folder}`.\n\nAsk whoever sent the flow "
+              "for that folder, or choose another {where}.")
+_A_FILE = ("# Notes not found\n\n`{folder}` is a file, and this card shows "
+           "the pages in a folder. Choose the folder {where}.")
+_NOT_YET = "# Notes not shown yet\n\n{why}"
 
 _IMAGE_MD_RE = re.compile(r"!\[([^\]]*)\]\(([^)]+)\)")
 _IMAGE_TOKEN = "@@wikiimg-{}@@"
@@ -65,6 +71,17 @@ _MONO_SPAN_RE = re.compile(
     r"<span style=\"[^\"]*font-family:'monospace'[^\"]*\">([^<]*)</span>")
 _HEADING_RE = re.compile(r"(<h[1-6][^>]*>)(.*?)(</h[1-6]>)", re.DOTALL)
 _TAGS_RE = re.compile(r"<[^>]+>|&[#0-9a-zA-Z]+;")
+
+
+def nothing_to_show(folder: WikiFolder, state: str) -> str:
+    """The page that stands in for a wiki whose folder can't be shown, or ""
+    if it can. `state` is what `docpages.folder_state` says of it."""
+    if folder.why:
+        return _NOT_YET.format(why=folder.why)
+    where = (f"in the step **{folder.giver}**, which gives it"
+             if folder.giver else "under **Notes folder** in Properties")
+    text = {"missing": _NO_FOLDER, "file": _A_FILE}.get(state, "")
+    return text.format(folder=folder.path.strip(), where=where)
 
 
 def _fix_up_html(html: str) -> str:
@@ -92,7 +109,8 @@ class DocsBrowser(QTextBrowser):
     page_missing = Signal(str)
 
     def __init__(self, parent=None, directory: Path | None = None, *,
-                 allow_missing: bool = False) -> None:
+                 allow_missing: bool = False, instead: str = "",
+                 page: str = "") -> None:
         super().__init__(parent)
         self.setOpenLinks(False)  # every link comes through _on_anchor
         self.anchorClicked.connect(self._on_anchor)
@@ -101,26 +119,25 @@ class DocsBrowser(QTextBrowser):
             f"QTextBrowser {{ background: {theme.dark_hex('NODE_BODY')};"
             f" color: {theme.dark_hex('NODE_TEXT')}; border: none; padding: 6px; }}")
 
-        self._dir: Path | None = directory
-        self._catalog = catalog(directory)
         self._allow_missing = bool(allow_missing)
-        self._history: list[str] = []
-        self._pos = -1
-        self.go_home()
+        self.set_folder(directory, instead=instead, page=page)
 
     # ---------------------------------------------------------------- pages
 
     def set_folder(self, directory: Path | None, *,
-                   allow_missing: bool | None = None) -> None:
+                   allow_missing: bool | None = None, instead: str = "",
+                   page: str = "") -> None:
         """Point the browser at a different folder of pages — clears history
-        and shows that folder's home page."""
+        and shows `page`, or that folder's home page if it has no such page.
+        With `instead`, that text is shown and the folder is left alone."""
         self._dir = directory
         if allow_missing is not None:
             self._allow_missing = bool(allow_missing)
-        self._catalog = catalog(directory)
+        self._instead = instead
+        self._catalog = {} if instead else catalog(directory)
         self._history = []
         self._pos = -1
-        self.go_home()
+        self.show_page(page if page in self._catalog else self.home_slug())
 
     def reload_catalog(self) -> None:
         """Refresh page structure and discard history with obsolete slugs."""
@@ -138,6 +155,8 @@ class DocsBrowser(QTextBrowser):
         tree offers, else the first page alphabetically, else None."""
         if HOME_SLUG in self._catalog:
             return HOME_SLUG
+        if not self._catalog:
+            return None
         for entry in _walk(sidebar(self._dir)):
             if entry.slug in self._catalog:
                 return entry.slug
@@ -151,17 +170,20 @@ class DocsBrowser(QTextBrowser):
     def show_page(self, slug: str | None, *, anchor: str | None = None,
                   record: bool = True) -> None:
         if not self._catalog:
-            self._render(_EMPTY)
+            self._render(self._instead or _EMPTY)
             self.navigated.emit()
             return
         page = self._catalog.get(slug) if slug else None
+        try:
+            text = page and page.path.read_text(encoding="utf-8")
+        except OSError:
+            page = None         # it has gone since the folder was listed
         if page is None:
             if slug:
                 self.page_missing.emit(slug)
             self._render(_NOT_FOUND.format(name=slug))
         else:
-            text, _ = render_links(page.path.read_text(encoding="utf-8"),
-                                   self._catalog,
+            text, _ = render_links(text, self._catalog,
                                    link_missing=self._allow_missing)
             self._render(text, page.path.parent)
         if anchor:

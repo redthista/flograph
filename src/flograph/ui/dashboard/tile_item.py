@@ -34,7 +34,7 @@ from ..canvas.node_item import (
 from ..canvas.popup_lift import stacked_z
 from ..canvas.stacking import FULLSCREEN_TILE_Z, z_for
 from ..slicer_list import SlicerPanel
-from ..stopped import WHERE, stopped_step
+from ..stopped import nothing_to_show, stopped_step
 from flograph.ui import theme as _theme  # noqa: E402
 
 # card kinds that can be placed on a dashboard page
@@ -122,6 +122,7 @@ PAGE_LINKS_MIN_W, PAGE_LINKS_MIN_H = 80.0, 32.0
 RUN_PROMPT = "Run the flow to populate this tile."
 MISSING_NODE = ("The node behind this tile was deleted.\n"
                 "Select the tile and press Delete to remove it.")
+NOTHING_TO_SHOW = "The node behind this tile has nothing to show here."
 
 
 def default_tile_port(node) -> Optional[str]:
@@ -133,6 +134,13 @@ def default_tile_port(node) -> Optional[str]:
     # action buttons have no ports; slicer tiles show upstream options, not
     # their own (already filtered) output; a control tile is the input itself
     return None
+
+
+def has_nothing_to_show(tile: Tile, node) -> bool:
+    """Whether no run can fill a tile: an update of a component may have put
+    a plain step there, without the output that the tile showed."""
+    return not (is_tile_able(node) or node.spec.broken
+                or tile.port and node.spec.output(tile.port))
 
 
 def default_tile_size(node) -> tuple[float, float]:
@@ -197,6 +205,8 @@ class TileItem(QGraphicsObject):
         self.tile = tile
         self._graph = graph
         self._engine = engine
+        #: the step the widgets below are built for
+        self.made_for = graph.nodes.get(tile.node_id)
         self.setFlags(QGraphicsItem.ItemIsMovable
                       | QGraphicsItem.ItemIsSelectable
                       | QGraphicsItem.ItemSendsGeometryChanges)
@@ -614,14 +624,9 @@ class TileItem(QGraphicsObject):
             return view
         if kind == "wiki" and self._wiki_view is not None:
             from ..wiki import WikiView
-            node = self._node()
-            full = WikiView(
-                folder=str((node.params.get("folder", "") if node else "") or ""),
+            return WikiView(
+                ask=self._wiki_folder, page=self._wiki_view.current_slug() or "",
                 show_nav=True, editable=True)  # a full screen has room for the tree
-            slug = self._wiki_view.current_slug()
-            if slug:
-                full.show_page(slug)
-            return full
         return None
 
     def fullscreen_title(self) -> str:
@@ -635,7 +640,7 @@ class TileItem(QGraphicsObject):
 
     def _kind(self) -> str:
         node = self._node()
-        if node is None:
+        if node is None or has_nothing_to_show(self.tile, node):
             return "missing"
         # map the node's card kind to this tile's internal widget names
         return {
@@ -729,12 +734,10 @@ class TileItem(QGraphicsObject):
             from ..wiki import WikiView
             node = self._node()
             widget = WikiView(
-                folder=str((node.params.get("folder", "") if node else "") or ""),
+                ask=self._wiki_folder,
+                page=str((node.params.get("page", "") if node else "") or ""),
                 show_nav=bool(node.params.get("show_nav", True)) if node else True,
                 editable=True)
-            page = str((node.params.get("page", "") if node else "") or "")
-            if page:
-                widget.show_page(page)
             widget.page_changed.connect(self._wiki_page_changed)
             widget.nav_visibility_changed.connect(self._wiki_nav_changed)
             self._wiki_view = widget
@@ -870,17 +873,26 @@ class TileItem(QGraphicsObject):
         if shiboken6.isValid(self) and self._report_view is not None:
             self._render_report()
 
+    def _wiki_folder(self):
+        from flograph.core.docpages import WikiFolder
+        from flograph.engine.introspect import wiki_folder
+        node = self._node()
+        return (wiki_folder(self._graph, self._engine.cache, node)
+                if node is not None else WikiFolder())
+
     def _render_wiki(self, name: str | None = None) -> None:
-        """Re-point a Markdown Wiki tile at its folder / page — cheap: it
-        renders the `.md` files directly, nothing is pulled from the cache."""
+        """A setting has changed; or, with no `name`, the flow has run or a
+        wire came or went. As on the card (NodeItem.refresh_wiki)."""
         view, node = self._wiki_view, self._node()
         if view is None or node is None:
             return
-        if name in (None, "folder"):
-            view.set_folder(str(node.params.get("folder", "") or ""))
-        if name in (None, "show_nav"):
+        if name is None:
+            view.look_again()
+        if name == "folder":
+            view.set_folder(self._wiki_folder())
+        if name == "show_nav":
             view.set_nav_visible(bool(node.params.get("show_nav", True)))
-        if name in (None, "page"):
+        if name == "page":
             page = str(node.params.get("page", "") or "")
             if page:
                 view.show_page(page)
@@ -1046,8 +1058,7 @@ class TileItem(QGraphicsObject):
             step = stopped_step(self._graph, self._node())
             self._waits.setText(
                 RUN_PROMPT if step is None else
-                f"“{step.label}” stopped, so there is nothing to show here. "
-                f"{WHERE}")
+                nothing_to_show(self._graph, step))
 
     @perf.timed('tile')
     def refresh_content(self) -> None:
@@ -1069,7 +1080,8 @@ class TileItem(QGraphicsObject):
             if widget is not None:
                 widget.hide()
             self._proxy.show()  # a deleted button tile needs its placeholder
-            self._placeholder.setText(MISSING_NODE)
+            self._placeholder.setText(MISSING_NODE if node is None
+                                      else NOTHING_TO_SHOW)
             self._placeholder.show()
             self.update()
             return
@@ -1348,6 +1360,11 @@ class TileItem(QGraphicsObject):
             figures = self._figure_view.shown_figures()
             return ("figure", figures) if figures is not None else None
         return None
+
+    def copyable_table(self):
+        """The table view Copy Table copies, or None for any other tile."""
+        view = self._table_view if self._kind() == "table" else None
+        return view if view is not None and view.model() is not None else None
 
     @staticmethod
     def _image_scale(node) -> float:

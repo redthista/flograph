@@ -23,7 +23,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any, Callable, Iterable, Mapping, NamedTuple, Optional
 
-from PySide6.QtCore import QObject, QThreadPool, QTimer, Signal
+from PySide6.QtCore import SIGNAL, QObject, QThreadPool, QTimer, Signal
 
 from flograph.core import dates, perf
 from flograph.core.bypass import bypass_outputs, passthrough
@@ -46,7 +46,7 @@ from .context import CancellationToken
 from .errors import NodeError
 from .runstats import (SAMPLE_MS, NodeRun, ProcessSampler, RunHistory,
                        RunRecord)
-from .worker import NodeRunnable, WorkerSignals, start_job
+from .worker import NodeRunnable, Said, WorkerSignals, start_job
 
 
 # How long after the last reactive edit its re-run starts. Long enough that a
@@ -65,6 +65,12 @@ MAX_AUTO_WORKERS = 8
 # scrape on Linux and one call on Windows, so this could be far more often;
 # once a second is simply as fine-grained as the answer is useful.
 PRESSURE_POLL_MS = 1000
+
+# How often the window looks how far the running steps say they are. Told each
+# time instead, beside a step that said so in an inner loop it did nothing but
+# hear it: the next one was there before the last was drawn, and neither the
+# mouse nor Stop got a turn.
+PROGRESS_LOOK_MS = 200
 
 
 def default_workers() -> int:
@@ -131,11 +137,16 @@ class _InFlight:
     # running*, here or anywhere above, means the result coming back answers
     # a question nobody is asking any more. See _answered_the_question.
     changes: int = 0
+    # The step itself. See _still_there.
+    node: Optional[NodeInstance] = None
     # What the run is reading from disk, filled in on the worker thread.
     reading: "Optional[sources.Reading]" = None
     # What the step says its result leaves out. The same: only ours to read
     # once it has finished.
     lost: Lost = field(default_factory=Lost)
+    # How far the step last said it was, until it is looked at. Room for one:
+    # of what is not shown yet only the newest is worth showing.
+    reached: deque = field(default_factory=lambda: deque(maxlen=1))
     # A Table's: the columns that come in by its wire. Kept with the result,
     # for a grid that must show it again with nothing above it to ask
     # (introspect.linked_table_source).
@@ -858,7 +869,11 @@ def skipped_summary(graph: Graph, targets: Iterable[str],
 class ExecutionEngine(QObject):
     run_started = Signal()
     run_finished = Signal(bool)            # ok: no node failed
-    node_log = Signal(str, str, str)       # node_id, line, stream
+    # node_id, [(line, stream), ...]: what a step said since the last time, all
+    # in one go. For a window, which can't take 50,000 signals one by one.
+    node_lines = Signal(str, object)
+    # The same line by line, for `flograph run`: node_id, line, stream
+    node_log = Signal(str, str, str)
     # a dropping node's value was dropped (Drop Output on): what showed it
     # — the inspector, an output window — has nothing to show any more
     output_released = Signal(str)
@@ -930,6 +945,9 @@ class ExecutionEngine(QObject):
         self._pressure_timer = QTimer(self)
         self._pressure_timer.setInterval(PRESSURE_POLL_MS)
         self._pressure_timer.timeout.connect(self._poll_pressure)
+        self._progress_timer = QTimer(self)
+        self._progress_timer.setInterval(PROGRESS_LOOK_MS)
+        self._progress_timer.timeout.connect(self._look_at_progress)
 
         # Nodes from the plan that have not started yet, and the subset of
         # those whose predecessors have all finished. Kahn's algorithm over
@@ -1336,9 +1354,9 @@ class ExecutionEngine(QObject):
             self.sources_checked.emit(check)
         for node_id, path in check.missing:
             if node_id in nodes:
-                self.node_log.emit(
-                    node_id, f"{path} is not there now, so this is still the "
-                             "result from the last time it was read", "stderr")
+                self._tell(node_id, [(
+                    f"{path} is not there now, so this is still the "
+                    "result from the last time it was read", "stderr")])
         if self._active:
             # The pool already runs independent branches side by side, so a
             # second click while one run is going does not wait for it: the
@@ -1378,6 +1396,7 @@ class ExecutionEngine(QObject):
         # eight branches on.
         self._poll_pressure()
         self._pressure_timer.start()
+        self._progress_timer.start()
         self._seed_readiness(plan)
         self._open_record(targets, plan, asked, flags)
         for node_id in plan:
@@ -1712,8 +1731,10 @@ class ExecutionEngine(QObject):
         # Running already, but on something that has moved on since: it will
         # finish with an old answer, so it and what follows it go again.
         self._go_again([nid for nid, flight in self._running.items()
-                        if nid in nodes and flight.changes
-                        != nodes[nid].changes], set(plan) | busy)
+                        if nid in nodes and (
+                            flight.node is not nodes[nid]
+                            or flight.changes != nodes[nid].changes)],
+                       set(plan) | busy)
         additions = [nid for nid in plan if nid not in busy]
         if not additions:
             return
@@ -2076,11 +2097,12 @@ class ExecutionEngine(QObject):
         """Stop now: the run ends here, whatever is still running.
 
         Unstarted nodes leave the plan. Running ones are told through the
-        token — a node that calls ctx.check_cancelled() stops at its next
-        call — and then *walked away from*, rather than waited for: a thread
-        cannot be killed, and one stuck in a database read or a single long
-        pandas call used to hold the whole run open, Stop button and all,
-        for as long as it took (AE5). Its result, when it comes, is thrown
+        token — a node stops at its next ctx.check_cancelled(), and one that
+        is not flograph's own also at the next thing it prints or reports
+        (NodeRunnable._end_if_stopped) — and then *walked away from*, rather
+        than waited for: a thread cannot be killed, and one stuck in a
+        database read or a single long pandas call used to hold the whole
+        run open, Stop button and all, for as long as it took (AE5). Its result, when it comes, is thrown
         away; the node stays dirty, so the next run computes it properly.
         """
         checking, self._checking = self._checking, None
@@ -2112,8 +2134,9 @@ class ExecutionEngine(QObject):
 
     def _abandon(self, node_id: str, inflight: "_InFlight") -> None:
         # Its outcome no longer goes to the run: not into the cache, not
-        # onto the cards. Its log lines still arrive — what a stuck node
-        # prints on its way out is worth seeing.
+        # onto the cards. Its log lines still arrive: those from before Stop,
+        # the one it ends at, and what it says while it clears up are worth
+        # seeing (see NodeRunnable._end_if_stopped).
         #
         # The worker's signals stay connected on purpose, and the
         # completion slots recognise an abandoned node's result by asking
@@ -2127,7 +2150,7 @@ class ExecutionEngine(QObject):
         # sat queued with no way to end.
         self._close_node_run(inflight, "cancelled", None)
         self._abandoned.add(node_id)
-        if node_id in self.graph.nodes:
+        if self._still_there(inflight):
             # Still running is the truth, so the light keeps saying so; the
             # message says whose run it no longer is.
             self.graph.set_status(
@@ -2640,7 +2663,7 @@ class ExecutionEngine(QObject):
             return f"not configured: {exc}"
         except NoValue:
             return "upstream result could not be read"
-        inflight = _InFlight(node_id=node_id, changes=node.changes)
+        inflight = _InFlight(node_id=node_id, changes=node.changes, node=node)
         for name, (src_node, src_port, value) in came_from.items():
             guarded = inputs[name]
             if guarded is not value:
@@ -2654,8 +2677,7 @@ class ExecutionEngine(QObject):
         signals = WorkerSignals()  # created on the GUI thread, before pool.start
         signals.finished.connect(self._on_node_finished)
         signals.failed.connect(self._on_node_failed)
-        signals.logged.connect(self.node_log)
-        signals.progressed.connect(self._on_node_progress)
+        signals.logged.connect(self._on_node_logged)
 
         self._running[node_id] = inflight
         self._started.add(node_id)
@@ -2676,6 +2698,8 @@ class ExecutionEngine(QObject):
             signals=signals,
             reading=inflight.reading,
             lost=inflight.lost,
+            reached=inflight.reached,
+            asks=node.spec.builtin and not node.forked,
         )
         start_job(self.pool, job, signals)
         return None
@@ -2691,20 +2715,37 @@ class ExecutionEngine(QObject):
 
     # ------------------------------------------- worker results (GUI thread)
 
-    def _on_node_progress(self, node_id: str, fraction: float) -> None:
-        """A ctx.progress() call, already throttled by the RunContext.
+    def _on_node_logged(self, node_id: str, said: Said) -> None:
+        lines = said.take()
+        # A step that Stop left behind may belong to a flow that has been
+        # closed since. Its words have no place among those of this one.
+        if node_id in self.graph.nodes:
+            self._tell(node_id, lines)
+
+    def _tell(self, node_id: str, lines: list[tuple[str, str]]) -> None:
+        self.node_lines.emit(node_id, lines)
+        # A window doesn't listen line by line, and is not made to wait for it.
+        # Asked by name: QMetaMethod.fromSignal never lets go of the engine.
+        if self.receivers(SIGNAL("node_log(QString,QString,QString)")):
+            for line, stream in lines:
+                self.node_log.emit(node_id, line, stream)
+
+    def _look_at_progress(self) -> None:
+        for node_id, inflight in list(self._running.items()):
+            self._show_progress(node_id, inflight)
+
+    def _show_progress(self, node_id: str, inflight: "_InFlight") -> None:
+        """The last ctx.progress() since the look before, if there was one.
 
         Onto the model for the canvas — every scene watches the graph's
         events, so a node on a page nobody is looking at costs nothing — and
         out as a signal for the status bar, which wants the run's view of it
         rather than one node's.
         """
-        # Cancel clears the floor before the pool thread notices; anything
-        # still in flight from an outgoing node is no longer worth drawing.
-        if node_id not in self._running or node_id not in self.graph.nodes:
-            return
-        self.graph.set_progress(node_id, fraction)
-        self.node_progress.emit(node_id, fraction)
+        if inflight.reached and self._still_there(inflight):
+            fraction = inflight.reached.pop()
+            self.graph.set_progress(node_id, fraction)
+            self.node_progress.emit(node_id, fraction)
 
     def _alias_source(self, node_id: str, outputs: dict,
                       handed_in: dict) -> tuple:
@@ -2768,7 +2809,7 @@ class ExecutionEngine(QObject):
         with perf.timed("engine: node finished"):
             inflight = self._retire(node_id)
             try:
-                if node_id in self.graph.nodes:
+                if self._still_there(inflight):
                     alias_of, alias_port = self._alias_source(
                         node_id, outputs,
                         inflight.handed_in if inflight is not None else {})
@@ -2926,17 +2967,17 @@ class ExecutionEngine(QObject):
     def _on_confirm_failed(self) -> None:
         while self._confirm_words:
             node_id, words = self._confirm_words.popleft()
-            self.node_log.emit(node_id, words, "stderr")
+            self._tell(node_id, [(words, "stderr")])
 
     def _on_node_failed(self, node_id: str, error: NodeError) -> None:
         if self._not_ours(node_id, error):
             return
         inflight = self._retire(node_id)
-        self._had_failure = self._had_failure or not error.cancelled
         try:
             self._close_node_run(
                 inflight, "cancelled" if error.cancelled else "failed", None)
-            if node_id in self.graph.nodes:
+            if self._still_there(inflight):
+                self._had_failure = self._had_failure or not error.cancelled
                 self._read_again(node_id, inflight)     # it may work now
                 self.graph.set_status(node_id, NodeStatus.ERROR, error.message,
                                       error)
@@ -3006,8 +3047,17 @@ class ExecutionEngine(QObject):
             return False
         return True
 
+    def _still_there(self, inflight: "_InFlight") -> bool:
+        """Whether the step that was started is still in the flow. It may have
+        been deleted, and another may stand in its place under the same id:
+        an update of a component does that. That one has not run, so neither
+        this result nor this failure is its own."""
+        return self.graph.nodes.get(inflight.node_id) is inflight.node
+
     def _retire(self, node_id: str) -> "Optional[_InFlight]":
         """Take a node off the floor, whatever it finished as."""
+        if node_id in self._running:        # its last word on how far it got
+            self._show_progress(node_id, self._running[node_id])
         inflight = self._running.pop(node_id, None)
         if not self._running:
             self._exclusive_running = False
@@ -3032,6 +3082,7 @@ class ExecutionEngine(QObject):
             del self._holding[node_id]
             self._release(node_id)
         self._pressure_timer.stop()
+        self._progress_timer.stop()
         self._confirm()
         self._close_record()
         self.run_finished.emit(not self._had_failure)

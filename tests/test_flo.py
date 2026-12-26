@@ -360,10 +360,6 @@ class TestTools:
         assert first("group by sum")["type_id"] == "flograph.transform.group_by"
         assert first("read excel")["label"] == "Read Excel"
 
-    def test_usual_nodes_exist(self, registry):
-        for type_id in set(tools_mod.USUAL_NODE.values()):
-            assert registry.maybe_get(type_id) is not None, type_id
-
 
 
 class TestQualityAids:

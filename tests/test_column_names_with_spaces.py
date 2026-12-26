@@ -107,6 +107,8 @@ class TestExpression:
         assert out["north"].tolist() == [True, False]
         assert out["gap"].tolist() == [40.0, 50.0]
         assert out["euros"].tolist() == pytest.approx([0.92, 1.84])
+        assert out["ratio"].tolist() == [0.4, -0.2]
+        assert out["label"].tolist() == ["North - small", "South - big"]
 
     def test_a_line_that_assigns_nothing_says_so(self, registry, prices):
         with pytest.raises(ValueError, match="new_column = expression"):

@@ -110,9 +110,9 @@ Extra keys, all optional:
 | `min` / `max` | `int`, `float` | Spin-box bounds. |
 | `multi` | `columns`, `page_ref` | `False` = pick one column instead of a list. A `page_ref` is one page unless it says `True`, when it becomes ticks over the pages, stored as a comma list of ids — nothing ticked means every page. |
 | `ref_kind` | `node_ref`, `page_ref` | Restrict the dropdown: to nodes with this card kind, or to pages of this kind (`"report"`, `"dashboard"`). |
-| `visible_when` | any | `{"format": ["csv", "auto"]}` — show this row only while another param holds one of those values. Presentational only: `run` still gets every param. |
+| `visible_when` | any | `{"format": ["csv", "auto"]}` — show this row only while another param holds one of those values, or with `""` while a box is empty. Presentational only: `run` still gets every param. |
 | `insert_columns` | `text` | Offer a column-name picker for a box that is *about* columns but isn't a plain list — `"inline"` inserts at the cursor, `"mapping"` treats the box as `column = value` lines, and writes a name that has a `=` in it or starts with `#` in backticks. |
-| `wizard` | `text` | Which builder sits beside the box: `"table"` for the conditional-formatting rules manager (`[[Conditional Formatting]]`), `"chart"` for the chart-rules one (`[[Chart Rules]]`). `rule_wizard: True` is the older spelling of `"table"`. |
+| `wizard` | `text` | Which builder sits beside the box: `"table"` for the conditional-formatting rules manager (`[[Conditional Formatting]]`), `"chart"` for the chart-rules one (`[[Chart Rules]]`). The Input Panel and Group By have theirs too (`"panel"`, `"results"`), which know that node's lines and no other's. `rule_wizard: True` is the older spelling of `"table"`. |
 | `hidden` | any | Not shown in the panel (edited elsewhere). |
 | `cosmetic` | any | Changing it does **not** mark the node dirty — its cached output survives. For things that only affect arrangement, like how a list of charts is laid out. |
 | `section` | any | `"Legend"` — put the row under a heading of that name in the Properties panel, which folds. Rows sharing a section gather under its first heading; rows with none stay at the top. A node that declares no sections shows a plain list. |
@@ -129,7 +129,7 @@ from a `[[Flow Variables|Variables]]` node.
 | --- | --- |
 | `ctx.params` | current param values (dict) |
 | `ctx.vars` | the flow's `${name}` variables, read-only, for a script that wants one directly |
-| `ctx.log(msg)` | write a line to the Log dock |
+| `ctx.log(msg)` | write a line to the Log dock, which keeps the last 5,000 |
 | `ctx.lost(msg)` | say that something that came in is not in the result: the step is done, but shows an amber triangle — see Numbers, dates and headings |
 | `ctx.progress(f)` | `0..1` through this node's own work — fills the ring in the node's status LED and the status-bar line. Call it as often as you like; it is throttled for you. A node that never calls it just pulses. |
 | `ctx.check_cancelled()` | raise if the user hit Cancel — call it in long loops |
@@ -137,17 +137,30 @@ from a `[[Flow Variables|Variables]]` node.
 
 `print()` is safe whoever else is printing — output is routed back to the
 node that wrote it and lands in the Log dock, with a traceback mapped to the
-line in *your* script.
+line in *your* script. When your script stops, the **Inspector** shows that
+line under the reason, and **Show in Code** opens the Code tab at it.
+
+Print as much as you like: the window stays usable, and the Log keeps the
+last 5,000 lines and says in its first one how many came before. It cuts a
+line at 2,000 characters, and shows the last state of a progress bar that
+draws itself over and over on one line. [[Running Headless|`flograph run`]]
+prints every line, whole.
 
 **What Stop does to your node.** Stop ends the run at once — it does not
-wait for your `run()` to return. A node that calls `ctx.check_cancelled()`
-stops at its next call. One that doesn't (a single long database read, one
-big pandas call) cannot be interrupted, so it is left to finish on its own
-thread: its light keeps running, the status bar names it, and whatever it
-returns is thrown away. The node stays dirty and runs properly next time,
-and it is not started again until that old call has returned — so calling
-`check_cancelled()` in a long loop is still what makes Stop *stop* the work
-rather than just stop waiting for it.
+wait for your `run()` to return. Your node ends at the next thing it says —
+a `print()`, `ctx.log`, `ctx.lost` or `ctx.progress`, and that line still
+reaches the Log — or at its next `ctx.check_cancelled()`. A `finally` runs to
+its end and may print, so that is the place to delete a lock or a half-written
+file. (Closing flograph is harder: a `finally` can then end at the next thing
+it says, so print after the work and not before.) Say nothing between two actions that belong together, such as deleting
+an old file and writing the new one: your node could end there. One long call
+(a database read, a big pandas merge) cannot be interrupted, so it is left to
+finish on its own thread: its light keeps running, the status bar names it,
+and whatever it returns is thrown away. The node stays dirty and runs properly
+next time, and it is not started again until that old call has returned — so
+in a long loop that says nothing outside a `finally`, calling
+`check_cancelled()` is still what makes Stop *stop* the work rather than just
+stop waiting for it.
 
 ## Numbers, dates and headings
 

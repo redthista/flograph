@@ -187,7 +187,7 @@ class TestTheOtherSurfaces:
             compile_run(source, "n1")(SimpleNamespace(params={}))
         except Exception as exc:      # noqa: BLE001
             error = build_node_error("n1", source, exc)
-        assert error.message == "ValueError: boom"
+        assert error.message == "boom"
 
 
 class TestRecoveringFromIt:

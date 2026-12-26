@@ -13,7 +13,7 @@ import pytest
 
 from flograph import secrets
 from flograph.core import Graph, NodeInstance, container, parse_spec
-from flograph.engine import OutputCache, cache_persistence
+from flograph.engine import OutputCache, blobs, cache_persistence
 
 KEY = "made-up-key-0123456789"
 OTHER = "somebody-elses-key-9876"
@@ -123,6 +123,88 @@ def test_one_already_in_the_file_is_not_copied_on(flow, loaded):
     assert cache.outputs_for("holds") == {"value": [KEY]}
 
 
+def test_nor_one_whose_name_in_the_file_is_damaged(flow):
+    """It can still be read, and so it is searched like the rest."""
+    graph, cache, add, path = flow
+    add("holds", {"value": [KEY]})
+    add("fine", {"value": [1]})
+    save(graph, cache, path, old=True)
+    data = bytearray(path.read_bytes())
+    for node_id in ("holds", "fine"):
+        data[data.index(container.blob_member(node_id).encode()) + 3] ^= 1
+    path.write_bytes(data)
+    cache = OutputCache()
+    cache_persistence.register_cache(graph, cache, path)
+    save(graph, cache, path)
+    assert not holds(path, KEY)
+    assert stored(graph, path) == {"fine"}
+
+
+def large(text=None):
+    """A table that is stored in pieces, with `text` in one of its cells."""
+    cells = pd.Series([f"Customer number {i}" for i in range(50_000)], dtype="str")
+    if text:
+        cells.iloc[31_234] = f"Bearer {text} it is"
+    return {"value": pd.DataFrame({"n": np.arange(50_000), "t": cells})}
+
+
+@pytest.mark.parametrize("compress", [True, False])
+def test_one_cell_of_a_large_table(flow, compress):
+    graph, cache, add, path = flow
+    add("holds", large(KEY))
+    add("fine", large())
+    save(graph, cache, path, compress=compress)
+    assert not holds(path, KEY)
+    assert stored(graph, path) == {"fine"}
+    pd.testing.assert_frame_equal(
+        cache_persistence.load_blob(path, "fine")["value"], large()["value"])
+
+
+@pytest.mark.parametrize("loaded", [True, False])
+def test_a_large_table_already_in_the_file(flow, loaded):
+    graph, cache, add, path = flow
+    add("holds", large(KEY))
+    add("fine", large())
+    save(graph, cache, path, old=True)
+    assert container.read_blob(path, "holds").startswith(blobs.MAGIC)
+    assert holds(path, KEY)
+    if not loaded:
+        cache = OutputCache()
+        cache_persistence.register_cache(graph, cache, path)
+    save(graph, cache, path, prev=path)
+    assert not holds(path, KEY)
+    assert stored(graph, path) == {"fine"}
+
+
+@pytest.mark.parametrize("bytes_there", [
+    b"FLOGBLB9" + KEY.encode(), b"\0" + KEY.encode(), b"",
+    zlib.compress(b"x" * 100)[:-6], zlib.compress(b"x") + KEY.encode()],
+    ids=["a newer form", "no form at all", "empty", "cut short", "more behind"])
+@pytest.mark.parametrize("kind", ["test.step", "flograph.ai.llm_config"])
+def test_what_cannot_be_read_is_not_taken_for_safe(flow, monkeypatch,
+                                                   bytes_there, kind):
+    graph, cache, add, path = flow
+    add("odd", {"value": 1}, type_id=kind)
+    add("fine", {"value": 2})
+    real = cache_persistence._store
+    with monkeypatch.context() as patch:
+        patch.setattr(cache_persistence, "_store", lambda outputs, fh, *how: (
+            (fh.write(bytes_there), len(bytes_there))
+            if outputs == {"value": 1} else real(outputs, fh, *how)))
+        save(graph, cache, path, old=True)
+    source = cache_persistence.open_cache_source(path)
+    try:
+        keep_out = cache_persistence.KeepOut.of(graph)
+        assert not keep_out.passes(source, "odd")
+        assert keep_out.passes(source, "fine")
+    finally:
+        source.close()
+    cache = OutputCache()
+    cache_persistence.register_cache(graph, cache, path)
+    save(graph, cache, path, prev=path)
+    assert stored(graph, path) == {"fine"}
+
+
 def test_nor_is_one_that_only_a_reroute_still_holds(flow):
     """It is in the file under the name of the step above, which has run
     again since. Its own copy is made in this save, and searched."""
@@ -205,22 +287,44 @@ def test_a_key_taken_out_of_the_env_file_may_still_work(flow, env):
     assert not holds(path, KEY)
 
 
+def test_the_word_of_a_build_that_could_not_read_it(flow):
+    """It copied a large result it can't read and said it was searched."""
+    graph, cache, add, path = flow
+    add("holds", large(KEY))
+    add("fine", large())
+    save(graph, cache, path, old=True)
+    _change_list(path, lambda nodes: [
+        meta.update(searched=list(cache_persistence.KeepOut.of(graph).names))
+        for meta in nodes.values()])
+    cache_persistence._SEARCHED_FOR.clear()
+    cache = OutputCache()
+    cache_persistence.register_cache(graph, cache, path)
+    save(graph, cache, path)
+    assert not holds(path, KEY)
+    assert stored(graph, path) == {"fine"}
+
+
+def _change_list(path, change):
+    """Pass what the file says of its results through `change`."""
+    with zipfile.ZipFile(path) as z:
+        members = {name: z.read(name) for name in z.namelist()}
+    manifest = json.loads(members["cache/manifest.json"])
+    change(manifest["nodes"])
+    members["cache/manifest.json"] = json.dumps(manifest).encode()
+    with zipfile.ZipFile(path, "w") as z:
+        for name, data in members.items():
+            z.writestr(name, data)
+
+
 @pytest.mark.parametrize("odd", [
-    {"searched": [{}]}, {"searched": [[1], None]}, {"searched": 7},
-    {"searched": True}, {"blob_id": [1]}, {"blob_id": {"a": 1}}])
+    {"looked_for": [{}]}, {"looked_for": [[1], None]}, {"looked_for": 7},
+    {"looked_for": True}, {"blob_id": [1]}, {"blob_id": {"a": 1}}])
 def test_a_list_of_results_that_says_something_odd(flow, odd):
     """A project somebody edited by hand can still be saved."""
     graph, cache, add, path = flow
     add("fine", {"value": [1]})
     save(graph, cache, path)
-    with zipfile.ZipFile(path) as z:
-        members = {name: z.read(name) for name in z.namelist()}
-    manifest = json.loads(members["cache/manifest.json"])
-    manifest["nodes"]["fine"].update(odd)
-    members["cache/manifest.json"] = json.dumps(manifest).encode()
-    with zipfile.ZipFile(path, "w") as z:
-        for name, data in members.items():
-            z.writestr(name, data)
+    _change_list(path, lambda nodes: nodes["fine"].update(odd))
     cache = OutputCache()
     cache_persistence.register_cache(graph, cache, path)
     for _ in range(2):

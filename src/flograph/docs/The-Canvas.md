@@ -30,6 +30,51 @@ a bar pixel moves about a canvas pixel. They never fence a pan in: drag, or
 scroll with the wheel, as far past the flow as you like and the bars grow to
 follow, then shrink back as you return.
 
+## Finding things
+
+**Ctrl+F** over the canvas (**Edit ▸ Find Node…**) finds a place in the flow
+by anything you remember of it. It looks on every canvas and page, in:
+
+- **names** of steps, frames and pages, and a renamed step's type too;
+- **settings** you have changed from how they came: a column, a value, a
+  formula, a path, a `${variable}`;
+- **columns**, listed at the step where they first appear;
+- **files** a step has read, with their full path;
+- **your own code**, and **notes, shapes, descriptions and reports**.
+
+Capitals don't matter, and a path is found with `/` or `\`. The line under
+the box counts what was found of each kind. Click one, such as **Settings**,
+to see only those.
+
+| To | Do |
+| --- | --- |
+| Look through the list | **Up** / **Down**, **Page Up** / **Page Down**: the canvas goes along |
+| Go to one and keep the list open | click it |
+| Copy, cut or delete the step you clicked, or paste | **Ctrl+C**, **Ctrl+X**, **Del**, **Ctrl+V**, before you type again |
+| Go to one and close the list | **Enter** |
+| Close, and go back to where you were | **Esc**. After a click it only closes |
+
+The setting that was found is marked in **Properties**, and code is marked in
+the **Code** panel if that is open. A place in a report opens the page with
+that text marked in its source.
+
+Looking through the list never changes the flow: a step in a folded frame is
+shown by the frame's box, with the step's settings in Properties. **Enter** or
+a click unfolds the frame, says so at the bottom of the window, and **Ctrl+Z**
+folds it again. In the search box **Ctrl+Z** takes back only that and what you
+cut, pasted or deleted from there, and **Ctrl+Y** does it once more.
+
+What it can't find:
+
+- **Values in tables and results**, and cells typed into a **Table** step.
+- **Columns of a step that has no result yet.** When that may be why nothing
+  was found, the list says how many steps there are like that.
+- **Settings left as they came.** A step set to use all columns doesn't name
+  them.
+- **Passwords and keys**, and what a **Text** step or a **User Form** hides as
+  you type it. They are left out, or shown as `<hidden 1>`. To see which steps
+  use one, search for its name, such as `ORDERS_TOKEN`.
+
 ## Adding and connecting nodes
 
 | Action | How |
@@ -213,7 +258,8 @@ closes just that panel; for panels sharing a spot as tabs, right-click a tab
 to float or close that panel.
 
 With nothing selected the Inspector says how the last run went; click a
-node's name in the Log to jump to that node.
+node's name in the Log to jump to that node. The Log keeps the last 5,000
+lines, and its first line says how many came before them.
 
 ## Frames
 
@@ -305,6 +351,16 @@ the node behind it — the name only decides what the box calls it — so
 nothing about how the flow runs changes, and **Run All** still runs
 everything inside.
 
+The box and what is on its canvas are **one thing** to copy and to delete.
+**Copy**, **Cut** and **Ctrl+D** take the steps along, those of a box inside
+it too, and every copy has a canvas to itself. A copied step stays switched
+off, bypassed, *only when asked* or on **Drop Output** if the first one was.
+It is never frozen or locked: it has no result yet to stand still on, and a
+copy of a locked step is there to be changed. **Delete** asks first, and
+then the steps and the tab go with the box; to keep them, turn it back into
+a frame before you delete it. If a flow holds steps on a canvas that neither
+a tab nor a box leads to, it gets a tab named *Recovered* when you open it.
+
 Ordinary frames are untouched by all this: a frame still gathers whatever
 sits inside it, still folds to a box with **Collapse frame**, and still
 gates a run.
@@ -319,6 +375,46 @@ covers is inside the frame — drawn inside it, and folded into it next time
 it folds, which one Ctrl+Z undoes. The one thing that gives way is a frame
 this one is *inside*: a parent stretches to hold a child that comes back
 bigger than the room it is in, and stays that size afterwards.
+
+## Components
+
+A part of a flow that you use again and again can be kept as a
+**component**. Right-click its frame, or its box, ▸ **Save as component…**
+and give it a name. It is then listed under **Components** in the Node
+Library, in every flow you open: drag it onto the canvas, or double-click
+it, for a copy. It holds what is in the frame, and the drawings you selected
+with it. A step selected beside the frame is not in it.
+
+A copy is made of ordinary steps. You can change any of them, and the flow
+works on a PC that does not have the component. Saving the component again
+under the same name changes none of the copies by itself. Right-click a copy
+▸ **Update from component** to bring it up to date: the component's steps
+take the place of the copy's. Wires, dashboard tiles, Froms and tabs go on
+leading to them, by the names of the steps. Where several steps have one
+name, flograph goes by what they are set to, what feeds them, where their
+results go and where they stand, and leaves a wire out rather than guess. The
+message at the end says how many wires could not be made again, and what now
+leads nowhere, such as after a step in the component got another name. It
+also names the steps that are so alike that only their places told them
+apart: look at the wires of all these before you run. One **Ctrl+Z** undoes
+it all.
+
+An update keeps what you set on the **copy's own frame**: its name, its
+colour, and whether it is switched off or runs only when asked. Everything
+else looks as it does in the component afterwards: where the steps stand, how
+their cards and ports are shown, and the frames inside that you folded or
+resized. An open copy also gets the size of the component's frame, and the
+copy goes in front of the frames round it.
+
+A copy that you changed in any other way can't be updated, since your change
+would be lost: a setting, a wire, a step's name, description or colour, a
+drawing on the canvas of its box, or a step switched off, bypassed, frozen
+or locked. The entry in its menu is then grey. Rest on it to read why.
+
+The copies still find their component when you rename it or move it to
+another group, and another component saved under the old name is never
+offered to them. Copies put in by an earlier flograph know only its name:
+rename it in this version, and they find it too.
 
 ## Wires without wires
 
@@ -344,7 +440,8 @@ its Appearance dialog. Right-click a dashed arc for **What is this?**
 | --- | --- |
 | Run all | **F5** |
 | Run selected | **F6** |
-| Cancel | **Esc** |
+| Cancel | **Esc**, when there is nothing else for it to end, such as a note you are writing |
+| Go to the next step that stopped | **F8** |
 | Run to this node | right-click a node |
 | Find the pages that show a node | right-click it ▸ **Where Is This Used?** |
 
@@ -352,6 +449,9 @@ Execution is a topological walk of the *dirty* subgraph on background
 threads. Independent branches run at the same time, up to a worker limit
 (**Settings ▸ General ▸ Nodes to run at once**, Auto by default). A node that
 cannot share the process declares `NODE["exclusive"] = True` and runs alone.
+Steps that go through a table row by row in Python take turns, with one another
+and with the window: several at once are no quicker than one after the other,
+but the window goes on answering.
 Cancellation is cooperative and stops every node in flight.
 
 **Ctrl+Z** undoes anything — every graph mutation is on the undo stack.

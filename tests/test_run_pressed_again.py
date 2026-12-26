@@ -764,6 +764,81 @@ def test_a_deleted_step_comes_back_from_undo_at_rest(flow):
     flow.settle()
 
 
+def test_a_pasted_step_comes_back_from_redo_at_rest(flow):
+    """Taken back while they ran and put there again after the run, the two
+    said "running" and "queued" until the next one."""
+    from flograph.ui.commands import AddNodeCommand
+    steps = [flow.read("file"), flow.work("last", "file")]
+    paste = [AddNodeCommand(flow.graph, node) for node in steps]
+    flow.shut("file")
+    flow.engine.run_all()
+    flow.until_running("file")
+    assert steps[1].status is NodeStatus.QUEUED
+    for command in reversed(paste):
+        command.undo()
+    flow.open("file")
+    flow.settle()
+    for command in paste:
+        command.redo()
+    assert [node.status for node in steps] == [NodeStatus.IDLE] * 2
+
+
+class TestAnotherStepInItsPlace:
+    """An update of a component puts a new step where the old one was, under
+    the same id, and the old one may still be running."""
+
+    REPORTS = READ.replace("    return int",
+                           "    ctx.progress(0.5)\n    return int")
+
+    @pytest.fixture
+    def swapped(self, flow):
+        """Has "file" read `text`, puts another "file" there while it is at
+        it, and returns that and the step below."""
+        from flograph.ui.commands import AddNodeCommand, RemoveSelectionCommand
+
+        def swap(text):
+            flow.write("old", text)
+            old = flow._add("file", self.REPORTS, "test.file",
+                            path=str(flow.folder / "old.txt"))
+            last = flow.work("last", "file")
+            flow.shut("file")
+            flow.engine.run_all()
+            flow.until_running("file")
+            RemoveSelectionCommand(flow.graph, ["file"]).redo()
+            flow.write("new", "20")
+            new = NodeInstance.create(old.spec)
+            new.id = "file"
+            new.params.update(old.params, path=str(flow.folder / "new.txt"))
+            AddNodeCommand(flow.graph, new).redo()
+            flow.graph.connect("file", "value", "last", "value")
+            return new, last
+        return swap
+
+    def at_rest(self, node):
+        return (node.status is NodeStatus.IDLE and node.dirty
+                and not node.error and not node.progress)
+
+    @pytest.mark.parametrize("text", ["1", "not a number"])
+    def test_how_the_old_one_ended_is_not_its_own(self, flow, swapped, text):
+        new, last = swapped(text)
+        flow.open("file")
+        flow.settle()
+        assert self.at_rest(new) and flow["file"] is None
+        assert self.at_rest(last) and flow["last"] is None
+        assert flow.ends == [True]
+        flow.run()
+        assert flow["last"] == 20 and not flow.out_of_date()
+
+    def test_nor_is_stop(self, flow, swapped):
+        new, last = swapped("1")
+        flow.engine.cancel()
+        assert self.at_rest(new) and self.at_rest(last)
+        flow.open("file")
+        flow.qtbot.waitUntil(lambda: not flow.engine.abandoned_nodes,
+                             timeout=15000)
+        assert self.at_rest(new) and flow["file"] is None
+
+
 # What anybody's own step does that goes by the date.
 DATED = """
 NODE = {"label": "Dated", "category": "Test", "inputs": [],

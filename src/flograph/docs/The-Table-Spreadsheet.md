@@ -138,8 +138,12 @@ or **View ▸ Unhide All**. At least one row and one column always stay in
 sight.
 
 Hidden rows and columns are saved with the table. Like rows a filter
-hides, hidden rows are left alone by Remove Duplicates, Go To Special,
-Ctrl+Enter and the Total Row.
+hides, they are left alone: copying, cutting, clearing, filling and pasting
+take only the rows and columns on show, and so do Remove Duplicates, Go To
+Special, Ctrl+Enter and the Total Row. Deleting columns or rows on either
+side of them leaves them in the table. **AutoSum** is the exception: its
+formula covers a whole range of rows, and a note says so when some of them
+are out of sight.
 
 ### Changing how a table looks re-runs nothing
 
@@ -170,9 +174,9 @@ Groups are saved with the table and grow or shrink as rows are inserted
 or deleted inside them. Folding is a way of looking, like a filter: it is
 not an edit, so it re-runs nothing and leaves nothing on the undo list,
 and a table opens with its groups unfolded. Rows folded away are treated
-like rows a filter hides — Remove Duplicates, Go To Special, Ctrl+Enter
-and the Total Row leave them out — and, like filtered rows, they still go
-down the flow.
+like rows a filter hides — copying, filling, pasting, Remove Duplicates,
+Go To Special, Ctrl+Enter and the Total Row leave them out — and, like
+filtered rows, they still go down the flow.
 
 ### Fill Series
 
@@ -252,6 +256,11 @@ bold one makes it plain); **Paste Values** and text from outside leave a
 cell's format as it was, and **Paste Special ▸ Formats only** pastes just
 the look. Like everything on this page, formats are for reading — they
 never change a value or what the Table sends on.
+
+Cells that were copied as text, such as the codes `007` or `1-2` in a result
+table or a column with Excel's *Text* format, stay text: a column of type
+*auto* that is still empty becomes one of type *text* when they are pasted
+into it, and the status line says so.
 
 ## Number formats
 
@@ -409,7 +418,9 @@ each, and a search box). A filtered column's ▾ turns blue. **Filtering only
 hides rows in the grid** — the Table still sends every row on. To filter what
 flows on, put a **Filter Rows** node after it. Sorting does reorder the table
 itself (Undo puts it back). A filter stays with its column when you move,
-insert or delete others.
+insert or delete others. What you do to a selection, such as clearing, filling
+or pasting, is done to the rows on show, and the hidden ones in between stay
+as they are.
 
 ### Sorting by several columns
 

@@ -345,6 +345,37 @@ CORRECTIONS: tuple[Correction, ...] = (
                "In a query on dates held as text, up to and including a "
                "day left out that day after midnight, where the step now "
                "stops and offers Convert Types."),
+    Correction("flograph.transform.filter_rows", "1.4", "0.1.32",
+               "In a query, a column of text beside and or or, as in "
+               "amount above 1 and approved, let a row pass whatever it "
+               "said, and a column of whole numbers went by odd and even, "
+               "where the step now stops."),
+    Correction("flograph.transform.filter_rows", "1.4", "0.1.32",
+               "In a query, a blank among true and false could make an or "
+               "fail though its other side was true, depending on which of "
+               "the two came first."),
+    Correction("flograph.transform.filter_rows", "1.4", "0.1.32",
+               "In a query, two texts in quotes were never equal, so a flow "
+               "variable compared with a text such as All let no row pass."),
+    Correction("flograph.transform.filter_rows", "1.4", "0.1.32",
+               "In a query, an amount with decimals, typed or in another "
+               "column, was seldom found in a column of exact decimals, as a "
+               "database gives it."),
+    Correction("flograph.transform.filter_rows", "1.4", "0.1.32",
+               "In a query, a second column given to a function that takes "
+               "one, such as floor or sqrt, was overwritten with its answer, "
+               "in the table that came in as well, where the step now stops."),
+    Correction("flograph.transform.filter_rows", "1.4", "0.1.32",
+               "In a query, a quote typed twice inside a text, as Excel has "
+               "it for one quote, was left out, so the name O'Neil was not "
+               "found."),
+    Correction("flograph.transform.filter_rows", "1.4", "0.1.32",
+               "In a query, a date in quotes beside today in quotes went by "
+               "the alphabet, so a flow variable with a date in it counted as "
+               "past even when it lay ahead."),
+    Correction("flograph.transform.filter_rows", "1.4", "0.1.32",
+               "In a query such as not paid or amount > 5, every row passed "
+               "where paid is a column of 1 and 0."),
     Correction("flograph.transform.apply_filters", "1.2", "0.1.32",
                "A year ticked in one table could miss the same year in "
                "another, so rows that should have been kept were dropped."),
@@ -376,6 +407,43 @@ CORRECTIONS: tuple[Correction, ...] = (
                "With dates held as text, up to and including a day left "
                "out that day after midnight, where the step now stops and "
                "offers Convert Types."),
+    Correction("flograph.transform.expression", "1.3", "0.1.32",
+               "A column of text beside and or or, as in amount above 1 and "
+               "approved, counted as true whatever it said, and a column of "
+               "whole numbers went by odd and even, where the step now "
+               "stops."),
+    Correction("flograph.transform.expression", "1.3", "0.1.32",
+               "A blank among true and false could make an or false though "
+               "its other side was true, depending on which of the two came "
+               "first, and not gave -2 and -1 for a column of 1 and 0."),
+    Correction("flograph.transform.expression", "1.3", "0.1.32",
+               "Two texts in quotes were never equal, so a flow variable "
+               "compared with a text such as All gave false in every row."),
+    Correction("flograph.transform.expression", "1.3", "0.1.32",
+               "An amount with decimals, typed or in another column, seldom "
+               "equalled the same one in a column of exact decimals, as a "
+               "database gives it."),
+    Correction("flograph.transform.expression", "1.3", "0.1.32",
+               "Text cells with nothing in them could count as blank, but "
+               "only in a column that holds no other text."),
+    Correction("flograph.transform.expression", "1.3", "0.1.32",
+               "An & between two columns gave false in every row where one of "
+               "them had nothing in it, and now joins them as text."),
+    Correction("flograph.transform.expression", "1.3", "0.1.32",
+               "A second column given to a function that takes one, such as "
+               "floor or sqrt, was overwritten with its answer, in the table "
+               "that came in as well, where the step now stops."),
+    Correction("flograph.transform.expression", "1.3", "0.1.32",
+               "A method written with inplace, such as clip, changed its "
+               "column in the table that came in as well, so that other steps "
+               "could read the changed one."),
+    Correction("flograph.transform.expression", "1.3", "0.1.32",
+               "A quote typed twice inside a text, as Excel has it for one "
+               "quote, was left out, so the name O'Neil was not found."),
+    Correction("flograph.transform.expression", "1.3", "0.1.32",
+               "A date in quotes beside today in quotes went by the alphabet, "
+               "so a flow variable with a date in it counted as past even "
+               "when it lay ahead."),
     Correction("flograph.transform.statistics", "1.1", "0.1.32",
                "Exact decimals, some date columns, and amounts and dates "
                "held as text were left out without a word."),

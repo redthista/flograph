@@ -9,9 +9,11 @@ one; the rendering, history and `[[wikilink]]` handling live in
 from __future__ import annotations
 
 import os
+import threading
 from pathlib import Path
+from typing import Callable
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtGui import QAction
 from PySide6.QtWidgets import (QDialog, QDialogButtonBox, QHBoxLayout,
     QInputDialog, QLabel, QMenu, QMessageBox, QPlainTextEdit, QSplitter,
@@ -19,9 +21,10 @@ from PySide6.QtWidgets import (QDialog, QDialogButtonBox, QHBoxLayout,
     QWidget)
 
 from flograph.core import docpages
-from flograph.core.docpages import breadcrumb, resolve_wiki_dir, sidebar
+from flograph.core.docpages import (WikiFolder, breadcrumb, folder_state,
+    resolve_wiki_dir, sidebar)
 
-from .browser import DocsBrowser
+from .browser import DocsBrowser, nothing_to_show
 
 _SLUG_ROLE = Qt.UserRole
 _SECTION_ROLE = Qt.UserRole + 1
@@ -36,9 +39,28 @@ class WikiView(QWidget):
     nav_visibility_changed = Signal(bool)
 
     def __init__(self, parent=None, *, folder: str | None = None,
+                 ask: Callable[[], WikiFolder] | None = None, page: str = "",
                  show_nav: bool = True, editable: bool = False) -> None:
+        """`ask` says where the pages are, in place of `folder`, each time it
+        is asked: for a card, whose folder can come from the flow. `page` is
+        the one to open, if the folder has it."""
         super().__init__(parent)
-        self._dir: Path = resolve_wiki_dir(folder)
+        self._ask = ask
+        self._folder = ask() if ask else WikiFolder(folder or "")
+        self._dir: Path = resolve_wiki_dir(self._folder.path)
+        self._state = folder_state(self._dir)
+        self._instead = nothing_to_show(self._folder, self._state)
+        #: the page the reader is on, or wants when the folder is there
+        self._page = page
+        #: not the reader but the view itself is turning the pages
+        self._settling = True
+        #: the answer to a look at the folder that is still going on
+        self._answer: list | None = None
+        #: asked to look while it was: that answer may be from before
+        self._look_once_more = False
+        self._answer_timer = QTimer(self)
+        self._answer_timer.setInterval(100)
+        self._answer_timer.timeout.connect(self._take_answer)
         self._editable = bool(editable)
         self._editing = False
         self._loading_editor = False
@@ -47,7 +69,8 @@ class WikiView(QWidget):
         self._slug_items: dict[str, QTreeWidgetItem] = {}
 
         self.browser = DocsBrowser(self, directory=self._dir,
-                                   allow_missing=self._can_edit())
+                                   allow_missing=self._can_edit(),
+                                   instead=self._instead, page=page)
 
         self._nav_toggle = QToolButton(text="☰", toolTip="Show / hide the nav panel")
         self._nav_toggle.setCheckable(True)
@@ -135,40 +158,94 @@ class WikiView(QWidget):
         self._update_edit_controls()
         self.set_nav_visible(show_nav)
         self._sync()
+        self._settling = False
 
     # ------------------------------------------------------------- public
 
-    def set_folder(self, folder: str | None) -> None:
-        new_dir = resolve_wiki_dir(folder)
-        if new_dir == self._dir:
+    def set_folder(self, folder: "str | WikiFolder | None") -> None:
+        if not isinstance(folder, WikiFolder):
+            folder = WikiFolder(folder or "")
+        self._show_folder(folder, folder_state(resolve_wiki_dir(folder.path)))
+
+    def look_again(self) -> None:
+        """Show what is there by now. After a Run a wired folder may be
+        another one, and a folder that was missing may be back.
+
+        The same folder is looked at on a thread of its own: a drive that is
+        switched off can take half a minute to say so, and this is asked
+        after every Run and whenever the mouse comes to the card."""
+        if self._editing:
+            return              # not under the hands of somebody writing
+        folder = self._ask() if self._ask else self._folder
+        if folder != self._folder:
+            self.set_folder(folder)
+        elif self._answer is not None:
+            self._look_once_more = True
+        elif folder.path.strip():
+            self._answer = answer = []
+            place = self._dir
+            threading.Thread(
+                target=lambda: answer.append((place, folder_state(place))),
+                daemon=True, name="flograph-wiki-look").start()
+            self._answer_timer.start()
+
+    def _take_answer(self) -> None:
+        if not self._answer:
+            return              # still looking
+        self._answer_timer.stop()
+        (place, state), self._answer = self._answer[0], None
+        if place == self._dir and not self._editing:
+            self._show_folder(self._folder, state)
+        if self._look_once_more:
+            self._look_once_more = False
+            self.look_again()
+
+    def enterEvent(self, event) -> None:
+        self.look_again()
+        super().enterEvent(event)
+
+    def _show_folder(self, folder: WikiFolder, state: str) -> None:
+        directory = resolve_wiki_dir(folder.path)
+        instead = nothing_to_show(folder, state)
+        if (directory, state, instead) == (self._dir, self._state,
+                                           self._instead):
+            self._folder = folder
             return
         if not self._confirm_leave_editor():
             return
-        self._dir = new_dir
-        self._last_emitted = None
-        self.browser.set_folder(new_dir, allow_missing=self._can_edit())
-        self._build_nav()
+        self._folder, self._dir = folder, directory
+        self._state, self._instead = state, instead
         self._missing_slug = None
         self._missing_action.hide()
-        self._update_edit_controls()
-        self._sync()
+        # Nobody turned a page here. Told that somebody did, the card would
+        # write the new folder's first page over the one it was left on.
+        self._settling = True
+        try:
+            self.browser.set_folder(directory, allow_missing=self._can_edit(),
+                                    instead=instead, page=self._page)
+            self._build_nav()
+            self._sync()
+        finally:
+            self._settling = False
 
     def show_page(self, slug: str) -> None:
         if slug and slug != self.browser.current_slug():
             if not self._confirm_leave_editor():
                 return
+            self._page = slug
             self.browser.show_page(slug)
 
     def _can_edit(self) -> bool:
-        return (self._editable and not docpages.is_bundled_docs(self._dir)
-                and self._dir.is_dir() and os.access(self._dir, os.W_OK))
+        return (self._editable and not self._instead
+                and not docpages.is_bundled_docs(self._dir)
+                and os.access(self._dir, os.W_OK))
 
     def _readonly_message(self) -> str:
-        if not self._editable:
-            return ""
+        if not self._editable or self._instead:
+            return ""       # the page itself says what is wrong
         if docpages.is_bundled_docs(self._dir):
             return "The bundled handbook is read-only"
-        if not self._dir.is_dir() or not os.access(self._dir, os.W_OK):
+        if not os.access(self._dir, os.W_OK) and self._dir.is_dir():
             return "This folder is not writable"
         return ""
 
@@ -230,6 +307,12 @@ class WikiView(QWidget):
     def _editor_changed(self) -> None:
         if not self._loading_editor:
             self._sync_edit_label()
+
+    def unsaved_page(self) -> str:
+        """The page that is being edited and not saved yet, or ""."""
+        page = self._current_page()
+        changed = self._editing and self.editor.document().isModified()
+        return page.title if changed and page else ""
 
     def _sync_edit_label(self) -> None:
         changed = self._editing and self.editor.document().isModified()
@@ -385,6 +468,7 @@ class WikiView(QWidget):
 
     def _refresh_pages(self, slug: str | None) -> None:
         self.browser.reload_catalog()
+        self._state = folder_state(self._dir)
         self._missing_slug = None
         self._missing_action.hide()
         self._build_nav()
@@ -429,7 +513,8 @@ class WikiView(QWidget):
                     item.setFont(0, font)
                 add(item, entry.children)
 
-        add(self.nav.invisibleRootItem(), sidebar(self._dir))
+        if not self._instead:
+            add(self.nav.invisibleRootItem(), sidebar(self._dir))
         self.nav.expandAll()
 
     def _nav_selected(self, item, _previous) -> None:
@@ -465,7 +550,9 @@ class WikiView(QWidget):
 
         if slug and slug != self._last_emitted:
             self._last_emitted = slug
-            self.page_changed.emit(slug)
+            if not self._settling:
+                self._page = slug
+                self.page_changed.emit(slug)
 
     def _crumb_html(self, slug: str | None) -> str:
         if not slug:

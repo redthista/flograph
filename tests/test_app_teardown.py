@@ -108,6 +108,19 @@ def test_a_step_still_running_is_seen_out(qapp):
     assert over.is_set()
 
 
+def test_steps_are_told_before_the_window_goes(qapp, monkeypatch):
+    """Taking a window apart beside steps that loop took ten seconds, and they
+    were only told to stop after it."""
+    told = []
+    real_delete = shiboken6.delete
+    monkeypatch.setattr(shiboken6, "delete", lambda obj: (
+        told.append(CancellationToken().cancelled), real_delete(obj)))
+    window, _view = _window_with_card(qapp)
+    _tear_down(window)
+    assert len(told) == 2 and all(told)
+    assert not CancellationToken().cancelled
+
+
 @pytest.mark.parametrize("says", [
     "ctx.log('a')", "print('a')", "ctx.progress(n % 2)",
     "ctx.check_cancelled()"])

@@ -7,12 +7,10 @@ from typing import Any, Callable, Mapping, Optional
 
 from flograph.core.losses import Lost
 
-# ctx.progress() is called from inside a node's own loop, so the node that
-# most wants it is also the one most able to drown the GUI: the callback ends
-# in a queued cross-thread signal, and one emit per row of a 200k-row frame
-# would bury the event loop and take cancellation down with it. Throttling
-# here rather than at the far end keeps it in one place and out of the reach
-# of node authors, who cannot then get it wrong.
+# ctx.progress() is called from inside a node's own loop, once a row or more.
+# What is too small a step to show is left out here. That alone does not hold
+# back a loop inside a loop, whose count starts over all the time: how often
+# the window is told is for the window to say (ExecutionEngine._look_at_progress).
 PROGRESS_MIN_STEP = 0.01    # a percentage point — finer than any LED can show
 PROGRESS_MIN_INTERVAL = 0.25  # seconds; lets a slow drip still tick
 

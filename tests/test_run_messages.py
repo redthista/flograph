@@ -155,12 +155,15 @@ def test_a_source_that_failed_was_not_read_again(qtbot, opened):
     path.write_bytes(b"")
     _run(qtbot, win)
     assert win.status_message() == (
-        "Run finished with errors · Read CSV could not be read, so the last "
-        "results were kept")
+        "Run finished with errors: 1 step stopped, 1 more waits for it · Read "
+        "CSV could not be read, so the last results were kept · F8 goes "
+        "through what stopped")
     # with nothing kept there is nothing to say about it
     win.graph.set_param(read.id, "sep", ";")
     _run(qtbot, win)
-    assert win.status_message() == "Run finished with errors"
+    assert win.status_message() == (
+        "Run finished with errors: 1 step stopped, 1 more waits for it · F8 "
+        "goes through what stopped")
 
 
 def test_what_was_left_out_is_counted(qtbot, opened):

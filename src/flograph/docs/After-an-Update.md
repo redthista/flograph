@@ -128,6 +128,7 @@ now. These figures can change:
 | Dates such as `03/04/2026` held as text | One step read them day first and another month first, or sorted them by their first figures. |
 | Blanks in a key | Join and the lookups matched a blank with a blank, which could add rows. |
 | Times, months or percentages held as text | Filters and conditions compared them by the alphabet, so `9:30` came after `10:00`. |
+| Text beside `and` or `or` in a formula, such as `amount > 1 and approved` | Every text counted as true, also *No*. The step now stops and says what to write. |
 | CSV files with one value more in each row than there are headings | Every value stood under the heading to its left. |
 
 Tables can change shape too. Pivot and the matrix of Show Table no longer have

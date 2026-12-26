@@ -24,7 +24,7 @@ from __future__ import annotations
 from typing import Optional
 
 from PySide6.QtCore import Qt, Signal
-from PySide6.QtGui import QUndoStack
+from PySide6.QtGui import QKeySequence, QUndoStack
 from PySide6.QtWidgets import QDialog, QTabWidget, QVBoxLayout
 
 from flograph.core import Graph, NodeRegistry
@@ -67,7 +67,6 @@ class NodeWindow(QDialog):
 
         graph.events.label_changed.connect(self._on_label_changed)
         graph.events.node_removed.connect(self._on_node_removed)
-        self.destroyed.connect(self._disconnect)
 
         self._retitle()
         self.resize(460, 560)
@@ -106,20 +105,27 @@ class NodeWindow(QDialog):
         import shiboken6
         return shiboken6.isValid(self)
 
-    def _disconnect(self, *_args) -> None:
-        for event, slot in (
-            (self._graph.events.label_changed, self._on_label_changed),
-            (self._graph.events.node_removed, self._on_node_removed),
-        ):
-            try:
-                event.disconnect(slot)
-            except (RuntimeError, TypeError):
-                pass
+    def _disconnect(self) -> None:
+        """An event holds on to whoever listens. The panels in here stayed in
+        memory and were told of every change to their node, long after Qt had
+        deleted them."""
+        for event in vars(self._graph.events).values():
+            for listener in (self, self.params_panel, self.editor_panel):
+                event.forget(listener)
+
+    def keyPressEvent(self, event) -> None:
+        # Qt ends a dialog on Esc without a closeEvent, so the window was
+        # gone and still in MainWindow's registry.
+        if event.matches(QKeySequence.Cancel):
+            self.close()
+        else:
+            super().keyPressEvent(event)
 
     def closeEvent(self, event) -> None:
-        # Unsaved code is the editor's business and stays unsaved; the
+        # Unapplied code is MainWindow's business, which hears `closed`; the
         # parameter debounce is not, and would otherwise be dropped on the
         # floor by a window closed a tenth of a second after a keystroke.
         self.params_panel.flush_pending()
+        self._disconnect()
         self.closed.emit(self._node_id)
         super().closeEvent(event)

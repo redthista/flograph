@@ -5,7 +5,7 @@ from numbers import Number
 from typing import Optional
 
 from PySide6.QtCore import (
-    QEvent, QObject, QPointF, QRect, QRectF, Qt, QTimer, QVariantAnimation,
+    QEvent, QObject, QPointF, QRect, QRectF, Qt, QTimer,
 )
 from PySide6.QtGui import (
     QAbstractTextDocumentLayout, QBrush, QColor, QDesktopServices, QFont,
@@ -30,11 +30,12 @@ from flograph.core.table_format import contrast_ratio
 from .. import theme
 from ..proxy_cache import cache_proxy
 from ..data_table import DataTableView
-from ..slicer_list import SlicerPanel
+from ..slicer_list import RUN_PROMPT as RUN_SLICER, SlicerPanel
 from ..web_links import WEB_LINK_SCHEMES, open_web_link
 from . import marks
 from .grid import EDGE_MARGIN, grid_step, snap, snap_point, snapping_active
 from .popup_lift import stacked_z
+from .running_lights import breathe
 from .stacking import NODE_Z, z_for
 from flograph.ui import theme as _theme  # noqa: E402
 
@@ -45,6 +46,8 @@ NODE_RADIUS = 7.0         # corner radius of a node's body; 0 is square
 PAD_BOTTOM = 8.0
 LED_RADIUS = 5.0
 LOST_SHOWN = 4            # lines of what a result leaves out, in a tooltip
+RUN_FIGURE = "Run the graph to see a figure here."
+RUN_TABLE = "Run the graph to see a table here."
 
 # Compact ("square") plain nodes — Settings > Canvas > Compact nodes, on by
 # default. A node with no card kind is only ever a set of connections, so it
@@ -727,7 +730,9 @@ def paint_status_led(painter: QPainter, cx: float, cy: float, *,
     where the header colour would read as a coloured pip rather than a hole.
 
     `lost` is a step that said its result leaves something out: once done,
-    its light is a triangle (paint_lost_mark).
+    its light is a triangle (paint_lost_mark). One that stopped has a cross on
+    its light, and a slightly bigger one: to many eyes red and green are
+    alike.
     """
     led_color = QColor(theme.status_color(status))
     running = status == NodeStatus.RUNNING
@@ -746,6 +751,10 @@ def paint_status_led(painter: QPainter, cx: float, cy: float, *,
         paint_lost_mark(painter, cx, cy, hollow=stale, rim=rim,
                         behind=behind, radius=radius)
         return
+    stopped = status == NodeStatus.ERROR
+    arm, stroke = 0.52 * radius, 0.42 * radius
+    if stopped:
+        radius *= 1.2
     painter.setPen(QPen(rim, 1))
     painter.setBrush(QBrush(led_color))
     led_rect = QRectF(cx - radius, cy - radius, 2 * radius, 2 * radius)
@@ -773,6 +782,12 @@ def paint_status_led(painter: QPainter, cx: float, cy: float, *,
         painter.setPen(QPen(theme.NODE_BORDER, 1))
         painter.setBrush(Qt.NoBrush)
     painter.drawRoundedRect(led_rect, corner, corner)
+    if stopped:
+        painter.setPen(QPen(theme.CANVAS_BG, stroke, Qt.SolidLine,
+                            Qt.RoundCap))
+        for up in (arm, -arm):
+            painter.drawLine(QPointF(cx - arm, cy - up),
+                             QPointF(cx + arm, cy + up))
     if stale and status == NodeStatus.DONE:
         # stale: hollow out the green LED
         hole = radius * 0.4
@@ -823,6 +838,19 @@ class CardTextEditor(QPlainTextEdit):
         # anything to check it — Qt would catch up on the next turn of the
         # event loop, which is one frame of a card opening unmarked
         self._speller.rehighlight()
+
+    def take_in(self) -> None:
+        """Keep what is typed so far, and go on typing."""
+        self._item._keep_note_text(self.toPlainText())
+
+    def event(self, event) -> bool:
+        # Esc ends the writing. In a run it is the window's Stop as well,
+        # which would get it first.
+        if (event.type() == QEvent.ShortcutOverride
+                and event.key() == Qt.Key_Escape):
+            event.accept()
+            return True
+        return super().event(event)
 
     def _learn(self, word: str) -> None:
         from ..editor.spell_check import learn_word
@@ -1352,8 +1380,6 @@ class NodeItem(QGraphicsObject):
         # them. A pin that carries no value belongs in none of that.
         self.flow_ports: dict[str, PortItem] = {}
         self._group_starts: dict | None = None  # group-drag snapshot
-        self._pulse = 0.0
-        self._pulse_anim: Optional[QVariantAnimation] = None
         self.rebuild_ports()
         if self.table:
             self._build_table_widget()
@@ -1815,16 +1841,20 @@ class NodeItem(QGraphicsObject):
             self._closing_note_edit = False
         if self._report_proxy is not None:
             self._report_proxy.show()
-        scene = self.scene()
-        if commit and scene is not None \
-                and text != self.node.params.get("text", ""):
-            from ..commands import SetParamCommand
-            scene.undo_stack.push(SetParamCommand(
-                scene.graph, self.node.id, "text", text))
-        elif self.report_card:
+        if not (commit and self._keep_note_text(text)) and self.report_card:
             # cancelled, or nothing changed: no param event is coming, so
             # put the rendered view back ourselves
             self.refresh_report()
+
+    def _keep_note_text(self, text: str) -> bool:
+        """Put this text in the flow. False if it is there already."""
+        scene = self.scene()
+        if scene is None or text == self.node.params.get("text", ""):
+            return False
+        from ..commands import SetParamCommand
+        scene.undo_stack.push(SetParamCommand(
+            scene.graph, self.node.id, "text", text))
+        return True
 
     def eventFilter(self, obj, event) -> bool:
         if self._report_view is not None and obj in (
@@ -2050,6 +2080,7 @@ class NodeItem(QGraphicsObject):
         proxy = self._table_proxy
         if proxy is not None:
             proxy.setEnabled(False)   # no concurrent card edits underneath
+        dialog = None
         try:
             from ..spreadsheet.menus import real_window
             dialog = SheetEditorDialog(
@@ -2064,6 +2095,10 @@ class NodeItem(QGraphicsObject):
             if dialog.exec():
                 self._commit_table_data(dialog.sheet_dict())
         finally:
+            if dialog is not None:
+                # its parent is the main window, which would keep it and its
+                # copy of the table until flograph closes (issue #155)
+                dialog.deleteLater()
             if proxy is not None:
                 proxy.setEnabled(True)
             self._sync_table_widget()
@@ -2153,8 +2188,9 @@ class NodeItem(QGraphicsObject):
         layout.setContentsMargins(2, 2, 2, 2)
         layout.setSpacing(0)
 
-        placeholder = QLabel("Run the graph to see a figure here.")
+        placeholder = QLabel(self._why_empty(RUN_FIGURE))
         placeholder.setAlignment(Qt.AlignCenter)
+        placeholder.setWordWrap(True)
         _theme.set_qss(placeholder, "color: #6b7280;")
         layout.addWidget(placeholder, 1)
         self._figure_placeholder = placeholder
@@ -2210,6 +2246,7 @@ class NodeItem(QGraphicsObject):
         from flograph.core import bridge as core_bridge
         widget.set_interactive(core_bridge.is_interactive(self.node.spec))
         widget.param_written.connect(self._on_view_param_written)
+        widget.set_prompt(self._why_empty(widget.prompt))
         self._plotly_widget = widget
         self._figure_placeholder = widget.placeholder
 
@@ -2378,41 +2415,19 @@ class NodeItem(QGraphicsObject):
         if self._wiki_proxy is not None:
             self._scale_proxy_into(self._wiki_proxy, self._wiki_proxy_rect())
 
-    def _wiki_folder(self) -> str:
-        """The folder the card shows: a wired string beats the param, blank
-        falls through to the bundled handbook (resolve_wiki_dir handles that)."""
-        wired = self._wired_input_value("folder")
-        if isinstance(wired, str) and wired.strip():
-            return wired
-        return str(self.node.params.get("folder", "") or "")
-
-    def _wired_input_value(self, port: str):
-        """The cached output feeding one of this node's input ports, or None
-        if the port is unconnected or its source has no result yet. Mirrors
-        report/render.by_wired_input's cache guard."""
+    def _wiki_folder(self):
+        from flograph.engine.introspect import wiki_folder
         scene = self.scene()
-        graph = getattr(scene, "graph", None)
-        cache = getattr(scene, "output_cache", None)
-        if graph is None or cache is None:
-            return None
-        for conn in graph.connections.values():
-            if conn.dst_node != self.node.id or conn.dst_port != port:
-                continue
-            entry = cache.get(conn.src_node)
-            if entry is None or conn.src_port not in entry.ports():
-                return None
-            return cache.outputs_for(conn.src_node).get(conn.src_port)
-        return None
+        return wiki_folder(getattr(scene, "graph", None),
+                           getattr(scene, "output_cache", None), self.node)
 
     def _build_wiki_widget(self) -> None:
         from ..wiki import WikiView
-        view = WikiView(folder=self._wiki_folder(),
+        view = WikiView(ask=self._wiki_folder,
+                        page=str(self.node.params.get("page", "") or ""),
                         show_nav=bool(self.node.params.get("show_nav", True)),
                         editable=True)
         self._wiki_view = view
-        page = str(self.node.params.get("page", "") or "")
-        if page:
-            view.show_page(page)
         # a navigation is a cosmetic param edit — undoable, no re-run, and the
         # dashboard tile of the same node follows through the same param
         view.page_changed.connect(self._wiki_page_changed)
@@ -2424,14 +2439,18 @@ class NodeItem(QGraphicsObject):
         self._layout_wiki_proxy()
 
     def refresh_wiki(self, name: str | None = None) -> None:
+        """A setting has changed; or, with no `name`, a Run is over or a wire
+        came or went."""
         view = self._wiki_view
         if view is None:
             return
-        if name in (None, "folder"):
+        if name is None:
+            view.look_again()
+        if name == "folder":
             view.set_folder(self._wiki_folder())
-        if name in (None, "show_nav"):
+        if name == "show_nav":
             view.set_nav_visible(bool(self.node.params.get("show_nav", True)))
-        if name in (None, "page"):
+        if name == "page":
             page = str(self.node.params.get("page", "") or "")
             if page:
                 view.show_page(page)
@@ -2473,8 +2492,9 @@ class NodeItem(QGraphicsObject):
         layout.setContentsMargins(2, 2, 2, 2)
         layout.setSpacing(0)
 
-        placeholder = QLabel("Run the graph to see a table here.")
+        placeholder = QLabel(self._why_empty(RUN_TABLE))
         placeholder.setAlignment(Qt.AlignCenter)
+        placeholder.setWordWrap(True)
         _theme.set_qss(placeholder, "color: #6b7280;")
         layout.addWidget(placeholder, 1)
         self._table_viewer_placeholder = placeholder
@@ -2532,6 +2552,17 @@ class NodeItem(QGraphicsObject):
             # was re-fed every run was pinning every previous frame it had
             # ever shown until the card itself was destroyed.
             previous.deleteLater()
+
+    def offers_copy_table(self) -> bool:
+        view = self._table_viewer_view
+        return view is not None and self.node.canvas_preview_enabled and (
+            view.model() is not None or bool(self.deferred_refreshes))
+
+    def copy_table(self) -> None:
+        """The whole table onto the clipboard. A card too small to read puts
+        off showing a new result, so that comes first."""
+        self.scene()._catch_up(self)
+        self._table_viewer_view.copy_all()
 
     def _sync_table_picks(self) -> None:
         """On click and Selected, from the params onto the table — after a
@@ -2623,17 +2654,17 @@ class NodeItem(QGraphicsObject):
             self._mark_image = None
 
     def teardown(self) -> None:
-        """Destroy the card's heavy widgets when the node is removed.
+        """Stop what is still playing, and let go of what the card displays,
+        when the node is removed.
 
-        Removing a node drops the item out of the scene, but the item itself
-        is kept alive by its own reference cycles (a PortItem points back at
-        its parent NodeItem, the proxies point at their widgets), so the
-        memory a card was displaying would stay resident until the app
-        closed — webviews keep their renderer process, table models keep the
-        frame, figure canvases keep the chart. The widgets are QObjects, so
-        deleteLater is deterministic: this frees the memory even if the
-        item's Python wrapper is never collected."""
+        The scene destroys the item and every widget on it soon after. The
+        item's Python side can live on for as long as something points at
+        it, so what is big is dropped here: the webview's renderer process,
+        the table model's frame, the figure canvas's chart."""
         self.dispose_mark_image()
+        if self._image is not None:
+            self._image.set_playing(False)
+        self._stop_report_animations()
         if self.plotly_card and self._plotly_widget is not None:
             # set_content(None) destroys the webview, releasing the renderer
             self._plotly_widget.set_content(None)
@@ -3785,6 +3816,33 @@ class NodeItem(QGraphicsObject):
             self.node.status in (NodeStatus.QUEUED, NodeStatus.RUNNING)
             or self.node.id in requested)
 
+    def _stopped_above(self) -> str:
+        """Which step keeps this one from having a result, where one stopped,
+        and why: “Sales” stopped. "" for none."""
+        return getattr(self.scene(), "stopped_above", {}).get(self.node.id, "")
+
+    def _why_empty(self, ask: str) -> str:
+        """What a card says in the place of a result: `ask`, for a run, or
+        which step stopped, where the flow has just been run in vain."""
+        said = self._stopped_above()
+        return f"{said}, so there is nothing to show here." if said else ask
+
+    def refresh_reason(self) -> None:
+        """Another step stopped, or no longer does: say so on the card, where
+        it has nothing to show, and in the tooltip."""
+        if self._plotly_widget is not None:
+            from ..inspector.plotly_view import RUN_PROMPT
+            self._plotly_widget.set_prompt(self._why_empty(RUN_PROMPT))
+        elif self._figure_placeholder is not None:
+            self._figure_placeholder.setText(self._why_empty(RUN_FIGURE))
+        if self._table_viewer_placeholder is not None:
+            self._table_viewer_placeholder.setText(self._why_empty(RUN_TABLE))
+        if self._slicer_panel is not None:
+            self._slicer_panel.set_prompt(self._why_empty(RUN_SLICER))
+        if self.kpi_card:           # painted, see _paint_kpi
+            self.update()
+        self._refresh_tooltip()
+
     def set_updating(self, updating: bool) -> None:
         """Fade this card's *output* preview while it is being recomputed.
 
@@ -4215,10 +4273,15 @@ class NodeItem(QGraphicsObject):
     def _paint_status_led(self, painter: QPainter, cx: float, cy: float,
                           behind: QColor) -> None:
         """This node's status light, centred on (cx, cy)."""
+        pulse = 0.0
+        if self.node.status == NodeStatus.RUNNING and not self.node.progress:
+            reach = LED_RADIUS + 2      # and its rim
+            pulse = breathe(self, QRectF(cx - reach, cy - reach,
+                                         2 * reach, 2 * reach))
         paint_status_led(painter, cx, cy,
                          status=self.node.status,
                          progress=self.node.progress,
-                         pulse=self._pulse,
+                         pulse=pulse,
                          stale=self.node.dirty,
                          behind=behind,
                          lost=bool(self.node.lost))
@@ -4424,7 +4487,8 @@ class NodeItem(QGraphicsObject):
             font.setPointSizeF(8.5)
             painter.setFont(font)
             painter.drawText(avail, Qt.AlignCenter | Qt.TextWordWrap,
-                             "Run the graph to compute the value.")
+                             self._why_empty("Run the graph to compute the "
+                                             "value."))
             return
 
         text = self._kpi_text()
@@ -4726,10 +4790,13 @@ class NodeItem(QGraphicsObject):
         # while anything is dragged.
         if change not in _HANDLED_ITEM_CHANGES:
             return super().itemChange(change, value)
-        if change == QGraphicsItem.ItemPositionChange and self.node.locked:
+        if change == QGraphicsItem.ItemPositionChange and self.node.locked \
+                and (value.x(), value.y()) != tuple(self.node.pos):
             # Refused here rather than by clearing ItemIsMovable: a group
             # drag moves items the mouse never touched, and a button node
-            # sets that flag itself when it enters edit mode.
+            # sets that flag itself when it enters edit mode. Where the flow
+            # says it stands it does go, when it is drawn or moved by undo:
+            # a frame that is switched off holds what is drawn inside it.
             return self.pos()
         if change == QGraphicsItem.ItemPositionChange and self._dragging \
                 and snapping_active(self.scene()):
@@ -4753,6 +4820,8 @@ class NodeItem(QGraphicsObject):
         if change == QGraphicsItem.ItemSceneHasChanged \
                 and value is not None and self._table_widget is not None:
             self._table_widget.actions.refresh()
+        if change == QGraphicsItem.ItemSceneHasChanged and value is not None:
+            self.refresh_wiki()     # only the scene knows what is wired in
         if change == QGraphicsItem.ItemSelectedHasChanged \
                 and self._button_edit and not value:
             # Clicking the canvas or another node drops the selection, which
@@ -4986,7 +5055,7 @@ class NodeItem(QGraphicsObject):
                 # link should edit the card, not also launch the browser.
                 # _open_note_link bails if the editor opened in between.
                 QTimer.singleShot(
-                    QApplication.doubleClickInterval(),
+                    QApplication.doubleClickInterval(), self,
                     lambda h=href: self._open_note_link(h))
             event.accept()
             return
@@ -5034,10 +5103,6 @@ class NodeItem(QGraphicsObject):
     # -------------------------------------------------------------- updates
 
     def on_status_changed(self) -> None:
-        if self.node.status == NodeStatus.RUNNING and not self.node.progress:
-            self._start_pulse()
-        else:
-            self._stop_pulse()
         self.refresh_updating()
         self._refresh_tooltip()
         self.update()
@@ -5047,15 +5112,6 @@ class NodeItem(QGraphicsObject):
         self.update()
 
     def on_progress_changed(self) -> None:
-        """The pulse and the ring are alternatives, not layers: a node that
-        has started reporting a fraction has no use for an animation running
-        at frame rate behind it, and one that drops back to none should not
-        be left sitting on a dead LED."""
-        if self.node.status == NodeStatus.RUNNING:
-            if self.node.progress:
-                self._stop_pulse()
-            else:
-                self._start_pulse()
         self.update()
 
     def _refresh_tooltip(self) -> None:
@@ -5102,6 +5158,10 @@ class NodeItem(QGraphicsObject):
             self.setToolTip("Manual — Run All walks past this one. Run it "
                             "from the right-click menu, or from an Action "
                             "Button that names it.")
+        elif self.node.dirty and self._stopped_above():
+            said = "Out of date" if self.node.status == NodeStatus.DONE \
+                else "Not run"
+            self.setToolTip(f"{said}: {self._stopped_above()}")
         elif self.node.drop_output:
             if self.node.released:
                 head = ("Ran, output dropped — it finished fine (green "
@@ -5144,28 +5204,3 @@ class NodeItem(QGraphicsObject):
             if tip and not tip.startswith("<"):
                 tip = "".join(map(wrapped_tooltip, tip.split("\n")))
             self.setToolTip(tip + "".join(map(wrapped_tooltip, said)))
-
-    def _start_pulse(self) -> None:
-        if self._pulse_anim is not None:
-            return
-        anim = QVariantAnimation(self)
-        anim.setStartValue(0.0)
-        anim.setEndValue(1.0)
-        anim.setDuration(700)
-        anim.setLoopCount(-1)
-
-        def apply(value: float) -> None:
-            # ping-pong
-            self._pulse = value * 2 if value <= 0.5 else (1 - value) * 2
-            self.update()
-
-        anim.valueChanged.connect(apply)
-        anim.start()
-        self._pulse_anim = anim
-
-    def _stop_pulse(self) -> None:
-        if self._pulse_anim is not None:
-            self._pulse_anim.stop()
-            self._pulse_anim.deleteLater()
-            self._pulse_anim = None
-        self._pulse = 0.0

@@ -25,6 +25,12 @@ class Event:
         with contextlib.suppress(ValueError):
             self._subscribers.remove(callback)
 
+    def forget(self, owner: object) -> None:
+        """Disconnect every method of `owner`: for a view that goes away."""
+        self._subscribers = [callback for callback in self._subscribers
+                             if getattr(callback, "__self__", None)
+                             is not owner]
+
     def emit(self, *args: Any, **kwargs: Any) -> None:
         """Tell every subscriber, whatever any one of them does about it.
 

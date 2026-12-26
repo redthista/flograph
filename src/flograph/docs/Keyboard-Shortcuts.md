@@ -2,7 +2,9 @@
 
 These are the defaults. Every menu action is rebindable under **Settings ▸
 Keyboard Shortcuts**; the **reveal ports** key (default **Q**) is set on the
-same page.
+same page. A key you chose always wins: a command that would have it by
+default, such as one that is new in a release, has none until you give it one
+there.
 
 ## File
 
@@ -25,12 +27,18 @@ same page.
 | Delete | **Del** |
 | Rename node | **F2** |
 | Bypass selected nodes (or put them back) | **Ctrl+B** (over the canvas) |
-| Find node | **Ctrl+F** (over the canvas) |
+| Find a node, setting, column or file | **Ctrl+F** (over the canvas) |
 | Search properties | **Ctrl+F** (in the Properties panel) |
 | Add frame around selection | **Ctrl+G** |
 
-Undo, cut, copy and paste are focus-aware — inside the code editor they act
-on the text, not the graph.
+These go to whatever has the keyboard. In the code editor they act on the
+text. In a table — on a card, a dashboard, in the Inspector — **Ctrl+A**
+selects its cells and **Ctrl+C** copies them, never a step; it shows a result,
+so there is nothing to cut or paste, except in a Table step, whose cells you can
+edit. In a box in Properties, **Ctrl+Z** goes on to the flow once there is
+nothing of the box's own left to undo, unless that would cost what **Ctrl+Y**
+can still bring back in the box. On the canvas they act on the selected
+steps, and on a dashboard or report page the steps behind it are left alone.
 
 ## Run
 
@@ -38,7 +46,8 @@ on the text, not the graph.
 | --- | --- |
 | Run all | **F5** |
 | Run selected | **F6** |
-| Cancel | **Esc** |
+| Cancel | **Esc**, when there is nothing else for it to end, such as a note you are writing |
+| Go to the next step that stopped | **F8** |
 
 ## Canvas
 

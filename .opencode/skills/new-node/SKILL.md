@@ -41,13 +41,17 @@ def run(ctx, table):        # inputs arrive as kwargs named after input ports
     return {"result": table * ctx.params["factor"]}
 ```
 
-3. **Add a headless test** in `tests/test_stdlib_nodes.py`, using the
+3. **Say what people call it**: a line in `src/flograph/core/node_words.py`
+   with the everyday words the library search should find it by. Each has to
+   be true of the node. `tests/test_find_node.py` fails without one.
+
+4. **Add a headless test** in `tests/test_stdlib_nodes.py`, using the
    existing `run_node(registry, type_id, params, **inputs)` helper. Cover the
    happy path AND at least one error path (bad param, missing column, …).
 
-4. **Verify:**
+5. **Verify:**
    ```bash
-   QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest tests/test_stdlib_nodes.py tests/test_registry.py -q
+   QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest tests/test_stdlib_nodes.py tests/test_registry.py tests/test_find_node.py -q
    ```
    `test_registry.py` will catch contract violations at load time (all
    builtins are parsed by the discovery test). For a visual check, launch the

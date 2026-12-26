@@ -7,12 +7,13 @@ from typing import Callable, Optional
 from PySide6.QtCore import QMimeData, QPoint, QSize, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QIcon, QKeyEvent
 from PySide6.QtWidgets import (
-    QApplication, QFrame, QHBoxLayout, QLineEdit, QListWidget,
-    QListWidgetItem, QMenu, QToolButton, QTreeWidget, QTreeWidgetItem,
-    QVBoxLayout, QWidget,
+    QApplication, QFrame, QHBoxLayout, QLabel, QLineEdit, QListWidget,
+    QListWidgetItem, QMenu, QSizePolicy, QToolButton, QTreeWidget,
+    QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 
 from flograph.core import NodeRegistry, NodeSpec
+from flograph.core.find_node import NEAR, Match
 from flograph.core.wire_fit import EXACT, LOOSE
 from flograph.ui import theme
 from flograph.ui.canvas import marks
@@ -34,6 +35,8 @@ FRAME_ID_ROLE = Qt.UserRole + 2
 #: Rows in the popup that are not nodes at all — "Frame", "Paste" — carry
 #: their key here instead of a type_id. See NodePalettePopup.popup_at.
 EXTRA_ROLE = Qt.UserRole + 3
+#: A library row's own text, without the word a search found it by.
+LABEL_ROLE = Qt.UserRole + 4
 
 # The mark beside each library row: the same glyph the node will wear on the
 # canvas, so a node is recognised in the list by the shape you will then look
@@ -96,8 +99,50 @@ _TREE_QSS = """
 """
 
 
+class SearchNote(QLabel):
+    """The line under a search box: that nothing matched, and what the list
+    shows instead. Gone while there is nothing to say.
+
+    Not a row of the list, so that Up, Down and Enter have nothing to step
+    over.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.setTextFormat(Qt.PlainText)    # what was typed, as it was typed
+        self.setWordWrap(True)
+        # A long word in it is cut off. It must not make the dock wider.
+        self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.setContentsMargins(4, 3, 4, 3)
+        theme.set_qss(self, "color: palette(mid);")
+        self.hide()
+
+    def say(self, text: str) -> None:
+        self.setText(text)
+        self.setVisible(bool(text))
+
+
+def _quoted(query: str) -> str:
+    return f"“{query if len(query) <= 40 else query[:39] + '…'}”"
+
+
+def _nearest_note(query: str) -> str:
+    return f"Nothing matches {_quoted(query)}. The nearest:"
+
+
+def _nothing_note(query: str) -> str:
+    return (f"Nothing matches {_quoted(query)}. Try a word for what it does, "
+            "such as “sort” or “chart”.")
+
+
+def _wrong_wire_note(matches: list[Match]) -> str:
+    first, more = matches[0].spec.label, len(matches) - 1
+    who = f"{first} and {more} more match" if more else f"{first} matches"
+    return f"{who}, but can't take this wire."
+
+
 class NodePalettePopup(QFrame):
-    """Blueprint-style Tab popup: fuzzy search, Enter to place.
+    """Blueprint-style Tab popup: type what it does, Enter to place.
 
     Opened three ways, and the differences are all in what it is given:
     Tab offers the whole library, dropping a wire offers only the nodes
@@ -125,8 +170,10 @@ class NodePalettePopup(QFrame):
         layout.setContentsMargins(4, 4, 4, 4)
         self._search = QLineEdit()
         self._search.setPlaceholderText("Search nodes…")
+        self._note = SearchNote()
         self._list = QListWidget()
         layout.addWidget(self._search)
+        layout.addWidget(self._note)
         layout.addWidget(self._list, 1)
 
         self._search.textChanged.connect(self._refresh)
@@ -147,7 +194,8 @@ class NodePalettePopup(QFrame):
         `rank` gives each node a tier — `core.wire_fit`'s SUGGESTED, EXACT
         or LOOSE — or None to leave it out. With nothing typed the list is
         in tier order, favourites first within each; once there is a query
-        it is in match order, because then you know what you are after.
+        it is in match order, because then you know what you are after, and
+        favourites lead only among equally good matches.
         LOOSE rows are drawn dimmer either way."""
         self._rank = rank
         self._extras = list(extras)
@@ -158,39 +206,58 @@ class NodePalettePopup(QFrame):
         self._search.setFocus()
 
     def _refresh(self, query: str) -> None:
+        query = query.strip()
         self._list.clear()
         for label, key in self._extras:
-            if query and query.lower() not in label.lower():
+            if query.lower() not in label.lower():
                 continue
             # the same shape as a node row, so the list reads as one list
             item = QListWidgetItem(f"{label}    (canvas)")
             item.setData(EXTRA_ROLE, key)
             self._list.addItem(item)
         first_node = self._list.count()
-        favorites = self._favorites
-        specs = self._registry.search(query)
-        favs = [s for s in specs if favorites.contains(s.type_id)]
-        rest = [s for s in specs if not favorites.contains(s.type_id)]
+        matches = self._registry.find(query)
+        guessed = bool(matches) and matches[0].how >= NEAR
+        if guessed and first_node:      # it is Frame: no need to guess
+            matches, guessed = [], False
         rows = []
-        for spec in favs + rest:
-            tier = self._rank(spec) if self._rank is not None else EXACT
+        for match in matches:
+            tier = self._rank(match.spec) if self._rank is not None else EXACT
             if tier is not None:
-                rows.append((tier, spec))
+                rows.append((tier, match))
+
+        def favorite(match: Match) -> bool:
+            return self._favorites.contains(match.spec.type_id)
+        # stable sorts, so what they don't decide stays in match order
         if not query:
-            rows.sort(key=lambda row: row[0])   # stable: favourites stay first
-        for tier, spec in rows:
-            prefix = STAR if favorites.contains(spec.type_id) else ""
-            item = QListWidgetItem(f"{prefix} {spec.label}    ({spec.category})")
-            item.setIcon(spec_icon(spec))
-            item.setData(Qt.UserRole, spec.type_id)
-            if tier == LOOSE:
-                # fits only through an `any` port or by widening to object
-                item.setForeground(QColor(theme.NODE_SUBTEXT))
-                item.setToolTip("Takes this wire only loosely — through a "
-                                "port that accepts anything")
-            self._list.addItem(item)
+            rows.sort(key=lambda row: (row[0], not favorite(row[1])))
+        elif not guessed:
+            rows.sort(key=lambda row: (row[1].how, not favorite(row[1])))
+        for tier, match in rows:
+            self._add_row(tier, match, favorite(match))
         if self._list.count():
             self._list.setCurrentRow(self._starting_row(query, first_node))
+            self._note.say(_nearest_note(query) if guessed else "")
+        elif matches and not guessed:
+            self._note.say(_wrong_wire_note(matches))
+        else:
+            self._note.say(_nothing_note(query))
+
+    def _add_row(self, tier: int, match: Match, favorite: bool) -> None:
+        spec = match.spec
+        # The word it was found by says why it is here. The category still
+        # shows in the icon.
+        found_by = f"· {match.why}" if match.why else f"({spec.category})"
+        item = QListWidgetItem(
+            f"{STAR if favorite else ''} {spec.label}    {found_by}")
+        item.setIcon(spec_icon(spec))
+        item.setData(Qt.UserRole, spec.type_id)
+        if tier == LOOSE:
+            # fits only through an `any` port or by widening to object
+            item.setForeground(QColor(theme.NODE_SUBTEXT))
+            item.setToolTip("Takes this wire only loosely — through a "
+                            "port that accepts anything")
+        self._list.addItem(item)
 
     def _starting_row(self, query: str, first_node: int) -> int:
         """Which row is selected once the list has been rebuilt.
@@ -198,20 +265,9 @@ class NodePalettePopup(QFrame):
         The top of it — except on an empty search, where the extras are
         stepped over: the popup is here to add a node, and Enter on an
         empty search should mean that rather than whatever extra the
-        caller happened to pass in.
-
-        It used to step over the extras *always*, on the assumption that
-        typing enough to match one would leave no nodes to step onto. That
-        is not how the node search works. It scores a **subsequence**, so
-        "fra" still finds "Filter Page" (**F**ilte**R** P**A**ge) and the
-        node list does not empty until "frame". So typing "fra" put Frame
-        at the top of the list, highlighted Filter Page underneath it, and
-        added a Filter Page on Enter.
-
-        An extra is only listed when the query is *inside* its label, so
-        whenever one is showing it has matched more strictly than anything
-        the fuzzy node search turned up — which is exactly when the top of
-        the list is the right answer.
+        caller happened to pass in. Once something is typed an extra is
+        only listed if that is inside its label, so "fr" means Frame and
+        not Filter Rows under it.
         """
         if query:
             return 0
@@ -261,6 +317,7 @@ class LibraryTree(QTreeWidget):
     rename_user_frame_requested = Signal(str)  # component id
     delete_user_frame_requested = Signal(str)  # component id
     move_user_frame_requested = Signal(str)    # component id
+    noted = Signal(str)     # what a search has to say, "" for nothing
 
     def __init__(self, registry: NodeRegistry, favorites: Favorites,
                  parent=None) -> None:
@@ -269,6 +326,7 @@ class LibraryTree(QTreeWidget):
         self._favorites = favorites
         self._favorites_only = False
         self._last_query = ""
+        self._components: list[str] = []    # their names, for the search
         self.setHeaderHidden(True)
         # Compact rows: uniform height, no room to grow.
         self.setUniformRowHeights(True)
@@ -388,6 +446,7 @@ class LibraryTree(QTreeWidget):
         from flograph.core import user_frames
         from flograph.paths import user_frames_dir
         entries = user_frames.scan(user_frames_dir())
+        self._components = [entry["name"] for entry in entries]
         if not entries:
             return          # no empty section on a canvas that has none
         top = self._section(self.COMPONENTS_SECTION)
@@ -443,6 +502,7 @@ class LibraryTree(QTreeWidget):
         starred = favorite and self._favorites.contains(spec.type_id)
         label = f"{STAR} {spec.label}" if starred else spec.label
         child = QTreeWidgetItem([label])
+        child.setData(0, LABEL_ROLE, label)
         child.setIcon(0, spec_icon(spec))
         child.setData(0, Qt.UserRole, spec.type_id)
         tip = spec.doc or spec.type_id
@@ -555,12 +615,17 @@ class LibraryTree(QTreeWidget):
         self.filter(self._last_query)
 
     def filter(self, query: str) -> None:
-        """Hide items that don't match query, in place (structure untouched).
+        """Hide items that don't match query, in place (structure untouched),
+        and write the word that found it beside each one found by a word.
         With favorites-only on, every section except Favorites is dropped."""
-        self._last_query = query.strip()
-        matched = (None if not self._last_query
-                   else {spec.type_id
-                         for spec in self._registry.search(self._last_query)})
+        self._last_query = query = query.strip()
+        matches = self._registry.find(query)
+        guessed = bool(matches) and matches[0].how >= NEAR
+        if guessed and not self._favorites_only and any(
+                query.lower() in name.lower() for name in self._components):
+            matches, guessed = [], False    # it is a component
+        matched = {m.spec.type_id: m.why for m in matches} if query else None
+        shown = False
         for i in range(self.topLevelItemCount()):
             top = self.topLevelItem(i)
             if self._favorites_only:
@@ -569,14 +634,28 @@ class LibraryTree(QTreeWidget):
                 if not is_fav_section and not top.data(0, Qt.UserRole):
                     top.setHidden(True)
                     continue
-            self._filter_item(top, matched)
+            shown = self._filter_item(top, matched) or shown
+        if not query:
+            self.noted.emit("")
+        elif shown:
+            self.noted.emit(_nearest_note(query) if guessed else "")
+        elif self._favorites_only:
+            self.noted.emit(
+                f"Nothing in your favorites matches {_quoted(query)}.")
+        else:
+            self.noted.emit(_nothing_note(query))
 
     def _filter_item(self, item: QTreeWidgetItem,
-                     matched: Optional[set[str]]) -> bool:
+                     matched: Optional[dict[str, str]]) -> bool:
         type_id = item.data(0, Qt.UserRole)
         if type_id:
             visible = matched is None or type_id in matched
             item.setHidden(not visible)
+            label = item.data(0, LABEL_ROLE)
+            why = matched.get(type_id) if matched else ""
+            text = f"{label}  · {why}" if why else label
+            if item.text(0) != text:
+                item.setText(0, text)
             return visible
         frame_id = item.data(0, FRAME_ID_ROLE)
         if frame_id:
@@ -621,7 +700,10 @@ class LibraryPanel(QWidget):
         bar_layout.addWidget(self.search, 1)
         bar_layout.addWidget(self.favs_only, 0, Qt.AlignRight)
         self.tree = LibraryTree(registry, favorites)
+        self.note = SearchNote()
         layout.addWidget(bar)
+        layout.addWidget(self.note)
         layout.addWidget(self.tree, 1)
+        self.tree.noted.connect(self.note.say)
         self.search.textChanged.connect(self.tree.filter)
         self.favs_only.toggled.connect(self.tree.set_favorites_only)

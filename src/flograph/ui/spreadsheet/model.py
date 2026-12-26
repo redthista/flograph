@@ -735,13 +735,15 @@ class SheetModel(QAbstractTableModel):
     # -------------------------------------------------------- cell edits
 
     def set_cells(self, origin: tuple[int, int], block: list[list[str]],
-                  cell_formats=None, copied: bool = False) -> None:
+                  cell_formats=None, copied: bool = False,
+                  as_text=()) -> None:
         """Write a rectangular block of raw sources at origin, growing the
         grid as needed. A None in the block leaves that cell alone (Paste
         Special's Skip Blanks). `cell_formats`, when given, is a matching block
         of cell formats laid down in the same edit: a dict sets one, None
         clears it, False leaves it. `copied` says the texts came out of a
-        grid (see _typed). One mutation -> one undo step."""
+        grid (see _typed). The columns in `as_text` become of type Text. One
+        mutation -> one undo step."""
         if self._read_only:
             return
         if not block or all(text is None for row in block for text in row):
@@ -749,10 +751,15 @@ class SheetModel(QAbstractTableModel):
         row0, col0 = origin
         specs = self._sheet.columns
         block = [[_typed(text, specs[col0 + dc], copied)
-                  if text is not None and col0 + dc < len(specs) else text
+                  if text is not None and col0 + dc < len(specs)
+                  and col0 + dc not in as_text else text
                   for dc, text in enumerate(row)] for row in block]
-        self._structural(lambda sheet: self._paste_into(
-            sheet, row0, col0, block, cell_formats))
+
+        def mutate(sheet: Sheet) -> None:
+            self._paste_into(sheet, row0, col0, block, cell_formats)
+            for col in as_text:
+                sheet.set_column_type(col, "text")
+        self._structural(mutate)
 
     @staticmethod
     def _paste_into(sheet: Sheet, row0: int, col0: int,
@@ -1092,9 +1099,10 @@ class SheetModel(QAbstractTableModel):
             self._sheet.set_cell(r, c, "")
         self._after_mutation()
 
-    def fill_down(self, row0: int, row1: int, cols) -> None:
+    def fill_down(self, row0: int, row1: int, cols, rows=None) -> None:
         """Fill each selected column down from its top row, shifting
-        relative formula references per row like Excel's Ctrl+D."""
+        relative formula references per row like Excel's Ctrl+D. `rows` are
+        the ones to fill where it isn't all of them."""
         if self._read_only:
             return
         if row1 <= row0:
@@ -1102,7 +1110,7 @@ class SheetModel(QAbstractTableModel):
         changed = False
         for col in cols:
             top = self._sheet.cell(row0, col)
-            for row in range(row0 + 1, row1 + 1):
+            for row in range(row0 + 1, row1 + 1) if rows is None else rows:
                 text = translate(top, row - row0, 0)
                 if self._sheet.cell(row, col) != text:
                     self._sheet.set_cell(row, col, text)
@@ -1110,15 +1118,16 @@ class SheetModel(QAbstractTableModel):
         if changed:
             self._after_mutation()
 
-    def fill_right(self, col0: int, col1: int, rows) -> None:
+    def fill_right(self, col0: int, col1: int, rows, cols=None) -> None:
         """Ctrl+R: fill each selected row rightwards from its left cell,
-        shifting relative references per column."""
+        shifting relative references per column. `cols` as `rows` in
+        fill_down."""
         if self._read_only or col1 <= col0:
             return
         changed = False
         for row in rows:
             left = self._sheet.cell(row, col0)
-            for col in range(col0 + 1, col1 + 1):
+            for col in range(col0 + 1, col1 + 1) if cols is None else cols:
                 text = translate(left, 0, col - col0)
                 if self._sheet.cell(row, col) != text:
                     self._sheet.set_cell(row, col, text)
@@ -1126,50 +1135,50 @@ class SheetModel(QAbstractTableModel):
         if changed:
             self._after_mutation()
 
-    def fill_range(self, source: tuple, target: tuple,
-                   series: bool = False) -> None:
-        """The fill handle: extend `source` (r0, c0, r1, c1) to `target`,
-        which grows it in one direction, by Excel's AutoFill rules
-        (core/sheet/fill.py). Past the last row or column the grid grows.
-        One mutation, so one undo step."""
-        if self._read_only:
-            return
+    def fill_lines(self, source: tuple, target: tuple, series: bool = False,
+                   on_show=None):
+        """What the fill handle writes when it extends `source` (r0, c0, r1,
+        c1) to `target`, which grows it in one direction, by Excel's AutoFill
+        rules (core/sheet/fill.py): a list of ((row, column), text) for each
+        column filled down, or row filled across. `on_show(rows, cols)` gives
+        those the fill takes, where it isn't all of them."""
         from flograph.core.sheet.fill import fill_values
+        on_show = on_show or (lambda rows, cols: (list(rows), list(cols)))
         sr0, sc0, sr1, sc1 = source
         tr0, tc0, tr1, tc1 = target
+        rows, cols = on_show(range(sr0, sr1 + 1), range(sc0, sc1 + 1))
+        down = tr1 > sr1 or tr0 < sr0
+        first, last, start, end = ((sr0, sr1, tr0, tr1) if down
+                                   else (sc0, sc1, tc0, tc1))
+        back = end <= last
+        new = (range(first - 1, start - 1, -1) if back
+               else range(last + 1, end + 1))
+        new = on_show(new, ())[0] if down else on_show((), new)[1]
+        seeds, lines = (rows, cols) if down else (cols, rows)
+        along = (seeds[::-1] if back else seeds) + new
+        for line in lines:
+            cells = [(at, line) if down else (line, at) for at in along]
+            seed = [self.fill_source(*cell) for cell in cells[:len(seeds)]]
+            yield list(zip(cells[len(seeds):], fill_values(
+                seed, len(new), along="row" if down else "col",
+                backwards=back, series=series, places=along)))
+
+    def fill_range(self, source: tuple, target: tuple,
+                   series: bool = False, on_show=None) -> None:
+        """The fill handle: write `fill_lines`. Past the last row or column
+        the grid grows. One mutation, so one undo step."""
+        if self._read_only:
+            return
 
         def mutate(sheet: Sheet) -> None:
-            sheet.ensure_size(tr1 + 1, tc1 + 1)
-            if tr1 > sr1 or tr0 < sr0:
-                down = tr1 > sr1
-                for col in range(sc0, sc1 + 1):
-                    seed = [self.fill_source(r, col)
-                            for r in range(sr0, sr1 + 1)]
-                    if down:
-                        rows = range(sr1 + 1, tr1 + 1)
-                    else:
-                        seed.reverse()
-                        rows = range(sr0 - 1, tr0 - 1, -1)
-                    values = fill_values(seed, len(rows), along="row",
-                                         backwards=not down, series=series)
-                    for row, text in zip(rows, values):
-                        sheet.set_cell(row, col, text)
-            elif tc1 > sc1 or tc0 < sc0:
-                right = tc1 > sc1
-                for row in range(sr0, sr1 + 1):
-                    seed = [self.fill_source(row, c)
-                            for c in range(sc0, sc1 + 1)]
-                    if right:
-                        cols = range(sc1 + 1, tc1 + 1)
-                    else:
-                        seed.reverse()
-                        cols = range(sc0 - 1, tc0 - 1, -1)
-                    values = fill_values(seed, len(cols), along="col",
-                                         backwards=not right, series=series)
-                    for col, text in zip(cols, values):
-                        sheet.set_cell(row, col, text)
+            lines = list(self.fill_lines(source, target, series, on_show))
+            sheet.ensure_size(target[2] + 1, target[3] + 1)
+            for line in lines:
+                for (row, col), text in line:
+                    sheet.set_cell(row, col, text)
 
-        grows = tr1 >= self._sheet.n_rows or tc1 >= self._sheet.n_cols
+        grows = (target[2] >= self._sheet.n_rows
+                 or target[3] >= self._sheet.n_cols)
         self._structural(mutate, reset=grows)
 
     def replace_all(self, find: str, replace: str, *, match_case=False,

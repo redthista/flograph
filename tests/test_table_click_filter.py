@@ -10,12 +10,14 @@ import json
 
 import pandas as pd
 import pytest
-from PySide6.QtCore import QPoint, Qt
+from PySide6.QtCore import (
+    QItemSelection, QItemSelectionModel, QPoint, Qt)
 from PySide6.QtTest import QTest
 
 from flograph.core import NodeRegistry, compile_run
 from flograph.core.table_picks import (
     Picks, describe, filter_frame, parse_picks, pick_mode)
+from flograph.ui.data_table import PICK_SETTLE_MS
 from tests.conftest import FakeContext
 
 
@@ -292,9 +294,67 @@ class TestGestures:
             qtbot, view, 0, 1, Qt.ControlModifier))
         assert picks == Picks(cells={"product": ["widget"]})
 
-    def test_select_all_filters_nothing(self, qtbot, view):
+    @pytest.mark.parametrize("style", [
+        {}, {"totals": "sum", "totals_at": "top"}, {"show": "region"},
+        {"mode": "grouped", "group_by": "region"}])
+    @pytest.mark.parametrize("by", ["cell", "row"])
+    def test_select_all_is_for_a_copy(self, qtbot, view, style, by):
+        """It is no pick, and leaves the one there is alone. The first 500
+        rows became the filter in a table with totals, groups or one column,
+        so that Ctrl+A on the way to Ctrl+C changed the flow's figures."""
+        from flograph.core.table_format import style_payload
+        from flograph.ui.inspector.pandas_model import styled_model
+        view.setModel(styled_model(
+            pd.concat([_frame()] * 120, ignore_index=True),
+            style_payload(style), parent=view))
+        view.set_pick_by(by)
+        view.set_picks('{"rows": ["1"]}')
+        seen, shown = [], _selected_cells(view)
+        view.picks_committed.connect(seen.append)
+
+        def everything():
+            model = view.model()
+            return len(_selected_cells(view)) \
+                == model.rowCount() * model.columnCount()
+        assert shown and not everything()
+        view.selectAll()
+        assert everything() and not view.shows_picks()
+        view.model().fetchMore()                # the table is scrolled
+        assert everything()
+        qtbot.wait(2 * PICK_SETTLE_MS)
+        assert seen == [] and everything()
+        assert view.picks_text() == '{"rows": ["1"]}'
+        view._settle_pending()                  # a click comes
+        assert _selected_cells(view) == shown and view.shows_picks()
+
+    def test_a_click_after_select_all_acts_on_the_pick(self, qtbot, view):
         _committed(qtbot, view, lambda: _click_cell(qtbot, view, 0, 0))
-        picks = _committed(qtbot, view, view.selectAll)
+        view.selectAll()
+        picks = _committed(qtbot, view, lambda: _click_cell(
+            qtbot, view, 0, 1, Qt.ControlModifier))
+        assert picks.cells == {"region": ["north"], "product": ["widget"]}
+
+    def test_a_click_just_before_select_all_counts(self, qtbot, view):
+        picks = _committed(qtbot, view, lambda: (
+            _click_cell(qtbot, view, 0, 0), view.selectAll()))
+        assert picks == Picks(cells={"region": ["north"]})
+        assert not view.shows_picks()
+
+    @pytest.mark.parametrize("by", ["cell", "row"])
+    @pytest.mark.parametrize("at", ["top", "bottom"])
+    def test_every_row_dragged_over_filters_nothing(
+            self, qtbot, view, at, by):
+        from flograph.core.table_format import style_payload
+        from flograph.ui.inspector.pandas_model import styled_model
+        view.setModel(styled_model(_frame(), style_payload(
+            {"totals": "sum", "totals_at": at}), parent=view))
+        view.set_pick_by(by)
+        view.set_picks('{"rows": ["1"]}')
+        model = view.model()
+        picks = _committed(qtbot, view, lambda: view.selectionModel().select(
+            QItemSelection(model.index(0, 0), model.index(
+                model.rowCount() - 1, model.columnCount() - 1)),
+            QItemSelectionModel.ClearAndSelect))
         assert not picks
 
     def test_escape_clears(self, qtbot, view):

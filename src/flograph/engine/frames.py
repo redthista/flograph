@@ -112,10 +112,12 @@ def _normalize(value: Any) -> Any:
     if isinstance(value, pd.Series):
         target = _target_dtype(value.dtype)
         return value.astype(target) if target is not None else value
-    if isinstance(value, dict):
+    # Only Python's own three are built anew. A Counter, a defaultdict or a
+    # namedtuple can do more than the plain one that would come out of it.
+    if type(value) is dict:
         return {k: _normalize(v) for k, v in value.items()}
-    if isinstance(value, list):
+    if type(value) is list:
         return [_normalize(v) for v in value]
-    if isinstance(value, tuple):
+    if type(value) is tuple:
         return tuple(_normalize(v) for v in value)
     return value

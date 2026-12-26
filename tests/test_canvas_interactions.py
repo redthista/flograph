@@ -1,5 +1,8 @@
 """Hold-to-reveal port names, the double-click action, and the floating
 per-node window."""
+import gc
+import weakref
+
 import pytest
 from PySide6.QtCore import QEvent, Qt
 from PySide6.QtGui import QFocusEvent, QKeyEvent, QUndoStack
@@ -220,6 +223,33 @@ class TestNodeWindow:
         window.graph.remove_node(node.id)
         qtbot.wait(1)
         assert node.id not in window._node_windows
+
+    def test_a_closed_window_leaves_nothing_behind(self, window, registry,
+                                                   qtbot):
+        """Its two panels were still told of every change to the step, and
+        each one wrote an error to the console (pytest-qt fails on one)."""
+        node = registry.instantiate(SCRIPT, pos=(0, 0))
+        window.graph.add_node(node)
+        gone = []
+        for _ in range(3):
+            window.open_node_window(node.id)
+            own = window._node_windows[node.id]
+            gone += [weakref.ref(own), weakref.ref(own.params_panel),
+                     weakref.ref(own.editor_panel)]
+            own.close()
+        del own
+
+        def all_gone():
+            gc.collect()
+            return not any(ref() is not None for ref in gone)
+
+        qtbot.waitUntil(all_gone)
+        window.graph.set_code(node.id, node.source + "\n# changed")
+        window.graph.set_label(node.id, "Another name")
+        # the docks still listen
+        window.params_panel.set_node(node.id)
+        assert any(each.__self__ is window.params_panel for each
+                   in window.graph.events.code_changed._subscribers)
 
     def test_ctrl_double_click_asks_for_one(self, window, registry):
         node = registry.instantiate(SCRIPT, pos=(0, 0))

@@ -39,7 +39,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Optional
 
 from ..version import running_version as _running_version
-from . import dotenv, packs
+from . import boxes, dotenv, packs
 from .datatypes import PortType
 from .graph import (Connection, Frame, FramePort, Graph, GraphError, Page,
                     Shape, Tile)
@@ -211,6 +211,9 @@ def graph_to_dict(graph: Graph) -> dict[str, Any]:
                     "member_frames": list(f.member_frames),
                     "source": f.source,
                     "source_fingerprint": f.source_fingerprint,
+                    **({"source_id": f.source_id} if f.source_id else {}),
+                    **({"source_mark": f.source_mark}
+                       if f.source_mark else {}),
                 }
                 for f in graph.frames.values()
             ],
@@ -328,6 +331,12 @@ class _SavedHolds(dict):
     layout = ""
 
 
+#: Ends the layout mark of a flow that has a locked step. Without it the file
+#: is from a release that drew such a step in the corner of the canvas once the
+#: flow had been opened, and asked what the frames hold with it standing there.
+_LOCKED_IN_PLACE = "+locked"
+
+
 def _layout_mark(payload: dict[str, Any]) -> str:
     """A short mark of what decides which nodes a frame reaches: where every
     node and every frame is. "" if there is no telling."""
@@ -354,24 +363,60 @@ def _date_holds(graph: Graph, payload: dict[str, Any]) -> None:
     the old one."""
     told = [entry for entry in payload["frames"] if "holds" in entry]
     if told:
-        layout = (getattr(graph.frame_holds, "layout", "")
-                  or _layout_mark(payload))
+        layout = getattr(graph.frame_holds, "layout", "")
+        if not layout:
+            layout = _layout_mark(payload)
+            if any(node["locked"] for node in payload["nodes"]):
+                layout += _LOCKED_IN_PLACE
         for entry in told:
             entry["holds_layout"] = layout
 
 
+def _doubtful(payload: dict[str, Any], frame: dict[str, Any]) -> bool:
+    """Whether an answer without `_LOCKED_IN_PLACE` can't be right: a locked
+    step stands in the frame and is missing from `holds`, or the other way
+    round. Only to be asked where nothing has moved since the answer.
+
+    What a folded frame or a box holds was written down, not read off the
+    canvas, so that was right all along.
+    """
+    if frame.get("collapsed") or frame.get("own_canvas"):
+        return False
+    x, y, width, height = frame["rect"]
+    folded = [other for other in payload["frames"] if other.get("collapsed")]
+    for node in payload["nodes"]:
+        if (not node.get("locked")
+                or (node.get("canvas") or "") != (frame.get("canvas") or "")
+                # only one of the two is folded away
+                or any((node["id"] in lid.get("members", ()))
+                       != (frame["id"] in lid.get("member_frames", ()))
+                       for lid in folded)):
+            continue
+        # A step counts by its middle, and this is where that is for a small
+        # one. The file doesn't say whether a card was drawn at full size, so
+        # one over the edge of a frame may be doubted for nothing. One save
+        # ends that.
+        left, top = node["pos"]
+        inside = (x <= left + 30 <= x + width and y <= top + 25 <= y + height)
+        if inside != (node["id"] in frame["holds"]):
+            return True
+    return False
+
+
 def _saved_holds(payload: dict[str, Any]) -> "_SavedHolds":
     """What each frame holds back, by the file: only the answers that are for
-    the layout the file has now. A frame without one is not known about,
-    which is not the same as holding nothing."""
+    the layout the file has now, and that can be right. A frame without one is
+    not known about, which is not the same as holding nothing."""
     holds = _SavedHolds()
     told = [entry for entry in payload.get("frames", ())
             if isinstance(entry.get("holds"), list)]
     layout = _layout_mark(payload) if told else ""
     for entry in told:
-        if layout and entry.get("holds_layout") == layout:
+        mark = entry.get("holds_layout")
+        if layout and (mark == layout + _LOCKED_IN_PLACE or mark == layout
+                       and not _doubtful(payload, entry)):
             holds[entry["id"]] = [str(n) for n in entry["holds"]]
-            holds.layout = layout
+            holds.layout = mark
     return holds
 
 
@@ -600,8 +645,11 @@ def graph_from_dict(data: dict[str, Any], registry: NodeRegistry) -> Graph:
             # nothing holds nothing back, which is how they all behaved
             active=bool(entry.get("active", True)),
             manual=bool(entry.get("manual", False)),
-            # absent before frames could collapse, which is the old meaning
-            collapsed=bool(entry.get("collapsed", False)),
+            # absent before frames could collapse, which is the old meaning.
+            # A model canvas folds nothing: one made from a folded frame
+            # used to stay folded, and hid its own steps for good
+            collapsed=bool(entry.get("collapsed", False)
+                           and not entry.get("own_canvas")),
             expanded_size=(tuple(entry["expanded_size"])
                            if entry.get("expanded_size") else None),
             members=tuple(entry.get("members", ())),
@@ -611,6 +659,8 @@ def graph_from_dict(data: dict[str, Any], registry: NodeRegistry) -> Graph:
             # folding could put it back, and nothing is shoved aside now
             source=entry.get("source", ""),
             source_fingerprint=entry.get("source_fingerprint", ""),
+            source_id=entry.get("source_id", ""),
+            source_mark=entry.get("source_mark", ""),
             # absent before canvas tabs, and on the model canvas (G12)
             canvas=str(entry.get("canvas") or ""),
             # absent in every frame but one turned into a model canvas (G13)
@@ -698,6 +748,7 @@ def graph_from_dict(data: dict[str, Any], registry: NodeRegistry) -> Graph:
                 aspect=_tile_aspect(tile_entry.get("aspect")),
                 style=TileStyle.from_dict(tile_entry.get("style")),
             ))
+    graph.recovered_canvases = boxes.give_tabs_back(graph)
     return graph
 
 
@@ -761,8 +812,18 @@ def migrate(data: dict[str, Any]) -> dict[str, Any]:
 
 
 def save(graph: Graph, path: str | Path) -> None:
-    Path(path).write_text(json.dumps(graph_to_dict(graph), indent=2),
-                          encoding="utf-8")
+    """Write the graph alone, as plain JSON. By way of a helper file, as a
+    bundle is, so that a full disk leaves the file that was there whole."""
+    from . import container
+    text = json.dumps(graph_to_dict(graph), indent=2)
+    helper = container._helper_file(Path(path))
+    try:
+        helper.write_text(text, encoding="utf-8")
+        container.flush_to_disk(helper)
+        # the GUI thread waits here, so not for long
+        container.replace_file(helper, path, patience=1.0)
+    finally:
+        helper.unlink(missing_ok=True)
 
 
 class DamagedProject(GraphError):
@@ -829,12 +890,19 @@ def load(path: str | Path, registry: NodeRegistry) -> Graph:
             raise DamagedProject(
                 f"the project file is damaged ({exc})") from exc
         if text is None:
+            if container.salvage_project(path) is not None:
+                raise DamagedProject("the project file is damaged (its list "
+                                     "of what is in it is wrong)")
             raise GraphError(
                 "not a flograph project: the bundle has no project.json")
     else:
         # never the locale's encoding: on Windows that is cp1252, which
         # garbles or refuses a file holding anything beyond ASCII
-        text = Path(path).read_text(encoding="utf-8")
+        try:
+            text = Path(path).read_text(encoding="utf-8")
+        except UnicodeDecodeError as exc:
+            raise GraphError("It is not a flograph project, or its beginning "
+                             "is damaged.") from exc
     return _graph_from_text(text, path, registry)
 
 

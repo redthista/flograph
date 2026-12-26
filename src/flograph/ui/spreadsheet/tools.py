@@ -356,6 +356,7 @@ class FormulaBar(QWidget):
                           .replace("\n", _BREAK))
 
     def commit(self) -> None:
+        entered = self.edit.hasFocus()      # and not left for something else
         current = self._view.currentIndex()
         model = self._model()
         if model is None or not current.isValid():
@@ -363,7 +364,8 @@ class FormulaBar(QWidget):
         text = self.edit.text().replace(_BREAK, "\n")
         if text != model.cell_source(current.row(), current.column()):
             model.setData(current, text, Qt.EditRole)
-        self._view.setFocus()
+        if entered:
+            self._view.setFocus()
 
 
 class SheetWorkbench(QWidget):

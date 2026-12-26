@@ -54,7 +54,7 @@ from typing import Any, Callable, Iterable, Optional
 from urllib.parse import quote
 
 from ..secrets import (
-    MASK, SHORTEST, about_headers, around_marks, hide, hide_cut,
+    MARK, MASK, SHORTEST, about_headers, around_marks, hide, hide_cut,
     is_secret_cell, is_secret_column, is_secret_name, is_secret_value, mark,
     only_refers, spelt,
 )
@@ -76,6 +76,7 @@ ABOUT_HIDDEN = f"{MASK}, which stands for a password or key"
 # question before the first send. One wording, no wider than what is done.
 PASSWORDS_NOTE = (
     "Passwords and keys where flograph recognises them: password settings, "
+    "boxes that show dots for what is typed, "
     "addresses like https://user:password@host, sign-in headers and cookies, "
     "anything named like a password, key or token, and values from your "
     "secrets file that have such a name. One written into ordinary text may "
@@ -555,6 +556,8 @@ class Disclosure:
             if self.level >= SCHEMA and only_refers(str(value or "")):
                 return value            # where the password is, not what it is
             return mark(str(value)) if value else ""
+        if isinstance(value, str) and MARK.fullmatch(value):
+            return value                # all of it is hidden already
         if isinstance(value, str) and self.level < SCHEMA \
                 and ptype in _FREE_TEXT and value.strip() \
                 and not self._only_columns(value):

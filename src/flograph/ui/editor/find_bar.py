@@ -12,10 +12,10 @@ otherwise forget about it.
 """
 from __future__ import annotations
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QEvent, Qt
 from PySide6.QtGui import QTextCursor, QTextDocument
 from PySide6.QtWidgets import (
-    QGridLayout, QLabel, QLineEdit, QToolButton, QWidget,
+    QApplication, QGridLayout, QLabel, QLineEdit, QToolButton, QWidget,
 )
 
 from .code_editor import CodeEditor
@@ -118,10 +118,34 @@ class FindBar(QWidget):
         self._find_edit.selectAll()
         self._refresh()
 
+    def look_for(self, text: str) -> None:
+        """Show the first place that has `text`, for a search begun on the
+        canvas. The keyboard stays where it is."""
+        for widget in self._replace_widgets:
+            widget.hide()
+        self._case_btn.setChecked(False)
+        self._words_btn.setChecked(False)
+        self._find_edit.setText(text)
+        self.show()
+        self._jump(QTextCursor(self._editor.document()))
+
     def close_bar(self) -> None:
+        """The keyboard goes back to the code if the bar had it, and not if
+        the bar closes because another step was picked on the canvas."""
+        in_use = self.isAncestorOf(QApplication.focusWidget())
         self.hide()
         self._editor.set_search_highlights([])
-        self._editor.setFocus()
+        if in_use:
+            self._editor.setFocus()
+
+    def event(self, event) -> bool:
+        # During a run Esc is the window's Stop, whose shortcut would take the
+        # key before the bar sees it
+        if (event.type() == QEvent.ShortcutOverride
+                and event.key() == Qt.Key_Escape):
+            event.accept()
+            return True
+        return super().event(event)
 
     def keyPressEvent(self, event) -> None:
         if event.key() == Qt.Key_Escape:

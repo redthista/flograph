@@ -11,9 +11,11 @@ a single output port (nearly all of them) gets no port tab bar either: one
 tab is not a choice, and the port's name is on the info line. So there is one
 row above the data, where there used to be four.
 
-Two things are worth a row more, above the data or in its place: why the step
+Three things are worth a row more, above the data or in its place: why the step
 stopped, with a button where one click would put it right (two where there are
-two ways to), and what a step that worked had to leave out.
+two ways to), which other step it waits for if that one stopped, and what a
+step that worked had to leave out. With nothing selected the panel lists every
+step that stopped.
 """
 from __future__ import annotations
 
@@ -34,6 +36,7 @@ from flograph.engine import ExecutionEngine, summarize
 from ..canvas.node_item import (NO_VALUE, no_value, paint_lost_mark,
                                 paint_status_led)
 from ..flow_layout import FlowLayout
+from ..stopped import matter, stopped_step
 from .spec_view import is_tabular, spec_view_for
 from .view_for import view_for as _view_for
 from flograph.ui import theme as _theme  # noqa: E402
@@ -74,26 +77,55 @@ class _ElidedLabel(QLabel):
         painter.end()
 
 
-def idle_text(record) -> str:
-    """The Inspector's words while nothing is selected: how to use it, and
-    the last run as the engine recorded it (engine.runstats.RunRecord)."""
+#: this much of a reason in the list of steps that stopped, and of the line
+#: of code that did
+REASON_LONGEST, CODE_LONGEST = 150, 120
+STALE_RUN = "STALE — re-run to refresh"
+
+
+def idle_text(record, stopped=((), 0), in_run: int = 0) -> str:
+    """The Inspector's words while nothing is selected: how to use it, the
+    last run as the engine recorded it (engine.runstats.RunRecord), and the
+    steps that stopped, as they stand now (ui.stopped.StoppedSteps.rows).
+    `in_run` is how many had when that run ended: the record has none that
+    could not start, with nothing wired to it, say."""
     lines = ["Select a node to preview its output here."]
     if record is not None:
         import time as _time
         ran = len(getattr(record, "nodes", ()) or ())
-        failed = sum(1 for n in record.nodes if n.outcome == "failed")
+        failed = max(in_run, sum(n.outcome == "failed" for n in record.nodes))
         when = _time.strftime("%H:%M", _time.localtime(record.when))
         took = f"{record.wall_time:.1f} s"
         if record.cancelled:
             verdict = "stopped before it finished"
         elif failed:
             verdict = (f"<b>{failed} node{'s' if failed != 1 else ''} "
-                       f"failed</b> — see the Log")
+                       f"failed</b>")
         else:
             verdict = "no errors"
         lines.append(f"Last run at {when}: {ran} node"
                      f"{'s' if ran != 1 else ''} in {took}, {verdict}.")
+    rows, more = stopped
+    red = _theme.status_color(NodeStatus.ERROR).name()
+    for node_id, label, why, waits in rows:
+        why = " ".join(why.split())
+        if len(why) > REASON_LONGEST:
+            why = why[:REASON_LONGEST - 1] + "\u2026"
+        line = (f'<span style="color:{red}">\u2715</span> '
+                f"{_link(node_id, label)}: {html.escape(why)}")
+        if waits:
+            if why[-1:] not in ".!?\u2026":
+                line += "."
+            line += f" <i>{waits} more wait{'s' * (waits == 1)} for it.</i>"
+        lines.append(line)
+    if more:
+        lines.append(f"and {more} more")
     return "<br>".join(lines)
+
+
+def _link(node_id: str, words: str, kind: str = "node") -> str:
+    return (f'<a href="{kind}:{html.escape(node_id)}">'
+            f"{html.escape(words)}</a>")
 
 
 class _Mark(QWidget):
@@ -101,10 +133,11 @@ class _Mark(QWidget):
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
-        self.failed = self.hollow = False
+        self.failed = self.hollow = self.waits = False
 
-    def show_as(self, failed: bool, hollow: bool = False) -> None:
-        self.failed, self.hollow = failed, hollow
+    def show_as(self, failed: bool = False, hollow: bool = False,
+                waits: bool = False) -> None:
+        self.failed, self.hollow, self.waits = failed, hollow, waits
         self.update()
 
     def sizeHint(self) -> QSize:                # noqa: N802 — Qt override
@@ -115,8 +148,9 @@ class _Mark(QWidget):
     def paintEvent(self, event) -> None:        # noqa: N802 — Qt override
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
-        if self.failed:
-            paint_status_led(painter, 8, 8, status=NodeStatus.ERROR,
+        if self.failed or self.waits:
+            paint_status_led(painter, 8, 8, status=NodeStatus.ERROR
+                             if self.failed else NodeStatus.IDLE,
                              progress=0.0, pulse=0.0, stale=False,
                              behind=self.palette().color(QPalette.Window))
         else:
@@ -154,9 +188,11 @@ class _Words(QScrollArea):
 
 
 class _Notice(QWidget):
-    """Why the selected step stopped, or what its result leaves out."""
+    """Why the selected step stopped, or which one it waits for, or what its
+    result leaves out."""
 
     fix_clicked = Signal(str)       # the words on the button
+    link_clicked = Signal(str)      # "node:<id>", "code:<id>"
     #: this many lines at first, and this much of an error: the whole of it
     #: is in the Log
     SHOWN, LONGEST = 3, 700
@@ -165,7 +201,9 @@ class _Notice(QWidget):
         super().__init__(parent)
         self._mark = _Mark()
         self._text = _Words()
-        self._text.label.linkActivated.connect(lambda _href: self._say(True))
+        self._text.label.linkActivated.connect(
+            lambda href: self._say(True) if href == "more"
+            else self.link_clicked.emit(href))
         row = QHBoxLayout()
         row.setSpacing(6)
         row.addWidget(self._mark, 0, Qt.AlignTop)
@@ -185,16 +223,19 @@ class _Notice(QWidget):
         layout.addLayout(row)
         layout.addLayout(below)
         self._lines: tuple[str, ...] = ()
+        # with links in them: the first line, and one more below the last
+        self._head = self._foot = ""
         self.hide()
 
     def text(self) -> str:
         return "\n".join(self._lines)
 
-    def show_error(self, message: str, fixes: list[dict]) -> None:
+    def show_error(self, message: str, fixes: list[dict],
+                   foot: str = "") -> None:
         if len(message) > self.LONGEST:
             message = message[:self.LONGEST - 1] + "\u2026"
         self._mark.show_as(failed=True)
-        self._lines = (message,)
+        self._lines, self._head, self._foot = (message,), "", foot
         self._say(True)
         for button, fix in zip_longest(self.buttons, fixes):
             button.setVisible(fix is not None)
@@ -203,10 +244,30 @@ class _Notice(QWidget):
                 button.setToolTip(fix["tip"])
         self.show()
 
+    def show_waiting(self, step, why: str, itself: bool, kept: bool,
+                     lost: tuple) -> None:
+        """The light is grey: what is wrong is wrong with `step`, and `why`
+        says what. It can be the step shown `itself`, which is switched off,
+        say. `kept` is whether there is an older result, and `lost` what that
+        left out."""
+        said = ("Out of date: this is the last result it had" if kept
+                else "Not run")
+        self._mark.show_as(waits=True)
+        if itself:
+            self._show_lines((f"{said}. It {why}.", *lost))
+            return
+        self._show_lines(
+            (f"{said}. It waits for {step.label}, which {why}.", *lost),
+            f"{said}. It waits for {_link(step.id, step.label)}, "
+            f"which {why}.")
+
     def show_lost(self, lines: tuple, hollow: bool) -> None:
-        self._mark.show_as(failed=False, hollow=hollow)
-        if lines != self._lines:        # else leave it unfolded
-            self._lines = tuple(lines)
+        self._mark.show_as(hollow=hollow)
+        self._show_lines(tuple(lines))
+
+    def _show_lines(self, lines: tuple, head: str = "") -> None:
+        if (lines, head) != (self._lines, self._head):  # else leave it unfolded
+            self._lines, self._head, self._foot = lines, head, ""
             self._say(False)
         for button in self.buttons:
             button.hide()
@@ -219,8 +280,12 @@ class _Notice(QWidget):
     def _say(self, whole: bool) -> None:
         shown = self._lines if whole else self._lines[:self.SHOWN]
         said = [html.escape(line).replace("\n", "<br>") for line in shown]
+        if self._head:
+            said[0] = self._head
         if more := len(self._lines) - len(shown):
             said.append(f'<a href="more">and {more} more</a>')
+        if self._foot:
+            said.append(self._foot)
         self._text.label.setText("<br>".join(said))
         self._text.updateGeometry()
 
@@ -228,7 +293,8 @@ class _Notice(QWidget):
 class InspectorPanel(QWidget):
     #: a button under a failed step's reason: put it right with one click
     fix_requested = Signal(str, str)     # node_id, the words on the button
-
+    go_requested = Signal(str)           # node_id, clicked on by its name
+    code_requested = Signal(str)         # node_id, "Show in Code"
     #: Kept clear between the last tab and the start of the info line.
     INFO_GAP = 12
     #: Narrower than this and there is no point in a line of text at all.
@@ -254,9 +320,15 @@ class InspectorPanel(QWidget):
         self.why_stopped: Callable[[str], str] = (
             lambda node_id: graph.nodes[node_id].status_message)
 
+        # the line of the user's own code that stopped, with its number
+        self.own_line: Callable[[str], Optional[tuple[int, str]]] = (
+            lambda _node_id: None)
+        # every step that stopped, for idle_text
+        self.stopped_rows: Callable[[], tuple] = lambda: ((), 0, 0)
+
         self._header = _ElidedLabel("")
         _theme.set_qss(self._header, "font-size: 8pt;")
-        self._stale = QLabel("STALE — re-run to refresh")
+        self._stale = QLabel(STALE_RUN)
         _theme.set_qss(self._stale, 
             "color: #eab308; font-weight: bold; font-size: 8pt;")
         self._stale.hide()
@@ -287,15 +359,13 @@ class InspectorPanel(QWidget):
         self._strip.setFixedHeight(self._info.sizeHint().height() + 3)
 
         # Shown instead of the empty tabs while nothing is selected: what to
-        # do, and how the last run went -- a compact summary rather than a
-        # panel-sized blank. Only what the engine recorded; nothing is
-        # inferred or simulated.
-        self._idle = QLabel()
-        self._idle.setWordWrap(True)
-        self._idle.setTextFormat(Qt.RichText)
-        self._idle.setAlignment(Qt.AlignTop | Qt.AlignLeft)
-        self._idle.setContentsMargins(8, 6, 8, 6)
-        _theme.set_qss(self._idle, "color: palette(mid);")
+        # do, how the last run went and what stopped -- a compact summary
+        # rather than a panel-sized blank. Only what the engine recorded and
+        # the steps' own lights; nothing is inferred or simulated.
+        self._idle = _Words()
+        self._idle.label.setContentsMargins(8, 6, 8, 6)
+        _theme.set_qss(self._idle.label, "color: palette(mid);")
+        self._idle.label.linkActivated.connect(self._on_link)
         self._last_run = None
 
         layout = QVBoxLayout(self)
@@ -304,6 +374,7 @@ class InspectorPanel(QWidget):
         self._notice = _Notice()
         self._notice.fix_clicked.connect(
             lambda label: self.fix_requested.emit(self._node_id, label))
+        self._notice.link_clicked.connect(self._on_link)
 
         layout.addWidget(self._strip)
         layout.addWidget(self._notice)
@@ -462,12 +533,36 @@ class InspectorPanel(QWidget):
 
     def _on_run_recorded(self, record) -> None:
         self._last_run = record
-        if self._idle.isVisible() or self._node_id is None:
-            self._idle.setText(idle_text(record))
+        self.on_stopped_changed()
+
+    def forget_run(self) -> None:
+        """Another flow is open: the last run was not of this one."""
+        self._last_run = None
+        self.on_stopped_changed()
+
+    def on_stopped_changed(self) -> None:
+        """Other steps stopped, or no longer do: the list of them, or the one
+        that this step waits for, which may have no word of its own."""
+        if self._node_id is None:
+            self._say_idle()
+        elif not self._engine.cache.has(self._node_id):
+            self._refresh()
+        else:       # leave the reader's place in the data alone
+            self._sync_notice()
+
+    def _on_link(self, href: str) -> None:
+        kind, _, node_id = href.partition(":")
+        (self.code_requested if kind == "code"
+         else self.go_requested).emit(node_id)
+
+    def _say_idle(self) -> None:
+        rows, more, in_run = self.stopped_rows()
+        self._idle.label.setText(idle_text(self._last_run, (rows, more),
+                                           in_run))
 
     def _show_idle(self, idle: bool) -> None:
         if idle:
-            self._idle.setText(idle_text(self._last_run))
+            self._say_idle()
         self._idle.setVisible(idle)
         self._tabs.setVisible(not idle)
         self._space.hide()
@@ -519,9 +614,12 @@ class InspectorPanel(QWidget):
         # holding nothing but the port's name, which the info line says.
         self._tabs.tabBar().setVisible(len(ports) > 1)
 
-        if entry is None and node.status is NodeStatus.ERROR:
+        if entry is None and (node.status is NodeStatus.ERROR
+                              or self._waits_for(node) is not None):
             # why is all there is to say, and the notice says it
-            self._header.setText(f"{node.label} — stopped")
+            self._header.setText(
+                f"{node.label} — stopped" if node.status is NodeStatus.ERROR
+                else f"{node.label} — not run")
             self._tabs.hide()
             self._space.show()
             self._place_info()
@@ -637,17 +735,48 @@ class InspectorPanel(QWidget):
         else:       # it had stopped, and may be running again
             self._refresh()
 
+    def _waits_for(self, node):
+        """The step to look at if this one didn't run because one stopped,
+        unless it is being run at the moment."""
+        if (not node.dirty or node.frozen or node.status in (
+                NodeStatus.ERROR, NodeStatus.QUEUED, NodeStatus.RUNNING)):
+            return None
+        return stopped_step(self._graph, node)
+
     def _sync_notice(self) -> None:
         node = self._graph.nodes.get(self._node_id)
         if node is None:
             self._notice.nothing()
-        elif node.status is NodeStatus.ERROR:
+            return
+        waits_for = self._waits_for(node)
+        # another run would end the same way
+        self._stale.setText(
+            STALE_RUN if waits_for is None
+            and node.status is not NodeStatus.ERROR else "STALE")
+        if node.status is NodeStatus.ERROR:
             self._notice.show_error(self.why_stopped(self._node_id),
-                                    self.fixes_for(self._node_id))
+                                    self.fixes_for(self._node_id),
+                                    self._code_line())
+        elif waits_for is not None:
+            self._notice.show_waiting(
+                waits_for, matter(self._graph, waits_for), waits_for is node,
+                self._engine.cache.has(self._node_id), node.lost)
         elif node.lost:
             self._notice.show_lost(node.lost, node.dirty)
         else:
             self._notice.nothing()
+
+    def _code_line(self) -> str:
+        """"Line 10: total = sold / days   Show in Code", for the user's own
+        code. A built-in step's script is nothing to go and mend."""
+        found = self.own_line(self._node_id)
+        if found is None:
+            return ""
+        number, text = found
+        if len(text) > CODE_LONGEST:
+            text = text[:CODE_LONGEST - 1] + "\u2026"
+        return (f"Line {number}: <code>{html.escape(text)}</code>&nbsp; "
+                + _link(self._node_id, "Show in Code", "code"))
 
     def _on_node_removed(self, node_id: str) -> None:
         if node_id == self._node_id:

@@ -19,15 +19,28 @@ Two things an exception can carry for the user it is meant for:
 An exception that shows cells of the data can say which of its words they are
 (`core.losses.mark`), and then `NodeError.without_cells` is the message with
 `<value>` for each.
+
+The name of a class says nothing to who reads the message, so it is left out as
+well where the words were written for them (`_own_words`), and a few
+errors of the libraries about files and columns are put in words here
+(`_in_words`): a node's script is part of its fingerprint, and a better sentence
+in there would make every saved flow run again.
 """
 from __future__ import annotations
 
+import opcode
+import os
+import re
+import sys
 import traceback
 from dataclasses import dataclass
+from itertools import takewhile
 from typing import Any, Mapping, Optional
 
-from flograph.core.losses import without_cells
-from flograph.core.script import missing_module_hint, node_filename
+from flograph.core.headings import some
+from flograph.core.losses import mark, showing, without_cells
+from flograph.core.script import (NodeScriptError, missing_module_hint,
+                                  node_filename)
 
 
 @dataclass
@@ -104,6 +117,203 @@ def _describe(exc: BaseException, text: Optional[str] = None) -> str:
     return f"{type(exc).__name__}: {text}" if text else type(exc).__name__
 
 
+def _frames(exc: BaseException) -> list:
+    """The traceback of `exc`, a piece per call, the one that raised it last."""
+    out, tb = [], exc.__traceback__
+    while tb is not None:
+        out.append(tb)
+        tb = tb.tb_next
+    return out
+
+
+def _module(tb) -> str:
+    return str(tb.tb_frame.f_globals.get("__name__", ""))
+
+
+#: flograph and its packs, by the first part of a module's or a class's name
+_OURS = ("flograph", "flograph_packs")
+
+#: Of errors about files and packages, those with a sentence in them. They are
+#: raised with a path or a name alone too, FileNotFoundError(path), and that
+#: says nothing without the name of the class.
+_MORE_THAN_A_PATH = re.compile(
+    r"""['":—] | ['"]|^(?!.*(?:[\\/]|\.\w+$)).* """)
+
+
+def _own_words(exc: BaseException) -> Optional[str]:
+    """The message, if flograph, a pack or a step's own script raised this,
+    and so wrote it for whoever reads it. None for any other.
+
+    Python raises the same classes for a slip: int("x") gives a ValueError
+    too, and there the name is part of what it says. So the last thing that
+    ran has to be a `raise`. That is read from the byte code, because a
+    bundled app has no source lines to look at.
+    """
+    frames, text = _frames(exc), str(exc)
+    if not frames or not text.strip():
+        return None
+    code, at = frames[-1].tb_frame.f_code, frames[-1].tb_lasti
+    ours = (code.co_filename.startswith(node_filename("")[:-1])
+            or _module(frames[-1]).split(".")[0] in _OURS)
+    if not ours or not (0 <= at < len(code.co_code) and code.co_code[at]
+                        == opcode.opmap.get("RAISE_VARARGS")):
+        return None
+    if type(exc) in (ValueError, TypeError, RuntimeError) \
+            or type(exc).__module__.split(".")[0] in _OURS:
+        return text
+    if (type(exc).__module__ == "builtins" and exc.args == (text,)
+            and isinstance(exc, (OSError, ImportError))
+            and _MORE_THAN_A_PATH.search(text)):
+        return text
+    return None
+
+
+def _in_words(exc: BaseException,
+              inputs: Mapping[str, Any]) -> Optional[ValueError]:
+    """What a library's error about a file or a column means, as an error
+    that says so (`losses.showing`), or None for any other.
+
+    Paths are marked like cells: the assistant is told no folders.
+    """
+    # pandas before 3.1 says "does not exist" of any JSON file it can't open.
+    if isinstance(exc, FileNotFoundError) and exc.filename is None \
+            and isinstance(exc.__cause__, OSError):
+        exc = exc.__cause__
+    if isinstance(exc, OSError) and exc.filename is not None:
+        return _about_a_file(exc)
+    kind, text = type(exc).__name__, str(exc)
+    # One of the files of a folder: which one is the first thing to know.
+    of = getattr(exc, "in_file", "")
+    of = f"{mark(of)}: " if of else ""
+    if found := re.fullmatch(
+            r"Cannot save file into a non-existent directory: '(.*)'", text):
+        return showing(f"There is no folder {mark(found[1])}. Make it first, "
+                       f"or choose another.")
+    if kind == "EmptyDataError":
+        return showing(f"{of}There is nothing to read in the file. It is "
+                       f"empty, or all of it is skipped.")
+    if kind == "ParserError" and (found := re.search(
+            r"Expected (\d+) fields in line (\d+), saw (\d+)", text)):
+        there, line, seen = found.groups()
+        return showing(
+            f"{of}Line {line} of the file has {seen} values, and there "
+            f"{'is 1 column' if there == '1' else f'are {there} columns'}. "
+            f"A value with a separator in it has to stand in quotes. If there "
+            f"are lines above the headings, skip those.")
+    if kind == "CalamineError" and "Cannot detect file format" in text \
+            or "Excel file format cannot be determined" in text \
+            or kind == "BadZipFile" and any(_module(tb).startswith(
+                ("openpyxl", "pandas.io.excel")) for tb in _frames(exc)):
+        return showing(f"{of}This is not an Excel file, whatever its name "
+                       f"says, or it has a password.")
+    if isinstance(exc, KeyError):
+        return _no_such_column(exc, inputs)
+    return None
+
+
+def _about_a_file(exc: OSError) -> Optional[ValueError]:
+    """A file or a folder that isn't there, or can't be opened."""
+    path, onto = exc.filename, exc.filename2
+    denied = isinstance(exc, (IsADirectoryError, PermissionError))
+    if not isinstance(path, (str, bytes, os.PathLike)):
+        return None                     # the number of an open file
+    # A file put in the place of another: that one is held or may not be
+    # changed, or its folder is missing. Only in error 32 Windows means the
+    # file that is moved.
+    if onto is not None and (denied and getattr(exc, "winerror", 0) != 32
+                             or isinstance(exc, FileNotFoundError)
+                             and os.path.exists(path)):
+        path = onto
+    path = os.fsdecode(path)
+    if isinstance(exc, FileNotFoundError):
+        folder = os.path.dirname(os.path.abspath(path))
+        if not os.path.isdir(folder):
+            return showing(f"There is no folder {mark(folder)}. If a file is "
+                           f"to be read from it, choose the file again. If "
+                           f"one is to be written, make the folder first.")
+        return showing(f"File not found: {mark(path)}. Put it back, or choose "
+                       f"it again.")
+    # Windows says "permission denied" of a folder opened as a file, and
+    # of one that may not be listed: this holds for both.
+    if denied and os.path.isdir(path):
+        return showing(f"This is a folder: {mark(path)}. If a file is wanted "
+                       f"here, choose one. If not, check that you may open "
+                       f"the folder.")
+    if isinstance(exc, PermissionError):
+        return showing(
+            f"{mark(path)} can't be opened. If it is open in another program, "
+            f"such as Excel, close it there. If not, check that you may read "
+            f"and change it.")
+    return None
+
+
+def _no_such_column(exc: KeyError,
+                    inputs: Mapping[str, Any]) -> Optional[ValueError]:
+    """pandas says no more than the name of a column that isn't there. Which
+    ones are is the next question, answered where it is certain that a table
+    was asked for a column, and which table."""
+    name = exc.args[0] if len(exc.args) == 1 else None
+    tables = [value for value in inputs.values()
+              if hasattr(value, "columns") and hasattr(value, "iloc")]
+    asked = (_table_asked(exc, name)
+             if isinstance(name, str) and len(tables) == 1 else None)
+    if asked is None or name in asked.columns:
+        return None
+    # In single quotes the assistant is told it if it is a known column. Two
+    # kinds of quotes in one name are too much for the rule that sees to that.
+    said = mark(repr(name)) if "'" in name else f"'{name}'"
+    has = mark(some([str(column) for column in asked.columns], 30))
+    which = ("that came in" if asked.columns.equals(tables[0].columns)
+             else "it was looked for in")
+    return showing(f"KeyError: {said}. The table {which} has no column "
+                   f"of that name. It has: {has}")
+
+
+def _table_asked(exc: KeyError, name: str):
+    """The table that pandas looked in for a column `name`, or None where it
+    may have looked for something else: a row, a group, or a value in a list
+    of prices. pandas raises the same error for all of them, so this is read
+    from what its own functions held when it did."""
+    frames = [tb.tb_frame for tb in reversed(_frames(exc))]
+    inside = list(takewhile(lambda frame: str(frame.f_globals.get(
+        "__name__", "")).startswith("pandas."), frames))
+    if not inside:
+        return None                     # a dictionary's key, say
+
+    def tables(within):
+        kind = sys.modules["pandas"].DataFrame
+        return ((frame.f_locals, held) for frame in within
+                if isinstance(held := frame.f_locals.get("self"), kind))
+
+    looked = next((frame.f_locals["self"] for frame in inside
+                   if frame.f_code.co_name == "get_loc"), None)
+    if looked is not None:
+        # Among the names along the top, or down the side? A row that `apply`
+        # hands out has the names along the top of its table.
+        asked = next((table for _, table in tables(frames)
+                      if looked.equals(table.columns)), None)
+    else:
+        # sort_values(name), groupby([name])
+        asked = next((table for given, table in tables(inside)
+                      if given.get("axis") not in (1, "columns")
+                      and any(_is_or_holds(value, name)
+                              for value in given.values())), None)
+    if asked is not None:
+        # pivot_table cuts its table down before it looks. The table it was
+        # given says more, and has no such column either.
+        for _, table in tables(inside):
+            if (name not in table.columns
+                    and asked.columns.isin(table.columns).all()):
+                asked = table
+    return asked
+
+
+def _is_or_holds(value: Any, name: str) -> bool:
+    if isinstance(value, (list, tuple)):
+        return any(isinstance(one, str) and one == name for one in value)
+    return isinstance(value, str) and value == name
+
+
 def _fix_of(exc: BaseException, inputs: Mapping[str, Any]) -> Optional[dict]:
     """The exception's `fix`, with its port settled, or None if it has none
     or nothing says which input it is for: a button that puts a step in
@@ -148,11 +358,9 @@ def _format_traceback(node_id: str, source: str,
     return parts, script_line
 
 
-def build_node_error(node_id: str, source: str, exc: BaseException,
-                     inputs: Optional[Mapping[str, Any]] = None) -> NodeError:
-    """Extract the node-script line and a readable traceback from an exception
-    raised inside a node's run(). `inputs` is what it was given, for the port
-    a `fix` belongs to.
+def _traceback_or_none(node_id: str, source: str,
+                       exc: BaseException) -> tuple[list[str], Optional[int]]:
+    """`_format_traceback`, which must not cost the error it is of.
 
     Formatting the traceback allocates -- it splits the source and builds a
     list of strings per frame -- and the exception most in need of a good
@@ -163,19 +371,59 @@ def build_node_error(node_id: str, source: str, exc: BaseException,
     a minimal NodeError is always produced.
     """
     try:
-        parts, script_line = _format_traceback(node_id, source, exc)
+        return _format_traceback(node_id, source, exc)
     except BaseException:
-        parts, script_line = ["Traceback unavailable (out of memory)."], None
+        return ["Traceback unavailable (out of memory)."], None
+
+
+def build_script_error(node_id: str, source: str,
+                       exc: NodeScriptError) -> NodeError:
+    """The error of a step whose script never got as far as its run(): with
+    the line it stopped at, where the script itself is what failed."""
+    cause, parts, line = exc.__cause__, [], None
+    if isinstance(cause, SyntaxError) \
+            and cause.filename == node_filename(node_id):
+        line = cause.lineno
+    elif cause is not None:
+        parts, line = _traceback_or_none(node_id, source, cause)
+    return NodeError(node_id=node_id, message=str(exc),
+                     exc_type="NodeScriptError",
+                     formatted_tb="\n".join([*parts, str(exc)]),
+                     script_line=line)
+
+
+def build_node_error(node_id: str, source: str, exc: BaseException,
+                     inputs: Optional[Mapping[str, Any]] = None) -> NodeError:
+    """Extract the node-script line and a readable traceback from an exception
+    raised inside a node's run(). `inputs` is what it was given, for the port
+    a `fix` belongs to."""
+    parts, script_line = _traceback_or_none(node_id, source, exc)
     fix = _fix_of(exc, inputs or {})
     if fix is None and getattr(exc, "by_hand", ""):
         exc.fix = None          # no button, so its message can't speak of one
-    parts.append(_describe(exc))
+    message = _describe(exc)
+    parts.append(message)       # a traceback ends as Python ends it
+    unseen = without_cells(exc)
+    try:
+        said, words = _own_words(exc), None
+        # Where `folders.read_files` had to raise an error of its own, all it
+        # says is the file's name and the words of the library's.
+        file = getattr(exc.__cause__, "in_file", None)
+        if said is None:
+            words = _in_words(exc, inputs or {})
+        elif file and said.startswith(f"{file}: "):
+            words = _in_words(exc.__cause__, inputs or {})
+    except Exception:           # better words are not worth losing it over
+        said = words = None
+    if words is not None:
+        message, unseen = str(words), without_cells(words)
+    elif said is not None:
+        message = said
+    else:
+        unseen = unseen and _describe(exc, unseen)
 
     # "No module named 'plotly'" is accurate and useless on its own — say
     # where to get it, since the app can install packages itself
-    message = _describe(exc)
-    unseen = without_cells(exc)
-    unseen = unseen and _describe(exc, unseen)
     hint = (missing_module_hint(exc) or readonly_input_hint(exc)
             or memory_error_hint(exc))
     if hint:

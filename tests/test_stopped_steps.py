@@ -114,6 +114,24 @@ def test_a_step_that_stops_itself(qtbot, flow):
         in in_report(flow, broken)
 
 
+def test_one_that_is_switched_off_does_not_blame_another(qtbot, flow):
+    """Mending Sales would bring this one nothing."""
+    node = show(flow, *TABLE)
+    flow.graph.set_active(node.id, False)
+    run(qtbot, flow)
+    says = "“Sold” is switched off"
+    assert said(flow, node) == f"{says}, so there is nothing to show here."
+    assert f"{says}, so there is nothing to show here." in in_report(flow, node)
+    flow.graph.set_active(node.id, True)
+    flow.graph.set_active("sales", False)
+    tile(flow, node).refresh_reason()
+    says = "“Sales” is switched off, so there is nothing to show here."
+    assert said(flow, node) == says
+    text = in_report(flow, node)
+    assert "it waits for “Sales”, which is switched off." in text
+    assert WHERE not in text
+
+
 def test_an_earlier_result_is_not_called_nothing(qtbot, flow):
     flow.graph.set_param("sales", "stop", False)
     node = show(flow, *TABLE)

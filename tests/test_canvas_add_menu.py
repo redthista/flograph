@@ -81,24 +81,21 @@ class TestThePopupItself:
         popup._search.setText("fra")
         assert popup._list.currentItem().data(EXTRA_ROLE) == "frame"
 
-    def test_even_while_a_node_still_fuzzily_matches(self, window):
-        """The node search scores a **subsequence**, so "fra" goes on
-        finding "Filter Page" (F-ilte-R P-A-ge) until you have typed
-        "frame". The selection used to step over the extras on the
-        assumption that a query narrow enough to match one had left no
-        nodes to step onto — so Frame sat at the top of the list with
-        Filter Page highlighted under it, and Enter added a Filter Page.
+    def test_even_while_a_node_matches_too(self, window):
+        """"fr" is Filter Rows as well. The selection used to step over the
+        extras on the assumption that a query narrow enough to match one had
+        left no nodes to step onto — so Frame sat at the top of the list with
+        a node highlighted under it, and Enter added the node.
         """
         popup = self._popup(window)
-        popup._search.setText("fra")
-        assert any("Filter Page" in text for text in labels(popup))
+        popup._search.setText("fr")
+        assert any("Filter Rows" in text for text in labels(popup))
         assert popup._list.currentRow() == 0
         assert popup._list.currentItem().data(EXTRA_ROLE) == "frame"
 
     def test_an_extra_that_does_not_match_is_not_selected(self, window):
         """Only *listed* extras win the top row, and one is only listed
-        when the query is inside its label — which is a stricter match
-        than the fuzzy one the nodes are found by."""
+        when the query is inside its label."""
         popup = self._popup(window)
         popup._search.setText("filter")
         assert all(item.data(EXTRA_ROLE) is None for item in rows(popup))

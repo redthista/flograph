@@ -138,7 +138,8 @@ def _fail(node, given):
     signals.failed.connect(lambda _node, error: failed.append(error))
     run = NodeRunnable(node.id, node.source, node.params, given,
                        list(node.spec.outputs), CancellationToken(), signals)
-    signals.logged.connect(lambda _node, line, _stream: said.append(line))
+    signals.logged.connect(
+        lambda _node, box: said.extend(line for line, _stream in box.take()))
     run.run()
     return failed[0] if failed else None, [*said, *run.lost.lines()]
 
@@ -215,17 +216,17 @@ def _sheet(formula=""):
 @pytest.mark.parametrize("type_id, settings, given, told", [
     ("io.table", {"data": _sheet()}, {}, "'v' has '<value>', which can't be"),
     ("viz.goal_card", {}, {"value": "Haversham 04/25/2026"},
-     "ValueError: 'value' isn't a number: '<value>'"),
+     "'value' isn't a number: '<value>'"),
     ("viz.goal_card", {}, {"value": 1, "comparison": "O'Haversham"},
-     "ValueError: 'comparison' isn't a number: \"<value>\""),
+     "'comparison' isn't a number: \"<value>\""),
     ("ml.one_hot_encode", {"columns": "v", "handle_unknown": "error"},
      {"table": pd.DataFrame({"v": ["Haversham", "n"]}), "encoder": {
          "kind": "flograph.onehot", "columns": {"v": ["n"]}}},
-     "ValueError: 'v' has values the encoder never saw: <value>"),
+     "'v' has values the encoder never saw: <value>"),
     ("connect.http_request", {"url": "http://x.test/a"}, {},
-     "ValueError: GET http://x.test/a → 500: <value>"),
+     "GET http://x.test/a → 500: <value>"),
     ("connect.rest_paginate", {"url": "http://x.test/a"}, {},
-     "ValueError: page 1: 500 <value>"),
+     "page 1: 500 <value>"),
 ])
 def test_nor_from_steps_that_take_no_column(library, monkeypatch, type_id,
                                             settings, given, told):

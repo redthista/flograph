@@ -117,6 +117,23 @@ class TestApply:
         assert window.lightness() < 70
         assert text.lightness() > 180
 
+    def test_an_open_code_editor_changes_its_background_too(self, qapp, qtbot):
+        """It went on dark after a switch to light, under dark text
+        (flograph issue #193)."""
+        from flograph.ui.editor import code_editor
+        theme.apply_theme(qapp, "dark")
+        editor = code_editor.CodeEditor()
+        qtbot.addWidget(editor)
+        editor.resize(400, 200)
+        editor.show()
+        for pref in ("light", "dark", "light"):
+            theme.apply_theme(qapp, pref)
+            qapp.processEvents()
+            picture = editor.grab().toImage()
+            assert picture.pixelColor(
+                picture.width() - 40, picture.height() - 40).name() == \
+                code_editor.EDITOR_BG.name()
+
     def test_disabled_text_is_still_legible_in_dark(self, qapp):
         theme.apply_theme(qapp, "dark")
         pal = qapp.palette()

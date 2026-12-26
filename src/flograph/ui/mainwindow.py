@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import json
 import re
 import time
@@ -19,8 +20,8 @@ from PySide6.QtOpenGLWidgets import QOpenGLWidget
 from PySide6.QtWidgets import (
     QApplication, QColorDialog, QDockWidget, QFileDialog, QGraphicsItem,
     QInputDialog, QLabel, QLineEdit, QMainWindow, QMenu,
-    QMessageBox, QPlainTextEdit, QProgressBar, QProgressDialog,
-    QSizePolicy, QStackedWidget, QTabWidget, QTextEdit,
+    QMessageBox, QProgressBar, QProgressDialog,
+    QSizePolicy, QStackedWidget, QTabWidget,
     QToolBar, QToolButton, QVBoxLayout, QWidget,
 )
 
@@ -41,6 +42,7 @@ from flograph.core.reportlinks import (
 from flograph.core import dotenv
 from flograph.core import serialization
 from flograph.core.corrections import number as version_number
+from flograph.core import boxes
 from flograph.core import user_nodes
 from flograph.engine import date_order
 from flograph.engine import (
@@ -56,7 +58,8 @@ from .commands import (
     DuplicatePageCommand, RemovePageCommand, RenamePageCommand,
     ReorderPagesCommand, SetPageColorCommand,
     SetActiveCommand, SetExclusiveCommand, SetFrameCanvasCommand,
-    SetFrameFlagCommand, SetFrameSourceCommand, SetItemCanvasCommand,
+    SetFrameCollapsedCommand, SetFrameFlagCommand, SetFrameSourceCommand,
+    SetItemCanvasCommand,
     SetBypassCommand, SetDropOutputCommand, SetManualCommand,
     SetFrozenCommand, SetLabelCommand, SetLockedCommand, SetParamCommand,
 )
@@ -97,11 +100,15 @@ RUN_TICK_MS = 500
 # Silence longer than this earns a mention. A node reporting progress or
 # writing to the log is never called quiet, however slow it is.
 QUIET_NODE_AFTER_S = 10.0
+# How long a message that was given a time stays on the status line while a run
+# has its own line to show there.
+MESSAGE_STANDS_S = 4.0
 # On the status line while Run waits for a slow drive to say whether the
 # source files have changed.
 CHECKING_SOURCES = "Checking source files…"
 
 from .stats_window import StatsWindow
+from .stopped import StoppedSteps
 from .busy import busy
 from .settings_dialog import SettingsDialog
 from .docs import DocsWindow
@@ -135,13 +142,16 @@ class MainWindow(QMainWindow):
         self.scene = NodeGraphScene(self.graph, self.undo_stack,
                                     registry=registry, parent=self)
         self.scene.confirm_collapsed_delete = self._confirm_collapsed_delete
+        self.scene.confirm_box_delete = self._confirm_box_delete
         self.view = NodeGraphView(self.scene)
-        # Find Node searches every canvas; a hit on another canvas tab has to
-        # change tabs to be seen, which only the window can do
-        self.view.search_bar.reveal_requested.disconnect(self.view.go_to_node)
-        self.view.search_bar.reveal_requested.connect(self._go_to_node)
+        # Find Node searches every canvas and page; a hit on another tab has
+        # to change tabs to be seen, which only the window can do
+        self.view.search_bar.go_requested.disconnect(self.view.go_to_hit)
+        self.view.search_bar.go_requested.connect(self._go_to_hit)
         self.view.search_bar.page_memory = (
             lambda: self._current_page_id, self._back_to_page)
+        self.view.search_bar.results = lambda: self.engine.cache
+        self.view.search_bar.on_canvas = self._edit_from_find
         self._canvas_stack = QStackedWidget()
         self._canvas_stack.addWidget(self.view)
         # built the first time it is asked for — see show_start_screen
@@ -270,11 +280,11 @@ class MainWindow(QMainWindow):
         # could not store — so a flow that always holds one is told once,
         # not on every Ctrl+S.
         self._unsaved_told: set[str] = set()
-        # Set at the start of a bundled save: the undo index the archive
-        # snapshot was taken at (clean is marked only if editing has not
-        # moved past it by the time the write lands), and whether a legacy
-        # side-car folder was there to fold in (for the status message).
-        self._save_clean_index = 0
+        # Whether anything changed since the last save took its snapshot of
+        # the flow: the file it writes doesn't have that.
+        self._edited_since_snapshot = False
+        # Set at the start of a save: whether a legacy side-car folder was
+        # there to fold in (for the status message).
         self._folded_sidecar = False
         # Nodes whose cached value a just-opened project is still warming for
         # its cards; while the watch is active the restore busy-bar is up.
@@ -443,6 +453,7 @@ class MainWindow(QMainWindow):
         self._wire_pages()
         # bound method (not a lambda): Qt auto-disconnects it on deletion
         self.undo_stack.cleanChanged.connect(self._on_clean_changed)
+        self.undo_stack.indexChanged.connect(self._on_edited)
         self._zoom_indicator = QToolButton(self)
         self._zoom_indicator.setAutoRaise(True)
         self._zoom_indicator.setText("100%")
@@ -498,6 +509,7 @@ class MainWindow(QMainWindow):
         self._status_timer = QTimer(self)
         self._status_timer.setSingleShot(True)
         self._status_timer.timeout.connect(lambda: self.show_status(""))
+        self._status_stands_until = 0.0     # on the monotonic clock
         self._update_title()
         # captured before any saved layout is applied, so "reset window
         # layout" has a real default to go back to rather than a guess --
@@ -554,13 +566,18 @@ class MainWindow(QMainWindow):
                 self.engine.history.add(record)
         self.undo_stack.resetClean()
         self._update_title()
-        self.show_status(note, 12000)
+        self.show_status(" · ".join(filter(None, (
+            note, self._recovered_note(loaded)))), 12000)
 
     def watch_for_stalls(self) -> None:
         """Notice when the window stops answering and, once it answers
         again, say for how long and what it was doing (ui/perf.py). Only
-        the real app turns this on — a test window has no one to tell."""
+        the real app turns this on — a test window has no one to tell. The
+        same goes for giving the window its turn beside steps that loop in
+        Python (ui/lock_share.py)."""
+        from .lock_share import LockShare
         from .perf import StallWatchdog
+        self.lock_share = LockShare(self.engine, self)
         self.stall_watchdog = StallWatchdog(self)
         self.stall_watchdog.stalled.connect(self._on_stall)
         self.stall_watchdog.start()
@@ -596,8 +613,9 @@ class MainWindow(QMainWindow):
         elif self._stop_left_something:
             self._stop_left_something = False
             if not self.engine.active:
-                self.show_status("Stopped — the background work has "
-                                 "finished; nothing from it was kept", 5000)
+                self._show_until_a_run(
+                    "Stopped — the background work has finished; nothing "
+                    "from it was kept", 5000)
 
     def show_status(self, message: str, timeout: int = 0) -> None:
         """Say something on the status line, optionally for `timeout` ms.
@@ -609,6 +627,8 @@ class MainWindow(QMainWindow):
         countdown the last one was running on.
         """
         self._status_timer.stop()
+        self._status_stands_until = (
+            time.monotonic() + min(timeout / 1000, MESSAGE_STANDS_S))
         self._status_label.setText(message)
         # a narrow window cuts a long line off
         self._status_label.setToolTip(message)
@@ -822,6 +842,13 @@ class MainWindow(QMainWindow):
         self.inspector_panel.fixes_for = self._fixes_for
         self.inspector_panel.why_stopped = self._why_stopped
         self.inspector_panel.fix_requested.connect(self._put_fix_in_front)
+        self.stopped_steps = StoppedSteps(self)
+        self.inspector_panel.stopped_rows = self.stopped_steps.rows
+        self.inspector_panel.own_line = self.stopped_steps.own_line
+        self.inspector_panel.go_requested.connect(self.stopped_steps.go_to)
+        self.inspector_panel.code_requested.connect(
+            self.stopped_steps.show_code)
+        self.editor_panel.failure_of = self.stopped_steps.in_code
         self.inspector_dock = QDockWidget("Inspector", host)
         self.inspector_dock.setObjectName("dock_inspector")
         self.inspector_dock.setWidget(self.inspector_panel)
@@ -979,8 +1006,11 @@ class MainWindow(QMainWindow):
                                     "paste", lambda: self._paste(
                                         self._cursor_scene_pos())))
         self.action_duplicate = act("Duplicate", QKeySequence("Ctrl+D"),
-                                    self._duplicate)
-        self.action_rename = act("Rename Node", Qt.Key_F2, self._rename_selected)
+                                    lambda: self._smart_edit(
+                                        "duplicate", self._duplicate))
+        self.action_rename = act("Rename Node", Qt.Key_F2,
+                                 lambda: self._smart_edit(
+                                     "rename", self._rename_selected))
         self.action_bypass = act("Bypass Node", QKeySequence("Ctrl+B"),
                                  self._toggle_bypass_selected)
         # canvas only, like Select All: Ctrl+B belongs to whatever text box
@@ -988,7 +1018,8 @@ class MainWindow(QMainWindow):
         self.action_bypass.setShortcutContext(Qt.WidgetWithChildrenShortcut)
         self.view.addAction(self.action_bypass)
         self.action_select_all = act(
-            "Select All", QKeySequence.SelectAll, self._select_all_nodes)
+            "Select All", QKeySequence.SelectAll,
+            lambda: self._smart_edit("selectAll", self._select_all_nodes))
         # scoped to the canvas so Ctrl+A keeps selecting text in the code
         # editor, the data table, and any other focused widget
         self.action_select_all.setShortcutContext(Qt.WidgetWithChildrenShortcut)
@@ -1018,6 +1049,8 @@ class MainWindow(QMainWindow):
                                        self._run_selected)
         self.action_cancel = act("Cancel", Qt.Key_Escape, self.engine.cancel)
         self.action_cancel.setEnabled(False)
+        self.action_next_stopped = act("Next Stopped Step", Qt.Key_F8,
+                                       self.stopped_steps.go_next)
         self.action_reset_caches = act("Reset Caches", QKeySequence("Ctrl+Shift+R"),
                                        self._reset_caches)
         self.action_reset_selected_caches = act(
@@ -1089,7 +1122,7 @@ class MainWindow(QMainWindow):
 
         run_menu = self._menu_root.addMenu("&Run")
         for action in (self.action_run, self.action_run_selected,
-                       self.action_cancel):
+                       self.action_cancel, self.action_next_stopped):
             run_menu.addAction(action)
         run_menu.addSeparator()
         for action in (self.action_reset_selected_caches,
@@ -1651,18 +1684,11 @@ class MainWindow(QMainWindow):
             scene.lod_threshold = self.lod_threshold
             scene.refresh_lod_settings()
 
-    def _smart_edit(self, text_method: str, canvas_fn) -> None:
-        """Route Ctrl+Z/X/C/V to the focused text widget when there is one,
-        to a focused spreadsheet grid for cut/copy/paste, and to the canvas
-        otherwise."""
-        widget = QApplication.focusWidget()
-        if isinstance(widget, (QPlainTextEdit, QTextEdit, QLineEdit)):
-            getattr(widget, text_method)()
-            return
-        grid = self._focused_spreadsheet()
-        if grid is not None and text_method in ("cut", "copy", "paste"):
-            {"cut": grid.cut_selection, "copy": grid.copy_selection,
-             "paste": grid.paste_clipboard}[text_method]()
+    def _smart_edit(self, what: str, canvas_fn) -> None:
+        """An Edit command goes to the text box or the table with the
+        keyboard, and to the canvas when that is what it is for."""
+        from .edit_commands import taken
+        if taken(self, what):
             return
         # A param edit still waiting on the typing timer has not reached the
         # undo stack yet, so undoing now would step over it and revert
@@ -1671,26 +1697,44 @@ class MainWindow(QMainWindow):
         canvas_fn()
 
     @staticmethod
-    def _focused_spreadsheet():
-        """The SpreadsheetView owning focus (itself or an ancestor of the
-        focus widget), or None."""
-        from .spreadsheet import SpreadsheetView
-        widget = QApplication.focusWidget()
-        while widget is not None:
-            if isinstance(widget, SpreadsheetView):
-                return widget
-            widget = widget.parentWidget()
-        return None
+    def _take_in_typing() -> None:
+        """Have the box with the keyboard hand over what is typed in it, on a
+        card or a tile too. A table's cell, a number and most text boxes only
+        do so as they lose the keyboard, so it is taken away and given back:
+        without it the next Backspace would be for the step on the canvas.
+        """
+        import shiboken6
+        from PySide6.QtWidgets import (QAbstractSpinBox, QComboBox,
+                                       QPlainTextEdit)
 
-    def _flush_pending_edits(self) -> None:
-        """Force a still-open grid cell editor to commit before a run reads
-        node.params. Qt only commits a cell's editor on Tab/click-away/
-        FocusOut, so a value just typed and not yet closed off is invisible
-        to node.params — and so to the very run meant to pick it up. F5/F6
-        and the run-node menu actions don't touch focus on their own, so
-        without this a run can silently execute against stale data."""
-        if self._focused_spreadsheet() is not None:
-            QApplication.focusWidget().clearFocus()
+        from .canvas.node_item import CardTextEditor
+        from .edit_commands import keyboard_widget
+        from .spreadsheet import SpreadsheetView
+        box = back = keyboard_widget()
+        if isinstance(box, CardTextEditor):
+            return      # it would close; _take_in_edits asks it for its text
+        if not isinstance(box, (QAbstractSpinBox, QComboBox, QLineEdit,
+                                QPlainTextEdit)):
+            return
+        while back is not None and not isinstance(back, SpreadsheetView):
+            back = back.parentWidget()
+        back = back or box      # a cell's box is gone once it is taken in
+        holder = QApplication.focusWidget()     # for a card or tile, the view
+        holder.clearFocus()
+        for widget in (holder, back):
+            if shiboken6.isValid(widget) and widget.isVisible():
+                widget.setFocus()
+
+    def _take_in_edits(self) -> None:
+        """Have the flow hold what is still being typed. F5 and Ctrl+S don't
+        touch focus on their own, so without this a run or a save silently
+        goes by the value from before."""
+        self._take_in_typing()
+        # An open note stays open while another program is in front, and no
+        # box has the keyboard then.
+        for item in self.scene.node_items.values():
+            if item._note_editor_widget is not None:
+                item._note_editor_widget.take_in()
         # Same hazard, different editor: a text param is held back until
         # typing pauses, so hitting F5 mid-word would otherwise run against
         # the value as it was one keystroke ago. Floating node windows carry
@@ -1700,6 +1744,11 @@ class MainWindow(QMainWindow):
         self.params_panel.flush_pending()
         for window in list(self._node_windows.values()):
             window.flush_pending()
+
+    def _flush_pending_edits(self) -> None:
+        """Before a run: take in what is being typed, and say what is held
+        back on purpose."""
+        self._take_in_edits()
         # A Table holding edits until Submit runs on what was last
         # submitted — on purpose, but it should not look like the edits
         # were lost, so say so.
@@ -1737,7 +1786,7 @@ class MainWindow(QMainWindow):
             self._update_run_status()
             return
         if message:
-            self.show_status(message, 15000)
+            self._show_until_a_run(message, 15000)
 
     def _on_disk_pressure(self, message: str) -> None:
         """Said once when the project's drive is running out of room.
@@ -1750,7 +1799,7 @@ class MainWindow(QMainWindow):
             self._update_run_status()
             return
         if message:
-            self.show_status(message, 15000)
+            self._show_until_a_run(message, 15000)
 
     def _mark_heavy_nodes(self, under_pressure: bool) -> None:
         """Amber the few steps holding the most, or clear every mark.
@@ -1785,7 +1834,7 @@ class MainWindow(QMainWindow):
         self._run_bar.setValue(0)
         self._run_bar.show()
         self._run_tick.start()
-        self.show_status("Running…")
+        self._show_run_line("Running…")
 
     def _run_node_begin(self, node_id: str, label: str,
                         index: int, total: int) -> None:
@@ -1816,6 +1865,18 @@ class MainWindow(QMainWindow):
                 self._run_prior = self.engine.history.last_wall_time(remaining)
                 self._run_fraction = node.progress
         self._update_run_status()
+
+    def _show_run_line(self, line: str) -> None:
+        """What the run is doing, unless something else was said a moment
+        ago: written over every half second, nobody could read it."""
+        if time.monotonic() >= self._status_stands_until:
+            self.show_status(line)
+
+    def _show_until_a_run(self, message: str, timeout: int) -> None:
+        """Say what the line of a run may replace at once: how the last run
+        ended, or a warning that the line itself carries on."""
+        self.show_status(message, timeout)
+        self._status_stands_until = 0.0
 
     def _run_end(self) -> None:
         self._run_tick.stop()
@@ -1881,7 +1942,7 @@ class MainWindow(QMainWindow):
             parts.append(self._run_pressure_note)
         if self._disk_note:
             parts.append(self._disk_note)
-        self.show_status("  ·  ".join(parts))
+        self._show_run_line("  ·  ".join(parts))
         completion = self._run_completion()
         self._run_bar.setValue(int(100 * completion))
         title_bar = getattr(self, "_title_bar", None)
@@ -1971,7 +2032,7 @@ class MainWindow(QMainWindow):
         run that had done its work (issue #144)."""
         self._sources_found = None
         if not self.graph.nodes:
-            self.show_status("There is nothing to run yet", 4000)
+            self._show_until_a_run("There is nothing to run yet", 4000)
             return
         left_out = (
             (why.switched_off, "node is switched off",
@@ -2005,7 +2066,7 @@ class MainWindow(QMainWindow):
                 message += f" · {', '.join(aside)}"
         if why.missing:
             message += f" · {self._missing_sources(why.missing)}"
-        self.show_status(message, 15000 if why.missing else 8000)
+        self._show_until_a_run(message, 15000 if why.missing else 8000)
 
     # --------------------------------------------------------------- wiring
 
@@ -2037,7 +2098,7 @@ class MainWindow(QMainWindow):
             self._run_had_output = True
             self._update_run_status()
 
-        def on_node_logged(node_id: str, line: str, stream: str) -> None:
+        def on_node_logged(node_id: str, lines: list) -> None:
             # A node writing to the log is alive even if it reports no
             # fraction, so it should not be called quiet — see _run_status.
             self._run_last_output = time.monotonic()
@@ -2054,6 +2115,8 @@ class MainWindow(QMainWindow):
                 action.setEnabled(not busy and not self.start_screen_visible)
             self._run_end()
             message = "Run finished" if ok else "Run finished with errors"
+            stopped = self.stopped_steps.of_run()
+            message += stopped
             lost = sum(1 for n in self._ran_this_run
                        if n in self.graph.nodes and self.graph.nodes[n].lost)
             if lost:
@@ -2070,10 +2133,12 @@ class MainWindow(QMainWindow):
                     + ("node is on an older result: " if len(pins) == 1
                        else "nodes are on older results: ")
                     + self._node_names(self._down_the_canvas(pins)))
+            if stopped and (key := self.stopped_steps.key()):
+                message += f" · {key} goes through what stopped"
             if busy:
                 message += f" · {CHECKING_SOURCES}"
-            self.show_status(message, 0 if busy
-                             else 15000 if pins or note or lost else 5000)
+            self._show_until_a_run(message, 0 if busy else 15000
+                                   if pins or note or lost or stopped else 5000)
             # Stop ended the run without waiting for what was still running
             # (AE5); say so rather than leave a busy light unexplained.
             self._say_what_stop_left()
@@ -2114,7 +2179,7 @@ class MainWindow(QMainWindow):
         engine.node_failed.connect(
             lambda node_id, _error: self._failed_this_run.append(node_id))
         engine.node_progress.connect(on_node_progress)
-        engine.node_log.connect(on_node_logged)
+        engine.node_lines.connect(on_node_logged)
         engine.run_finished.connect(on_finished)
         engine.node_succeeded.connect(self._refresh_managed_files)
         engine.run_finished.connect(self._persist_managed_files)
@@ -2155,6 +2220,18 @@ class MainWindow(QMainWindow):
             lambda _order: self._note_report_change(None))
         self.graph.events.preview_enabled_changed.connect(
             self._on_preview_enabled_changed)
+
+        # A wiki card shows a folder, which changes without anything in the
+        # flow changing: it looks again after every Run, and when a wire
+        # comes or goes.
+        self._wiki_look = QTimer(self)
+        self._wiki_look.setSingleShot(True)
+        self._wiki_look.setInterval(0)
+        self._wiki_look.timeout.connect(self._look_at_wikis)
+        for told in (engine.run_finished, engine.nothing_to_run,
+                     self.graph.events.connected,
+                     self.graph.events.disconnected):
+            told.connect(lambda *_: self._wiki_look.start())
 
     def _wire_canvas(self) -> None:
         self.view.add_node_requested.connect(self._show_add_node_menu)
@@ -2674,10 +2751,23 @@ class MainWindow(QMainWindow):
             self._on_kpi_node_succeeded(node_id)
         elif kind in ("image", "pdf"):
             self._on_image_node_succeeded(node_id)
+        elif kind == "wiki":
+            item = self.scene.node_items.get(node_id)
+            if item is not None:
+                item.refresh_wiki()
         elif kind == "report":
             # Coalesced: a report re-reads every embed it names, and an open
             # lands a batch of them at once (see _refresh_report_cards).
             self._note_report_change(node_id)
+
+    def _look_at_wikis(self) -> None:
+        for node_id, node in self.graph.nodes.items():
+            if card_kind(node) == "wiki":
+                self._refresh_node_card(node_id)
+                for page in self._dashboard_pages.values():
+                    scene = getattr(page, "scene", None)
+                    if scene is not None:
+                        scene.refresh_node_tiles(node_id)
 
     # ------------------------------------------- cache data arriving late
 
@@ -3320,9 +3410,11 @@ class MainWindow(QMainWindow):
         shape_ids = [s.id for s in self.graph.shapes.values()
                      if s.canvas == page.id]
         if node_ids or frame_ids or shape_ids:
+            count = len(node_ids) + len(
+                boxes.contents(self.graph, frame_ids)[0])
             answer = QMessageBox.question(
                 self, "Delete canvas",
-                f"Delete “{page.title}” and the {len(node_ids)} node(s) "
+                f"Delete “{page.title}” and the {count} node(s) "
                 f"on it?\n\nUndo brings the canvas and everything on it "
                 f"back.")
             if answer != QMessageBox.Yes:
@@ -3338,41 +3430,11 @@ class MainWindow(QMainWindow):
         """Everything on one canvas, in the shape a copy makes — so
         duplicating a canvas tab (G12) goes through the paste path, which
         already builds fresh ids and re-points the wires among them."""
-        nodes = [n for n in self.graph.nodes.values() if n.canvas == canvas_id]
-        frames = [f for f in self.graph.frames.values()
-                  if f.canvas == canvas_id]
-        shapes = [s for s in self.graph.shapes.values()
-                  if s.canvas == canvas_id]
-        if not nodes and not frames and not shapes:
-            return None
-        ids = {n.id for n in nodes}
-        frame_ids = {f.id for f in frames}
-        return {
-            _CLIPBOARD_KEY: 1,
-            "nodes": [self._node_clip_entry(n) for n in nodes],
-            "connections": [{
-                "src": [c.src_node, c.src_port],
-                "dst": [c.dst_node, c.dst_port],
-            } for c in self.graph.connections.values()
-                if c.src_node in ids and c.dst_node in ids],
-            "frames": [{
-                "id": f.id, "root": True, "title": f.title,
-                "rect": list(f.rect), "color": f.color,
-                "collapsed": f.collapsed,
-                "expanded_size": (list(f.expanded_size)
-                                  if f.expanded_size else None),
-                "members": [m for m in f.members if m in ids],
-                "member_frames": [m for m in f.member_frames
-                                  if m in frame_ids],
-            } for f in frames],
-            "shapes": [{
-                "kind": s.kind, "rect": list(s.rect),
-                "hidden": s.hidden, "stroke": s.stroke, "fill": s.fill,
-                "stroke_width": s.stroke_width, "dashed": s.dashed,
-                "text": s.text, "text_color": s.text_color,
-                "font_size": s.font_size, "flip": s.flip,
-            } for s in shapes],
-        }
+        nodes, frames, shapes = (
+            [item.id for item in items.values() if item.canvas == canvas_id]
+            for items in (self.graph.nodes, self.graph.frames,
+                          self.graph.shapes))
+        return self._payload_of(nodes, frames, shapes, roots=set(frames))
 
     # ------------------------------- a frame as a model canvas (G13)
     #
@@ -3462,8 +3524,11 @@ class MainWindow(QMainWindow):
         item = self.scene.frame_items.get(frame_id)
         if frame is None or item is None or frame.own_canvas:
             return
+        # A folded one is opened first (flograph issue #151): it would go on
+        # hiding its steps on the canvas they move to. What it holds is what
+        # it wrote down, not what it happens to be parked over.
         node_ids, frame_ids = self.scene.frame_contents(item)
-        region = item.scene_rect()
+        region = item.expanded_rect()
         shape_ids = [
             shape_id for shape_id, shape_item in self.scene.shape_items.items()
             if self.scene.on_canvas(self.graph.shapes.get(shape_id))
@@ -3472,17 +3537,25 @@ class MainWindow(QMainWindow):
                     kind=CANVAS_KIND, color=frame.color)
         ports = self._crossing_ports(set(node_ids))
         self.undo_stack.beginMacro("turn into a model canvas")
-        self.undo_stack.push(AddPageCommand(self.graph, page))
-        for kind, ids in (("node", node_ids), ("frame", frame_ids),
-                          ("shape", shape_ids)):
-            for item_id in ids:
-                self.undo_stack.push(SetItemCanvasCommand(
-                    self.graph, kind, item_id, page.id))
-        self.undo_stack.push(SetFrameCanvasCommand(
-            self.graph, frame_id, page.id, ports=ports,
-            box_size=(COMPACT_W, COMPACT_MIN_H)))
-        self._push_canvas_pages_first()
-        self.undo_stack.endMacro()
+        try:
+            if frame.collapsed:
+                self.undo_stack.push(SetFrameCollapsedCommand(
+                    self.graph, frame_id, False))
+            self.undo_stack.push(AddPageCommand(self.graph, page))
+            with self.scene.one_sweep():
+                for kind, ids in (("node", node_ids), ("frame", frame_ids),
+                                  ("shape", shape_ids)):
+                    for item_id in ids:
+                        self.undo_stack.push(SetItemCanvasCommand(
+                            self.graph, kind, item_id, page.id))
+            self.undo_stack.push(SetFrameCanvasCommand(
+                self.graph, frame_id, page.id, ports=ports,
+                box_size=(COMPACT_W, COMPACT_MIN_H)))
+            self._push_canvas_pages_first()
+        finally:
+            # one left open would take in all that is done from here on, and
+            # nothing could be undone any more
+            self.undo_stack.endMacro()
         self.show_status(
             f"“{frame.title}” is a model canvas now — double-click the box "
             f"to open it, or right-click ▸ Inputs and Outputs… to name its "
@@ -3539,24 +3612,26 @@ class MainWindow(QMainWindow):
                   max(bounds.height() + inset_y + inset_x, 160.0))
 
         self.undo_stack.beginMacro("turn back into a frame")
-        if nodes and (dx or dy):
-            self.undo_stack.push(MoveNodesCommand(self.graph, {
-                node.id: (node.pos, (node.pos[0] + dx, node.pos[1] + dy))
-                for node in nodes}))
-        for inner in frames:
-            x, y, width, height = inner.rect
-            self.undo_stack.push(UpdateFrameCommand(
-                self.graph, inner.id, rect=(x + dx, y + dy, width, height)))
-        for shape in shapes:
-            x, y, width, height = shape.rect
-            self.undo_stack.push(UpdateShapeCommand(
-                self.graph, shape.id, label="move shape",
-                rect=(x + dx, y + dy, width, height)))
-        for kind, items in (("node", nodes), ("frame", frames),
-                            ("shape", shapes)):
-            for item in items:
-                self.undo_stack.push(SetItemCanvasCommand(
-                    self.graph, kind, item.id, home))
+        with self.scene.one_sweep():
+            if nodes and (dx or dy):
+                self.undo_stack.push(MoveNodesCommand(self.graph, {
+                    node.id: (node.pos, (node.pos[0] + dx, node.pos[1] + dy))
+                    for node in nodes}))
+            for inner in frames:
+                x, y, width, height = inner.rect
+                self.undo_stack.push(UpdateFrameCommand(
+                    self.graph, inner.id,
+                    rect=(x + dx, y + dy, width, height)))
+            for shape in shapes:
+                x, y, width, height = shape.rect
+                self.undo_stack.push(UpdateShapeCommand(
+                    self.graph, shape.id, label="move shape",
+                    rect=(x + dx, y + dy, width, height)))
+            for kind, items in (("node", nodes), ("frame", frames),
+                                ("shape", shapes)):
+                for item in items:
+                    self.undo_stack.push(SetItemCanvasCommand(
+                        self.graph, kind, item.id, home))
         self.undo_stack.push(SetFrameCanvasCommand(self.graph, frame_id, ""))
         # after the conversion put the remembered region back: the block is
         # laid out from here now, so the frame is sized to what it holds
@@ -3627,6 +3702,19 @@ class MainWindow(QMainWindow):
         elif fence is not None:
             self.view.scene().clearSelection()
             self.view.frame_content()
+        elif canvas_page is not None and self._all_out_of_view():
+            # what is on a box's canvas can be far from where the box is
+            self.scene.flush_rect_fit()
+            self.view.frame_content()
+
+    def _all_out_of_view(self) -> bool:
+        """Whether there is something on this canvas and none of it shows."""
+        shown = self.view.mapToScene(
+            self.view.viewport().rect()).boundingRect()
+        there = [item.sceneBoundingRect()
+                 for items in (self.scene.node_items, self.scene.frame_items)
+                 for item in items.values() if item.isVisible()]
+        return bool(there) and not any(map(shown.intersects, there))
 
     # --------------------------------------- how the bar was left (#3, #4)
 
@@ -4011,6 +4099,9 @@ class MainWindow(QMainWindow):
             self.show_status(
                 f"{self.graph.nodes[node_id].label}: {error.message}", 8000)
         self.editor_panel.on_node_failed(node_id, error)
+        if node_id in self._node_windows:
+            self._node_windows[node_id].editor_panel.on_node_failed(
+                node_id, error)
         node = self.graph.nodes.get(node_id)
         if node is not None and card_kind(node) == "grid":
             self._on_grid_node_succeeded(node_id)   # show what it stopped at
@@ -4216,13 +4307,38 @@ class MainWindow(QMainWindow):
             window = NodeWindow(self.graph, self.undo_stack, self.registry,
                                 node_id, cache=self.engine.cache, parent=self)
             window.save_as_user_node_requested.connect(self._save_as_user_node)
-            window.closed.connect(
-                lambda nid: self._node_windows.pop(nid, None))
+            window.editor_panel.failure_of = self.stopped_steps.in_code
+            window.editor_panel.show_failure()
+            self.engine.node_succeeded.connect(
+                window.editor_panel.on_node_succeeded)
+            window.closed.connect(self._on_node_window_closed)
             self._node_windows[node_id] = window
         window.show_tab(tab)
         window.show()
         window.raise_()
         window.activateWindow()
+
+    def _on_node_window_closed(self, node_id: str) -> None:
+        """Code typed in the window and not applied goes to the Code panel,
+        where closing flograph asks about it."""
+        window = self._node_windows.pop(node_id, None)
+        if window is None or not self.isVisible():
+            return      # flograph is closing, and has asked
+        code = window.editor_panel.unapplied().get(node_id)
+        if code is None:
+            return
+        name = self.graph.nodes[node_id].label
+        there = self.editor_panel.unapplied().get(node_id, code)
+        if there != code and QMessageBox.question(
+                self, "Code not applied",
+                f"The Code panel has other code for ‘{name}’ that isn't "
+                f"applied either. Put the code from this window in its place?",
+                QMessageBox.Yes | QMessageBox.No,
+                QMessageBox.No) != QMessageBox.Yes:
+            return
+        self.editor_panel.take_over(node_id, code)
+        self.show_status(f"The new code for ‘{name}’ isn't applied. The Code "
+                         f"panel has it now.", 8000)
 
     def _reveal_dock(self, dock: QDockWidget) -> None:
         """Open `dock` and bring it to the front of its tab group. show()
@@ -4251,10 +4367,6 @@ class MainWindow(QMainWindow):
                 self.undo_stack.push(SetLabelCommand(self.graph, node_id, new))
 
     def _rename_selected(self) -> None:
-        grid = self._focused_spreadsheet()
-        if grid is not None:   # F2 inside a table card edits the cell
-            grid.edit_current()
-            return
         items = self.scene.selected_node_items()
         if len(items) == 1:
             self._rename_node(items[0].node.id)
@@ -4702,7 +4814,9 @@ class MainWindow(QMainWindow):
                 if record is not None else None)
         return AppState(file_path=self._project_path or "",
                         running=self.engine.active, last_run=last,
-                        held=lambda nid: self.engine.run_flags().manual(nid))
+                        held=lambda nid: self.engine.run_flags().manual(nid),
+                        run_flags=self.engine.run_flags,
+                        has_result=self.engine.cache.has)
 
     def _button_input_ids(self, node) -> list[str]:
         """The input controls an Apply/Reset inputs button reaches."""
@@ -5147,7 +5261,7 @@ class MainWindow(QMainWindow):
             extras.append(("Paste File" if len(files) == 1
                            else "Paste Files", "paste"))
         elif self._clipboard_has_image():
-            extras.append(("Paste Image", "paste"))
+            extras.append(("Paste Image", "picture"))
         self._palette_scene_pos = scene_pos
         self._pending_wire = None
         self._palette_popup.popup_at(global_pos, extras=tuple(extras))
@@ -5159,6 +5273,8 @@ class MainWindow(QMainWindow):
             self._add_frame_at(self._palette_scene_pos)
         elif key == "paste":
             self._paste(self._palette_scene_pos)
+        elif key == "picture":
+            self._paste_clipboard_image(self._palette_scene_pos)
 
     def _show_order_edge_menu(self, conn_id: str, global_pos: QPoint) -> None:
         """Right-clicking an order edge: what it does to the two nodes it
@@ -5212,6 +5328,7 @@ class MainWindow(QMainWindow):
             item.setSelected(True)
         collapsed = self.graph.frames[frame_id].collapsed
         menu = QMenu(self)
+        menu.setToolTipsVisible(True)       # why an entry is grey
         fold_action = menu.addAction("Expand frame" if collapsed
                                      else "Collapse frame")
         # Always offered, folded or not. The run glyph in the title bar is a
@@ -5269,11 +5386,8 @@ class MainWindow(QMainWindow):
             # a modified instance has local work in it that an update would
             # throw away, so it is shown greyed rather than hidden — the
             # point is to say why it isn't on offer
-            update_action.setEnabled(state["pristine"])
-            if not state["pristine"]:
-                update_action.setToolTip(
-                    "This copy has been edited, so updating it would discard "
-                    "those changes.")
+            update_action.setEnabled(not state["why_not"])
+            update_action.setToolTip(state["why_not"])
         save_component = menu.addAction("Save as component…")
         copy_action = menu.addAction("Copy")
         change_color = menu.addAction("Change colour…")
@@ -5337,10 +5451,15 @@ class MainWindow(QMainWindow):
         if item is not None and not item.isSelected():
             self.scene.clearSelection()
             item.setSelected(True)
-        payload = self._selection_payload()
-        if payload is None:
-            self.show_status("Nothing to save.", 4000)
-            return
+        # What the frame holds, and the drawings selected with it. Not a step
+        # selected beside it: the copies do not hold it, so they would count
+        # as changed from the start, and could never be updated.
+        payload = self._frame_payload(frame_id, [
+            i.shape_model.id for i in self.scene.selected_shape_items()])
+        beside = {i.node.id for i in self.scene.selected_node_items()}
+        beside |= {i.frame.id for i in self.scene.selected_frame_items()}
+        beside -= {entry["id"] for entry in
+                   (*payload["nodes"], *payload["frames"])}
         name, ok = QInputDialog.getText(
             self, "Save as component", "Name:", QLineEdit.Normal, frame.title)
         if not (ok and name.strip()):
@@ -5359,12 +5478,13 @@ class MainWindow(QMainWindow):
                 frames_dir, None, name.strip(), payload, overwrite=True)
         # stamp the frame we saved *from* as an instance of what it became,
         # so it reads as pristine rather than as an unrelated copy
-        self.undo_stack.push(SetFrameSourceCommand(
-            self.graph, frame_id, component_id,
-            user_frames.content_hash(payload)))
+        self._stamp_copy(frame_id, component_id, user_frames.read(
+            user_frames.path_for(frames_dir, component_id)), payload)
         self.library_tree.reload()
         self.show_status(
-            f"Saved component “{name.strip()}”.", 4000)
+            f"Saved component “{name.strip()}”."
+            + (" What was selected beside its frame is not in it."
+               if beside else ""), 6000 if beside else 4000)
 
     def _insert_component_at_view_center(self, component_id: str) -> None:
         center = self.view.mapToScene(self.view.viewport().rect().center())
@@ -5386,156 +5506,340 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "Insert failed", str(exc))
             return
         payload = data.get("payload", {})
-        fingerprint = user_frames.content_hash(payload)
         # land it under the cursor: shift by its own top-left corner
-        corners = [f.get("rect", [0, 0])[:2] for f in payload.get("frames", [])]
-        corners += [n.get("pos", [0, 0]) for n in payload.get("nodes", [])]
-        origin_x = min((c[0] for c in corners), default=0.0)
-        origin_y = min((c[1] for c in corners), default=0.0)
-        for entry in payload.get("frames", []):
-            entry["source"] = component_id
-            entry["source_fingerprint"] = fingerprint
-        self._insert_payload(
-            payload,
-            offset=(scene_pos.x() - origin_x, scene_pos.y() - origin_y),
-            label="insert component")
+        origin_x, origin_y = self._payload_corner(payload) or (0.0, 0.0)
+        self.undo_stack.beginMacro("insert component")
+        try:
+            built = self._insert_payload(
+                payload,
+                offset=(scene_pos.x() - origin_x, scene_pos.y() - origin_y),
+                label="insert component") or {"frames": []}
+            for entry, new_id in zip(payload.get("frames", []),
+                                     built["frames"]):
+                # not those inside it: they are part of this copy, and copies
+                # of nothing themselves
+                if entry.get("root", True):
+                    self._stamp_copy(new_id, component_id, data,
+                                     self._payload_built(payload, built))
+        finally:
+            self.undo_stack.endMacro()
+
+    def _payload_built(self, payload: dict, built: dict) -> dict:
+        """What `_insert_payload` made of a component. Not read off the canvas
+        by where things stand: a step of the user's that the new frame came to
+        lie over is not part of it."""
+        nodes = [built["nodes"].get(n["id"]) for n in payload.get("nodes", [])
+                 if not n.get("canvas")]
+        frames = [new_id for f, new_id in zip(payload.get("frames", []),
+                                              built["frames"])
+                  if not f.get("canvas")]
+        return self._payload_of(nodes, frames, [], set()) or {}
+
+    def _stamp_copy(self, frame_id: str, component_id: str, data: dict,
+                    current: dict) -> None:
+        """Record on a copy which component it came from, and how it is now."""
+        from flograph.core import user_frames
+        self.undo_stack.push(SetFrameSourceCommand(
+            self.graph, frame_id, component_id,
+            user_frames.content_hash(data["payload"]),
+            user_frames.file_id(data, component_id),
+            user_frames.copy_mark(current, frame_id,
+                                  self._usual_params(current))))
+
+    def _usual_params(self, payload: dict) -> dict:
+        """How the settings of these steps come, by type and code."""
+        return {(n["type"], n["code"] or ""):
+                self.graph.nodes[n["id"]].spec.default_params()
+                for n in payload.get("nodes", [])}
 
     def _component_state(self, frame_id: str) -> Optional[dict]:
         """Where a frame stands relative to the component it came from.
 
-        Returns None when it came from nowhere, or the library file it names
-        has since gone. Otherwise `pristine` says whether anything inside has
-        been edited since it was stamped, and `stale` whether the library
-        file has moved on. Only a frame that is both pristine and stale can
-        be updated: a modified one has local work in it that an update would
-        silently throw away.
+        Returns None when it came from nowhere, or that component is no
+        longer in the library. Otherwise `pristine` says whether everything
+        in it is as it was put in, and `stale` whether the library file has
+        moved on. A modified copy has local work in it that an update would
+        silently throw away: `why_not` says in words what stands in the way
+        of an update, and is empty when nothing does.
+
+        A copy that was only given a name or a colour of its own counts as
+        pristine, and `look` is what an update has to leave as it is. In a
+        copy from before `Frame.source_mark`, that can only be told while the
+        library's own are still the ones the copy was made with.
         """
         from flograph.core import user_frames
         from flograph.paths import user_frames_dir
         frame = self.graph.frames.get(frame_id)
         if frame is None or not frame.source:
             return None
-        path = user_frames.path_for(user_frames_dir(), frame.source)
-        try:
-            data = user_frames.read(path)
-        except user_frames.UserFrameError:
+        component_id, data = user_frames.find(
+            user_frames_dir(), frame.source, frame.source_id) or ("", {})
+        payload = data.get("payload", {})
+        for index, entry in enumerate(payload.get("frames", [])):
+            entry.setdefault("id", f"frame{index}")     # an old file's
+        root = user_frames.outer_frame(payload)
+        if not root or not frame.source_mark and any(
+                other.source == frame.source and other is not frame
+                and other.source_fingerprint == frame.source_fingerprint
+                and frame_id in [f["id"] for f in
+                                 self._frame_payload(other.id)["frames"]]
+                for other in self.graph.frames.values()):
+            # an earlier flograph stamped the frames inside a copy as well
             return None
-        library = user_frames.content_hash(data.get("payload", {}))
-        current = self._frame_content_hash(frame_id)
+        current = self._frame_payload(frame_id)
+        stamped = frame.source_fingerprint
+        own_look = stamped not in user_frames.stamps(current)
+        if own_look and not frame.source_mark:
+            for entry in current["frames"]:
+                if entry["id"] == frame_id:
+                    entry.update(title=root.get("title"),
+                                 color=root.get("color"))
+        changed = self._changed_in_copy(frame, current, payload)
+        stale = stamped not in user_frames.stamps(payload)
+        if not stale and frame.source_mark:
+            # What that hash does not cover, such as a step switched off, a
+            # description, or which of two like steps a wire goes to.
+            usual = self._usual_params(current)
+            for entry in payload.get("nodes", []):
+                kind = entry["type"], entry.get("code") or ""
+                if kind not in usual:
+                    spec = self._spec_here(entry)
+                    usual[kind] = spec.default_params() if spec else {}
+            stale = (user_frames.copy_mark(payload, root["id"], usual)
+                     != frame.source_mark and not self._missing_here(payload))
         return {
-            "component_id": frame.source,
-            "payload": data.get("payload", {}),
-            "library_fingerprint": library,
-            "pristine": current == frame.source_fingerprint,
-            "stale": library != frame.source_fingerprint,
+            "component_id": component_id,
+            "data": data,
+            "current": current,
+            "pristine": not changed,
+            "why_not": changed or (self._missing_here(payload) if stale
+                                   else ""),
+            "look": ({"title": frame.title, "color": frame.color}
+                     if own_look else {}),
+            "stale": stale,
         }
 
-    def _frame_content_hash(self, frame_id: str) -> str:
-        """Hash this frame as it stands now, via the clipboard payload —
-        the same shape, and so the same hash, the library file was written
-        from."""
+    def _changed_in_copy(self, frame, current: dict, library: dict) -> str:
+        """What an update would undo in this copy, in words, or ""."""
         from flograph.core import user_frames
-        keep = [i for i in self.scene.selectedItems()]
-        self.scene.clearSelection()
-        item = self.scene.frame_items.get(frame_id)
-        if item is not None:
-            item.setSelected(True)
-        payload = self._selection_payload() or {}
-        self.scene.clearSelection()
-        self.scene.select_items(keep)
-        return user_frames.content_hash(payload)
+        undone = "An update would undo that."
+        nodes = [self.graph.nodes[n["id"]] for n in current["nodes"]]
+        # neither is ever in a component, so it was done here
+        for held in ("frozen", "locked"):
+            for node in nodes:
+                if getattr(node, held):
+                    return f"“{node.label}” in this copy is {held}. {undone}"
+        changed = (
+            "Something in this copy was changed: a setting, a wire, a "
+            f"description, a drawing or what is switched off. {undone}")
+        if frame.source_mark:
+            mark = user_frames.copy_mark(current, frame.id,
+                                         self._usual_params(current))
+            return "" if mark == frame.source_mark else changed
+        if frame.source_fingerprint not in user_frames.stamps(current):
+            ids = {node.id for node in nodes}
+            if any(isinstance(value, str) and value in ids
+                   for node in nodes for value in node.params.values()):
+                return ("An earlier flograph put this copy in, and did not "
+                        "note whether one with a Goto and a From in it was "
+                        "changed. For the new version, put in a new copy.")
+            return changed
+        for own in user_frames.own_settings(current, frame.id, library):
+            named = self.graph.nodes.get(own)
+            name = (f"“{named.label}”" if named is not None
+                    else f"“{self.graph.frames[own].title}”"
+                    if own in self.graph.frames else "A drawing")
+            return (f"{name} in this copy is not as the component has it, "
+                    "such as switched off, with a description or in a "
+                    f"colour of its own. {undone}")
+        return ""
+
+    def _missing_here(self, library: dict) -> str:
+        """Which step of a component an update would have to leave out,
+        because nothing here can make it."""
+        for entry in library.get("nodes", []):
+            if self._spec_here(entry) is None:
+                name = entry.get("label") or entry["type"]
+                return (f"The component now has the step “{name}”, which "
+                        "does not load here. An update would leave it out.")
+        return ""
+
+    def _spec_here(self, entry: dict):
+        """What a component's step is on this PC, or None where it does not
+        load, as `_insert_payload` has it."""
+        try:
+            return (self.registry.maybe_get(entry["type"])
+                    if entry.get("code") is None
+                    else parse_spec(entry["code"], entry["type"]))
+        except Exception:
+            return None
+
+    def _frame_payload(self, frame_id: str, shapes=()) -> dict:
+        """This frame as it stands now, as the clipboard would carry it —
+        the same shape, and so the same hash, the library file was written
+        from. `shapes` are drawings to take along that lie on the canvas."""
+        nodes, frames = self.scene.frame_contents(
+            self.scene.frame_items[frame_id])
+        return self._payload_of(nodes, [frame_id, *frames], shapes,
+                                {frame_id})
 
     def _update_component_instance(self, frame_id: str) -> None:
         """Replace a frame's contents with the library's current version.
 
-        The instance's nodes are thrown away and rebuilt from the file, so
-        the wires reaching in from outside have to be re-made afterwards.
-        They are matched by node *label* and port name: every id in a
-        component is regenerated on insert, so ids cannot carry across, and a
-        label is what the user actually named the thing.
+        The copy's steps are thrown away and rebuilt from the file. The new
+        ones take the ids of those they stand in for
+        (`user_frames.carry_over`), so a dashboard tile, a From, a tab or a
+        name on an outer box goes on leading to them, and the wires from
+        outside are made again between the same ids. What leads to a step the
+        new version does not have, or one that could be either of two, is
+        counted and said. So are the names of steps that only their places
+        told apart.
         """
         from flograph.core import user_frames
+        from flograph.engine.introspect import orphaned_table_sheets
+        from .canvas.frame_item import COMPACT_MIN_H, COMPACT_W
+        from .commands import (RemoveFrameCommand, RemoveSelectionCommand,
+                               RemoveShapeCommand, SetTilePortCommand)
+        graph = self.graph
         state = self._component_state(frame_id)
-        frame = self.graph.frames.get(frame_id)
-        if state is None or frame is None:
+        if state is None:
             return
-        # transitive: a component can hold frames of its own now, and the old
-        # instance has to go completely or the update leaves the previous
-        # nesting standing alongside the new copy of it
-        item = self.scene.frame_items.get(frame_id)
-        if item is None:
+        if state["why_not"]:
+            self.show_status(state["why_not"], 6000)
             return
-        member_list, nested_frames = self.scene.frame_contents(item)
-        members = set(member_list)
-        crossings = []
-        for conn in self.graph.connections.values():
-            src_in, dst_in = conn.src_node in members, conn.dst_node in members
-            if src_in == dst_in:
-                continue        # wholly inside, or wholly outside
-            if src_in:
-                crossings.append(("out", self.graph.nodes[conn.src_node].label,
-                                  conn.src_port, conn.dst_node, conn.dst_port))
-            else:
-                crossings.append(("in", self.graph.nodes[conn.dst_node].label,
-                                  conn.dst_port, conn.src_node, conn.src_port))
-        origin = (frame.rect[0], frame.rect[1])
-        was_collapsed = frame.collapsed
-        payload = state["payload"]
-        for entry in payload.get("frames", []):
-            # only the component's own outer frame takes the instance's
-            # provenance and folded state; a frame nested inside it keeps
-            # whatever it was saved as. Absent "root" means a file written
-            # before components could nest, where the single frame is the
-            # root by definition.
-            if not entry.get("root", True):
-                continue
-            entry["source"] = state["component_id"]
-            entry["source_fingerprint"] = state["library_fingerprint"]
-            entry["collapsed"] = was_collapsed
-        corners = [f.get("rect", [0, 0])[:2] for f in payload.get("frames", [])]
-        corners += [n.get("pos", [0, 0]) for n in payload.get("nodes", [])]
-        off_x = origin[0] - min((c[0] for c in corners), default=0.0)
-        off_y = origin[1] - min((c[1] for c in corners), default=0.0)
+        frame, current = graph.frames[frame_id], state["current"]
+        payload = copy.deepcopy(state["data"]["payload"])
+        root = user_frames.outer_frame(payload)
+        corner = root.get("rect", (0.0, 0.0))[:2]
+        # folded or open as the copy is, whichever way it was saved, and with
+        # the switches of the copy: like its name, they are the user's own
+        closed = frame.collapsed or bool(frame.own_canvas)
+        root.update(state["look"], active=frame.active, manual=frame.manual)
+        if closed and not (root.get("collapsed") or root.get("own_canvas")):
+            # Folded from the start. Put in open and folded then, it took
+            # along whatever of the user's stood in the room it had freed.
+            size = root.get("rect", (0.0, 0.0, 300.0, 200.0))[2:]
+            root.update(
+                collapsed=True, expanded_size=size,
+                rect=(*corner, COMPACT_W, COMPACT_MIN_H),
+                members=[n["id"] for n in payload.get("nodes", [])
+                         if not n.get("canvas")],
+                member_frames=[f["id"] for f in payload["frames"]
+                               if f is not root and not f.get("canvas")])
+        # drawings in an ordinary frame are not part of it, and were not
+        # taken away either
+        payload["shapes"] = [s for s in payload.get("shapes", [])
+                             if s.get("canvas")]
+
+        members = {n["id"]: n["type"] for n in current["nodes"]}
+        old_frames = [f["id"] for f in current["frames"]]
+        crossings = [conn for conn in graph.connections.values()
+                     if (conn.src_node in members) != (conn.dst_node in members)]
+        # what a Table outside shows by such a wire, for one that is lost
+        sheets = {conn.id: orphaned_table_sheets(
+            graph, self.scene.output_cache, conn_ids=[conn.id])
+            for conn in crossings if self.scene.output_cache is not None}
+        canvases = {graph.frames[f].own_canvas for f in old_frames}
+        ids = user_frames.carry_over(current, frame_id, payload,
+                                     self._usual_params(current))
 
         self.undo_stack.beginMacro("update component")
-        # The members go explicitly rather than relying on the collapsed-frame
-        # rule: an expanded instance is being replaced just as thoroughly as a
-        # folded one, and leaving its old nodes behind would double them up.
-        # No confirm — nothing is being lost, it is rebuilt on the next line.
-        self.scene.delete_items(sorted(members), [],
-                                [frame_id] + list(nested_frames),
-                                confirm=False)
-        built = self._insert_payload(payload, offset=(off_x, off_y),
-                                     label="insert component")
-        if built is not None:
-            by_label = {}
-            for old_id, new_id in built["nodes"].items():
-                node = self.graph.nodes.get(new_id)
-                if node is not None:
-                    by_label.setdefault(node.label, new_id)
-            remade = 0
-            for side, label, port, other_node, other_port in crossings:
-                new_id = by_label.get(label)
-                if new_id is None or other_node not in self.graph.nodes:
-                    continue    # that node is gone from the new version
-                try:
-                    if side == "out":
-                        self.undo_stack.push(ConnectCommand(
-                            self.graph, new_id, port, other_node, other_port))
-                    else:
-                        self.undo_stack.push(ConnectCommand(
-                            self.graph, other_node, other_port, new_id, port))
-                    remade += 1
-                except Exception:
-                    continue    # the port no longer exists, or it would cycle
-            dropped = len(crossings) - remade
+        try:
+            # in the order of NodeGraphScene.delete_items, and for its reason
+            for old_id in old_frames:
+                self.undo_stack.push(RemoveFrameCommand(graph, old_id))
+            for shape in current["shapes"]:
+                self.undo_stack.push(RemoveShapeCommand(graph, shape["id"]))
+            self.undo_stack.push(RemoveSelectionCommand(
+                graph, [n for n in graph.nodes if n in members]))
+            built = self._insert_payload(
+                payload, offset=(frame.rect[0] - corner[0],
+                                 frame.rect[1] - corner[1]),
+                label="insert component", canvas=frame.canvas, ids=ids)
+            self._stamp_copy(frame_id, state["component_id"], state["data"],
+                             self._payload_built(payload, built))
+            item = self.scene.frame_items[frame_id]
+            if item.collapsed and not closed:
+                item.toggle_collapsed()
+            canvases -= {f.own_canvas for f in graph.frames.values()}
+            for page_id in canvases & set(graph.pages):
+                self.undo_stack.push(RemovePageCommand(graph, page_id))
+            tiles = [(page.id, tile, graph.nodes[tile.node_id])
+                     for page in graph.pages.values()
+                     for tile in page.tiles.values()
+                     if tile.node_id in members and tile.node_id in graph.nodes]
+            for page_id, tile, node in tiles:
+                # another kind of step now: the tile shows what this one gives
+                if is_tile_able(node) and (
+                        node.type_id != members[node.id]
+                        or tile.port and not node.spec.output(tile.port)):
+                    self.undo_stack.push(SetTilePortCommand(
+                        graph, page_id, tile.id, default_tile_port(node)))
+            lost, kept = [], []
+            for conn in crossings:
+                ends = (conn.src_node, conn.src_port,
+                        conn.dst_node, conn.dst_port)
+                # one that the new version has inside is not pushed out
+                if self._wire_fits(*ends) and not graph.input_connection(
+                        *ends[2:], include_links=False):
+                    self.undo_stack.push(ConnectCommand(graph, *ends))
+                else:
+                    lost.append(conn)
+            # a Table that lost its own wire and one that fed it a list: the
+            # sheet that goes with the first is the one to keep
+            for conn in sorted(lost, key=lambda conn: conn.dst_port == "table"):
+                for table_id, sheet in sheets.get(conn.id, ()):
+                    self.undo_stack.push(SetParamCommand(
+                        graph, table_id, "data", sheet, merge=False))
+                    kept.append(table_id)
+        finally:
             self.undo_stack.endMacro()
-            self.show_status(
-                f"Updated from “{state['component_id']}”."
-                + (f" {dropped} connection{'s' if dropped != 1 else ''} "
-                   "could not be remade." if dropped else ""), 6000)
-            return
-        self.undo_stack.endMacro()
+        led_to = {end for conn in crossings if conn not in lost
+                  for end in (conn.src_node, conn.dst_node)}
+        led_to |= {tile.node_id for _page_id, tile, _node in tiles}
+        unsure = dict.fromkeys(f"“{graph.nodes[i].label}”"
+                               for i in ids["by_place"] if i in led_to)
+        name = state["data"].get("name") or state["component_id"]
+        self.show_status(
+            f"Updated from “{name}”"
+            + (", keeping its own name and colour." if state["look"]
+               else ".")
+            + (f" {len(lost)} connection{'s' if len(lost) != 1 else ''} "
+               "could not be remade." if lost else "")
+            + self._left_leading_nowhere(members, old_frames)
+            + (f" Check the wires and tiles of {' and '.join(unsure)}: "
+               "several steps are alike, and only their places told them "
+               "apart." if unsure else "")
+            + "".join(f" “{graph.nodes[t].label}” kept what it showed."
+                      for t in dict.fromkeys(kept)), 6000)
+
+    def _left_leading_nowhere(self, nodes, frames) -> str:
+        """How much still names one of these steps ({id: type}) or frames that
+        is gone, for the end of a message. So does a tile whose step is now of
+        a type without anything that a tile can show."""
+        from .dashboard.tile_item import has_nothing_to_show
+        graph = self.graph
+        gone = {i for i in nodes if i not in graph.nodes}
+        gone |= {i for i in frames if i not in graph.frames}
+        counts = {
+            "dashboard tile": sum(
+                tile.node_id in gone or tile.node_id in nodes
+                and graph.nodes[tile.node_id].type_id != nodes[tile.node_id]
+                and has_nothing_to_show(tile, graph.nodes[tile.node_id])
+                for page in graph.pages.values()
+                for tile in page.tiles.values()),
+            "From step": sum(
+                node.params.get(param.name) in gone
+                for node in graph.nodes.values() for param in node.spec.params
+                if param.type == "node_ref"),
+            "named box port": sum(
+                port.node_id in gone for frame in graph.frames.values()
+                for port in frame.ports),
+            "tab": sum(page.frame in gone for page in graph.pages.values()),
+        }
+        said = [f"{count} {what}{'s' if count != 1 else ''}"
+                for what, count in counts.items() if count]
+        return f" Now leading nowhere: {', '.join(said)}." if said else ""
 
     def _rename_user_frame(self, component_id: str) -> None:
         from flograph.core import user_frames
@@ -5588,15 +5892,37 @@ class MainWindow(QMainWindow):
     def _confirm_collapsed_delete(self, titles: list, count: int) -> bool:
         """Deleting a folded frame deletes what is inside it, which the
         canvas cannot show — so say how much before doing it."""
+        return self._confirm_frame_delete(
+            titles, count,
+            "The frame is collapsed, so its contents go with it. "
+            "Expand it first to delete the frame on its own.")
+
+    def _confirm_box_delete(self, frames: list, count: int) -> bool:
+        """The same for a frame with a canvas of its own (G13), and for
+        folded ones deleted together with it."""
+        if not all(frame.own_canvas for frame in frames):
+            why = ("They are folded away or on a box's own canvas. To keep "
+                   "them, expand the frame and turn the box back into a "
+                   "frame first.")
+        elif len(frames) > 1:
+            why = ("They are on the boxes' own canvases. To keep them, turn "
+                   "the boxes back into frames first.")
+        else:
+            why = ("They are on the box's own canvas. To keep them, turn it "
+                   "back into a frame first.")
+        return self._confirm_frame_delete(
+            [frame.title for frame in frames], count, why)
+
+    def _confirm_frame_delete(self, titles: list, count: int,
+                              why: str) -> bool:
         names = ", ".join(f"“{t}”" for t in titles) or "this frame"
+        inside = (f"the {count} node{'s' if count != 1 else ''} inside"
+                  if count else "what is inside")
         box = QMessageBox(self)
         box.setWindowTitle("Delete frame")
         box.setIcon(QMessageBox.Warning)
-        box.setText(f"Delete {names} and the "
-                    f"{count} node{'s' if count != 1 else ''} inside?")
-        box.setInformativeText(
-            "The frame is collapsed, so its contents go with it. "
-            "Expand it first to delete the frame on its own.")
+        box.setText(f"Delete {names} and {inside}?")
+        box.setInformativeText(why)
         box.setStandardButtons(QMessageBox.Cancel | QMessageBox.Yes)
         box.setDefaultButton(QMessageBox.Cancel)
         return box.exec() == QMessageBox.Yes
@@ -5801,6 +6127,11 @@ class MainWindow(QMainWindow):
                     "Put the control back to the value the flow has.")
             control_reset_action = menu.addAction("Reset to Default")
             control_reset_action.setEnabled(ca.differs_from_default(node))
+        copy_table_action = None
+        if not many and self.scene.node_items[node_id].offers_copy_table():
+            from .table_copy import COPY_TABLE_TIP
+            copy_table_action = menu.addAction("Copy Table")
+            copy_table_action.setToolTip(COPY_TABLE_TIP)
         copy_image_action = copy_base64_action = None
         if not many and self._node_picture(node_id) is not None:
             copy_image_action = menu.addAction("Copy Image")
@@ -6032,6 +6363,8 @@ class MainWindow(QMainWindow):
                   control_reset_action: cb.reset}[chosen]
             if op(self.graph, self.undo_stack, node_id):
                 self._rerun_controls([node_id])
+        elif copy_table_action is not None and chosen is copy_table_action:
+            self.scene.node_items[node_id].copy_table()
         elif copy_image_action is not None and chosen is copy_image_action:
             self._copy_node_picture(node_id)
         elif copy_base64_action is not None and chosen is copy_base64_action:
@@ -6106,27 +6439,38 @@ class MainWindow(QMainWindow):
 
         Searching is a model-canvas act, so a dashboard or report page steps
         aside for it: opening the bar over a hidden canvas would look like
-        the menu item doing nothing.
+        the menu item doing nothing. Esc in the bar goes back to it.
         """
+        page_id = None if self._on_canvas_tab else self._current_page_id
         self._onto_the_canvas()
-        self.view.open_search()
+        self.view.open_search(page_id)
 
     def _go_to_node(self, node_id: str) -> None:
         """Select a node and bring the model canvas to it — the Goto/From
         'Go to Connected Node' menu jumps here without the user having to
-        hunt for it by eye across a big graph, and so does a hit in the
-        Find Node bar or a clicked name in the statistics window.
+        hunt for it by eye across a big graph, and so does a clicked name in
+        the statistics window.
 
         Jumping is a model-canvas act, so a dashboard or report page steps
         aside for it, on the same reasoning as _find_node: the menu item
         would otherwise appear to do nothing over a hidden canvas. The node
         may be on another canvas tab — a From reads a Goto wherever it is —
         so the jump goes to that tab first."""
-        node = self.graph.nodes.get(node_id)
-        if node is None:
-            return
-        self._onto_canvas_of(node)
-        self.view.go_to_node(node_id)
+        self._navigate_to("node", node_id, keyboard=True)
+
+    def _edit_from_find(self, what: str) -> bool:
+        """Ctrl+C, Ctrl+X, Ctrl+V or Delete after a click on a row of the Find
+        Node bar. Text on the clipboard is something to look for."""
+        if what == "paste" and self._clipboard_payload() is None:
+            return False
+        {"copy": self._copy_selection, "cut": self._cut_selection,
+         "paste": self._paste, "delete": self.scene.delete_selection}[what]()
+        return True
+
+    def _go_to_hit(self, hit, chosen: bool) -> None:
+        """A row of the Find Node bar, stepped onto or `chosen`."""
+        from .find_jump import go_to
+        go_to(self, hit, chosen)
 
     def _back_to_page(self, page_id) -> None:
         """Go back to a tab the Find Node bar left, when Esc undoes its
@@ -6145,7 +6489,6 @@ class MainWindow(QMainWindow):
         other jump does.
         """
         from PySide6.QtCore import QTimer
-        from PySide6.QtGui import QTextCursor
         from flograph.core.usage import CARD, DASHBOARD
         if use.kind == CARD:
             if use.host_id in self.graph.nodes:
@@ -6167,31 +6510,60 @@ class MainWindow(QMainWindow):
                 0, lambda: item.scene() is not None
                 and widget.view.center_on_scene(item))
             return
-        if use.at < 0 or widget.view_mode():
+        if use.at >= 0:
+            end = widget.editor.toPlainText().find("]]", use.at)
+            self._show_in_report(use.page_id, use.at,
+                                 end + 2 - use.at if end >= 0 else 0)
+
+    def _show_in_report(self, page_id: str, at: int, length: int,
+                        select: bool = True) -> None:
+        """Show `length` letters of a report's source from `at` on, on the
+        page already selected: selected and ready to be edited, or else only
+        marked."""
+        from PySide6.QtGui import QTextCursor
+        widget = self._dashboard_pages[page_id]
+        if widget.view_mode():
             # a locked report hides its source, and a selection in hidden
             # text shows nobody anything — the open page is the answer
             return
         editor = widget.editor
         text = editor.toPlainText()
+
+        def position(at: int) -> int:
+            # Qt counts an emoji as two letters
+            return len(text[:at].encode("utf-16-le", "surrogatepass")) // 2
+
         cursor = editor.textCursor()
-        cursor.setPosition(min(use.at, len(text)))
-        end = text.find("]]", use.at)
-        if end >= 0:
-            cursor.setPosition(end + 2, QTextCursor.KeepAnchor)
+        cursor.setPosition(position(at))
+        cursor.setPosition(position(at + length), QTextCursor.KeepAnchor)
+        if not select:
+            widget.mark_place(cursor)
+            return
         editor.setTextCursor(cursor)
         editor.centerCursor()
         editor.setFocus()
 
-    def _navigate_to(self, kind: str, ident: str) -> None:
+    def _navigate_to(self, kind: str, ident: str,
+                     keyboard: bool = False) -> None:
         """A row clicked in the Navigator: bring the model canvas to it. A node
         folded inside a collapsed frame lands on the frame — go_to_node sorts
-        that out — and a frame row lands on the frame."""
+        that out — and a frame row lands on the frame.
+
+        `keyboard` is for a link, a menu or F8: what comes next is for the
+        step, so the canvas gets the keyboard. A list that is gone through
+        with the arrow keys keeps it."""
         store = {"frame": self.graph.frames,
                  "shape": self.graph.shapes}.get(kind, self.graph.nodes)
         target = store.get(ident)
         if target is None:
             return
         self._onto_canvas_of(target)
+        if keyboard:
+            # Before the step is selected: the link or the box that has the
+            # keyboard may go away with that, and Qt would then give it to
+            # the next in line, such as a text input on a card.
+            self.view.setFocus()
+            self.activateWindow()       # a panel may be a window by itself
         if kind == "frame":
             self.view.go_to_frame(ident)
         elif kind == "shape":
@@ -6595,6 +6967,13 @@ class MainWindow(QMainWindow):
             "compact_view": n.compact_view,
             "mark": n.mark, "mark_text": n.mark_text,
             "mark_image": n.mark_image,
+            # Only where it is not the usual. Without them a step held back on
+            # purpose came out of a paste running. Frozen is left out: the
+            # copy has no result to stand still on. So is locked, as copying
+            # a locked step is how to get one that can be changed.
+            **({} if n.active else {"active": False}),
+            **{name: True for name in ("manual", "bypassed", "drop_output")
+               if getattr(n, name)},
         }
 
     def _selection_payload(self) -> Optional[dict]:
@@ -6614,18 +6993,40 @@ class MainWindow(QMainWindow):
             node_ids.update(nodes_in)
             for nested_id in frames_in:
                 frame_ids[nested_id] = None
-        nodes = [self.graph.nodes[nid] for nid in node_ids
-                 if nid in self.graph.nodes]
-        frames = [self.graph.frames[fid] for fid in frame_ids
-                  if fid in self.graph.frames]
-        shapes = [i.shape_model for i in self.scene.selected_shape_items()
-                  if i.shape_model.id in self.graph.shapes]
+        shape_ids = [i.shape_model.id
+                     for i in self.scene.selected_shape_items()]
+        return self._payload_of(node_ids, frame_ids, shape_ids, roots)
+
+    def _payload_of(self, node_ids, frame_ids, shape_ids,
+                    roots) -> Optional[dict]:
+        """These nodes, frames and shapes as the clipboard carries them, with
+        what is on the canvas of each box among the frames (G13). Those
+        entries say which canvas they are on; the rest are on the one being
+        copied from, and land on whichever they are pasted to."""
+        nodes, frames, shapes = (
+            [table[i] for i in ids if i in table] + behind
+            for ids, table, behind in zip(
+                (node_ids, frame_ids, shape_ids),
+                (self.graph.nodes, self.graph.frames, self.graph.shapes),
+                boxes.contents(self.graph, frame_ids)))
         if not nodes and not frames and not shapes:
             return None
+        # From the back to the front: a copy is put in one by one, each on
+        # top of the one before.
+        nodes, frames, shapes = (
+            sorted(items, key=lambda item: item.z or 0)
+            for items in (nodes, frames, shapes))
         ids = {n.id for n in nodes}
+        frame_ids = {f.id for f in frames}
+        canvases = {f.own_canvas for f in frames if f.own_canvas}
+
+        def where(item) -> dict:
+            return {"canvas": item.canvas} if item.canvas in canvases else {}
+
         return {
             _CLIPBOARD_KEY: 1,
-            "nodes": [self._node_clip_entry(n) for n in nodes],
+            "nodes": [{**self._node_clip_entry(n), **where(n)}
+                      for n in nodes],
             "connections": [{
                 "src": [c.src_node, c.src_port], "dst": [c.dst_node, c.dst_port],
             } for c in self.graph.connections.values()
@@ -6649,13 +7050,22 @@ class MainWindow(QMainWindow):
                 "members": [m for m in f.members if m in ids],
                 "member_frames": [m for m in f.member_frames
                                   if m in frame_ids],
+                **({} if f.active else {"active": False}),
+                **({"manual": True} if f.manual else {}),
+                **where(f),
+                **({"own_canvas": f.own_canvas,
+                    "ports": [{"name": p.name, "node": p.node_id,
+                               "port": p.port, "side": p.side}
+                              for p in f.ports if p.node_id in ids]}
+                   if f.own_canvas else {}),
             } for f in frames],
             "shapes": [{
-                "kind": s.kind, "rect": list(s.rect),
+                "id": s.id, "kind": s.kind, "rect": list(s.rect),
                 "hidden": s.hidden, "stroke": s.stroke, "fill": s.fill,
                 "stroke_width": s.stroke_width, "dashed": s.dashed,
                 "text": s.text, "text_color": s.text_color,
                 "font_size": s.font_size, "flip": s.flip,
+                **where(s),
             } for s in shapes],
         }
 
@@ -6666,9 +7076,19 @@ class MainWindow(QMainWindow):
 
     def _cut_selection(self) -> None:
         payload = self._selection_payload()
-        if payload is not None:
-            QApplication.clipboard().setText(json.dumps(payload))
-            self.scene.delete_selection()
+        if payload is None:
+            return
+        QApplication.clipboard().setText(json.dumps(payload))
+        # What was put there and nothing else: an open frame is copied with
+        # its steps, and they stayed behind to run beside their copies. What
+        # is folded away or behind a box goes with that, which asks.
+        folded = {m for f in payload["frames"] if f["collapsed"]
+                  for m in f["member_frames"]}
+        nodes, frames, shapes = (
+            [entry["id"] for entry in payload[kind] if "canvas" not in entry]
+            for kind in ("nodes", "frames", "shapes"))
+        self.scene.delete_items(
+            nodes, [], [f for f in frames if f not in folded], shapes)
 
     def _clipboard_payload(self) -> Optional[dict]:
         try:
@@ -6753,12 +7173,12 @@ class MainWindow(QMainWindow):
 
     @staticmethod
     def _payload_corner(payload: dict) -> Optional[tuple[float, float]]:
-        """Top-left of everything a clipboard payload holds."""
-        corners = [tuple(n.get("pos", (0.0, 0.0))[:2])
-                   for n in payload.get("nodes", [])]
-        corners += [tuple(e.get("rect", (0.0, 0.0))[:2])
-                    for kind in ("frames", "shapes")
-                    for e in payload.get(kind, [])]
+        """Top-left of everything a clipboard payload puts on the canvas it
+        is pasted to, so not of what is behind a box in it."""
+        corners = [tuple(e.get(key, (0.0, 0.0))[:2])
+                   for kind, key in (("nodes", "pos"), ("frames", "rect"),
+                                     ("shapes", "rect"))
+                   for e in payload.get(kind, []) if not e.get("canvas")]
         if not corners:
             return None
         return (min(c[0] for c in corners), min(c[1] for c in corners))
@@ -6798,13 +7218,16 @@ class MainWindow(QMainWindow):
             self._add_reader_nodes_for_files(
                 files, scene_pos, undo_text="paste")
             return
+        from .table_copy import holds_cells
+        if holds_cells(QApplication.clipboard().mimeData()):
+            # a spreadsheet puts a picture of them beside them, which is not
+            # what anybody copies cells for
+            self.show_status(
+                "To paste cells, add a Table and paste into it.", 6000)
+            return
         self._paste_clipboard_image(scene_pos)
 
     def _duplicate(self) -> None:
-        grid = self._focused_spreadsheet()
-        if grid is not None:   # Ctrl+D inside a table card fills down
-            grid.fill_down_selection()
-            return
         payload = self._selection_payload()
         if payload is not None:
             self._insert_payload(payload)
@@ -6852,22 +7275,46 @@ class MainWindow(QMainWindow):
     def _insert_payload(self, payload: dict,
                         offset: Optional[tuple] = None,
                         label: str = "paste",
-                        canvas: Optional[str] = None) -> None:
+                        canvas: Optional[str] = None,
+                        ids: Optional[dict] = None) -> Optional[dict]:
         """Stamp a clipboard-shaped fragment into the graph with fresh ids.
 
         `offset` shifts everything it contains; the default nudge is what
         makes a paste land clear of what it was copied from. A component
         dropped from the library passes its own, so it arrives under the
-        cursor instead.
+        cursor instead. What is behind a box (G13) stays where it stood, on
+        a canvas the copy has to itself.
+
+        `ids` names the ones that are not to be fresh, as
+        `user_frames.carry_over` gives them: an update puts its steps in the
+        place of others.
         """
-        from flograph.core import Frame
+        from flograph.core import Frame, FramePort
         from .commands import AddFrameCommand
         dx, dy = offset if offset is not None else (PASTE_OFFSET, PASTE_OFFSET)
         # ids are assigned up front, before any node is built: a param that
         # references another node (a From's Goto) may name an entry that comes
         # later in the payload
-        id_map: dict[str, str] = {entry["id"]: uuid.uuid4().hex
-                                  for entry in payload.get("nodes", [])}
+        ids = ids or {"nodes": {}, "frames": {}, "canvases": {}}
+        id_map: dict[str, str] = {
+            entry["id"]: ids["nodes"].get(entry["id"]) or uuid.uuid4().hex
+            for entry in payload.get("nodes", [])}
+        # onto the canvas being shown, or the one named — a canvas tab
+        # duplicated stamps its copies onto the copy (G12)
+        landing = self.scene.canvas_id if canvas is None else canvas
+        canvases = {entry["own_canvas"]:
+                    ids["canvases"].get(entry["own_canvas"])
+                    or uuid.uuid4().hex
+                    for entry in payload.get("frames", [])
+                    if entry.get("own_canvas")}
+
+        def place(entry: dict, at) -> tuple:
+            """(canvas, x, y) for the copy of something that was at `at`."""
+            inner = canvases.get(entry.get("canvas"))
+            if inner:
+                return inner, at[0], at[1]
+            return landing, at[0] + dx, at[1] + dy
+
         new_nodes: list[NodeInstance] = []
         for entry in payload.get("nodes", []):
             code = entry.get("code")
@@ -6883,15 +7330,20 @@ class MainWindow(QMainWindow):
                     id_map.pop(entry["id"], None)
                     continue
             new_id = id_map[entry["id"]]
+            on, x, y = place(entry, entry["pos"])
             new_nodes.append(NodeInstance(
                 id=new_id, spec=spec, code_override=code,
                 params=self._remap_node_refs(
                     {**spec.default_params(), **entry.get("params", {})},
                     spec, id_map),
-                pos=(entry["pos"][0] + dx, entry["pos"][1] + dy),
+                pos=(x, y), canvas=on,
                 label_override=entry.get("label"),
                 color=entry.get("color"),
                 description=entry.get("description", ""),
+                active=bool(entry.get("active", True)),
+                manual=bool(entry.get("manual", False)),
+                bypassed=bool(entry.get("bypassed", False)),
+                drop_output=bool(entry.get("drop_output", False)),
                 exclusive_override=entry.get("exclusive"),
                 canvas_preview_enabled=entry.get("preview", True),
                 port_labels=entry.get("port_labels"),
@@ -6921,16 +7373,20 @@ class MainWindow(QMainWindow):
         for index, entry in enumerate(frame_entries):
             # older clipboard fragments carry no frame id, and there is
             # nothing to re-point in them — key by position so they still paste
-            frame_map[entry.get("id") or f"\0frame{index}"] = uuid.uuid4().hex
+            frame_map[entry.get("id") or f"\0frame{index}"] = (
+                ids["frames"].get(entry.get("id")) or uuid.uuid4().hex)
         new_frames: list[Frame] = []
         for index, entry in enumerate(frame_entries):
             rect = entry.get("rect", [0.0, 0.0, 300.0, 200.0])
             size = entry.get("expanded_size")
+            on, x, y = place(entry, rect)
             new_frames.append(Frame(
                 id=frame_map[entry.get("id") or f"\0frame{index}"],
                 title=entry.get("title", "Frame"),
-                rect=(rect[0] + dx, rect[1] + dy, rect[2], rect[3]),
+                rect=(x, y, rect[2], rect[3]), canvas=on,
                 color=entry.get("color") or "#33415c",
+                active=bool(entry.get("active", True)),
+                manual=bool(entry.get("manual", False)),
                 collapsed=bool(entry.get("collapsed", False)),
                 expanded_size=tuple(size) if size else None,
                 # anything the fragment did not bring with it is dropped
@@ -6940,18 +7396,22 @@ class MainWindow(QMainWindow):
                 member_frames=tuple(frame_map[m]
                                     for m in entry.get("member_frames", ())
                                     if m in frame_map),
-                source=entry.get("source", ""),
-                source_fingerprint=entry.get("source_fingerprint", ""),
+                own_canvas=canvases.get(entry.get("own_canvas"), ""),
+                ports=tuple(FramePort(p["name"], id_map[p["node"]],
+                                      p["port"], p["side"])
+                            for p in entry.get("ports", ())
+                            if p["node"] in id_map),
             ))
         from flograph.core import Shape
         from .commands import AddShapeCommand
         new_shapes: list[Shape] = []
         for entry in payload.get("shapes", []):
             rect = entry.get("rect", [0.0, 0.0, 160.0, 110.0])
+            on, x, y = place(entry, rect)
             new_shapes.append(Shape(
                 id=uuid.uuid4().hex,
                 kind=entry.get("kind", "rect"),
-                rect=(rect[0] + dx, rect[1] + dy, rect[2], rect[3]),
+                rect=(x, y, rect[2], rect[3]), canvas=on,
                 hidden=bool(entry.get("hidden", False)),
                 stroke=entry.get("stroke", ""), fill=entry.get("fill", ""),
                 stroke_width=float(entry.get("stroke_width", 2.0)),
@@ -6962,30 +7422,26 @@ class MainWindow(QMainWindow):
                 flip=bool(entry.get("flip", False))))
         if not new_nodes and not new_frames and not new_shapes:
             return None
-        # onto the canvas being shown, or the one named — a canvas tab
-        # duplicated stamps its copies onto the copy (G12)
-        landing = self.scene.canvas_id if canvas is None else canvas
-        for item in (*new_nodes, *new_frames, *new_shapes):
-            item.canvas = landing
         self.undo_stack.beginMacro(label)
-        for node in new_nodes:
-            self.undo_stack.push(AddNodeCommand(self.graph, node))
-        for frame in new_frames:
-            self.undo_stack.push(AddFrameCommand(self.graph, frame))
-        for shape in new_shapes:
-            self.undo_stack.push(AddShapeCommand(self.graph, shape))
-        for conn in payload.get("connections", []):
-            src_node, src_port = conn["src"]
-            dst_node, dst_port = conn["dst"]
-            # checked first rather than caught: a ConnectCommand that raises
-            # escapes the paste halfway, taking every later wire and the
-            # reselect below with it, and leaves the macro open
-            if (src_node in id_map and dst_node in id_map
-                    and self._wire_fits(id_map[src_node], src_port,
-                                        id_map[dst_node], dst_port)):
-                self.undo_stack.push(ConnectCommand(
-                    self.graph, id_map[src_node], src_port,
-                    id_map[dst_node], dst_port))
+        with self.scene.one_sweep():
+            for node in new_nodes:
+                self.undo_stack.push(AddNodeCommand(self.graph, node))
+            for frame in new_frames:
+                self.undo_stack.push(AddFrameCommand(self.graph, frame))
+            for shape in new_shapes:
+                self.undo_stack.push(AddShapeCommand(self.graph, shape))
+            for conn in payload.get("connections", []):
+                src_node, src_port = conn["src"]
+                dst_node, dst_port = conn["dst"]
+                # checked first rather than caught: a ConnectCommand that
+                # raises escapes the paste halfway, taking every later wire
+                # and the reselect below with it, and leaves the macro open
+                if (src_node in id_map and dst_node in id_map
+                        and self._wire_fits(id_map[src_node], src_port,
+                                            id_map[dst_node], dst_port)):
+                    self.undo_stack.push(ConnectCommand(
+                        self.graph, id_map[src_node], src_port,
+                        id_map[dst_node], dst_port))
         self.undo_stack.endMacro()
         self.scene.clearSelection()
         self.scene.select_items([
@@ -7000,6 +7456,21 @@ class MainWindow(QMainWindow):
 
     def _on_clean_changed(self, clean: bool) -> None:
         self._update_title()
+
+    def _on_edited(self, _index: int) -> None:
+        """Anything done, undone or redone, letters that join the step before
+        them included. The index alone doesn't tell: it stays the same then,
+        and after an undo followed by something else."""
+        self._edited_since_snapshot = True
+
+    def _mark_saved(self) -> None:
+        """A save is done. The flow counts as saved if it is still what the
+        save wrote, and as changed if not, even where an undo has brought back
+        what the file held before."""
+        if self._edited_since_snapshot:
+            self.undo_stack.resetClean()
+        else:
+            self.undo_stack.setClean()
 
     def _update_title(self) -> None:
         name = Path(self._project_path).name if self._project_path else "untitled"
@@ -7016,7 +7487,11 @@ class MainWindow(QMainWindow):
             return False
         self._confirming_discard = True
         try:
+            # first, or a value still being typed would not count as unsaved
+            self._take_in_edits()
             if not self._wait_for_cache_save():
+                return False
+            if not self._may_lose_typing():
                 return False
             if self.undo_stack.isClean():
                 return True
@@ -7031,6 +7506,45 @@ class MainWindow(QMainWindow):
             return answer == QMessageBox.Discard
         finally:
             self._confirming_discard = False
+
+    def _unapplied_code(self) -> list[str]:
+        """The steps with code typed and not applied, in the Code panel or in
+        a window of their own."""
+        panels = [self.editor_panel, *(window.editor_panel for window
+                                       in self._node_windows.values())]
+        return list(dict.fromkeys(
+            node_id for panel in panels for node_id in panel.unapplied()))
+
+    def _may_lose_typing(self) -> bool:
+        """Ask about what is typed and in no file, not even after a save:
+        code that isn't applied, forms that aren't submitted, and wiki pages
+        still being edited."""
+        from .controls import FormControl
+        lost = []
+        if steps := self._unapplied_code():
+            lost.append(f"The new code for {self._node_names(steps)} isn't "
+                        f"applied, and saving the flow doesn't keep it. To "
+                        f"keep it, choose Cancel and press Apply below the "
+                        f"code.")
+        cards = [*self.scene.node_items.items(),
+                 *((tile.tile.node_id, tile) for page in self._canvas_pages()
+                   for tile in page.scene.tile_items.values())]
+        if forms := dict.fromkeys(
+                node_id for node_id, card in cards
+                if isinstance(card._control_widget, FormControl)
+                and card._control_widget.unsubmitted()):
+            lost.append(f"The entries in {self._node_names([*forms])} aren't "
+                        f"submitted, and saving the flow doesn't keep them. "
+                        f"To keep them, choose Cancel and press Submit on "
+                        f"the form.")
+        lost += [f"The wiki page “{title}” is still being edited. To keep the "
+                 f"changes, choose Cancel and press Save on the page."
+                 for _id, card in cards if card._wiki_view is not None
+                 and (title := card._wiki_view.unsaved_page())]
+        return not lost or QMessageBox.question(
+            self, "Not saved yet", "\n\n".join([*lost, "Go on without it?"]),
+            QMessageBox.Discard | QMessageBox.Cancel,
+            QMessageBox.Cancel) == QMessageBox.Discard
 
     def closeEvent(self, event) -> None:
         if not self.confirm_close or self._confirm_discard():
@@ -7202,7 +7716,7 @@ class MainWindow(QMainWindow):
         idle = not self.engine.active
         for action in (self.action_run, self.action_run_selected):
             action.setEnabled(idle and not showing)
-        for action in (self.action_reset_caches,
+        for action in (self.action_next_stopped, self.action_reset_caches,
                        self.action_reset_selected_caches,
                        *(action for menu in (self._edit_menu, self._dates_menu)
                          for action in (menu.menuAction(), *menu.actions()))):
@@ -7254,8 +7768,9 @@ class MainWindow(QMainWindow):
         self._restore_view_state()
         broken = sum(1 for n in loaded.nodes.values() if n.spec.broken)
         dropped = loaded.dropped_connections
-        if broken or dropped:
-            told = []
+        recovered = self._recovered_note(loaded)
+        if broken or dropped or recovered:
+            told = [recovered] if recovered else []
             if broken:
                 told.append(f"{broken} node(s) couldn't be resolved and were "
                             f"loaded as broken placeholders")
@@ -7271,8 +7786,9 @@ class MainWindow(QMainWindow):
                 f"Export updates this file", 6000)
         else:
             self.show_status(f"Opened {path}", 4000)
-        self._restore_cache(path, quiet=bool(broken or dropped))
-        self.what_changed.opened(path, quiet=bool(broken or dropped))
+        quiet = bool(broken or dropped or recovered)
+        self._restore_cache(path, quiet=quiet)
+        self.what_changed.opened(path, quiet=quiet)
         # The statistics window opens on this project's saved runs rather
         # than whatever the previous session had in memory.
         self.engine.history.clear()
@@ -7280,6 +7796,16 @@ class MainWindow(QMainWindow):
             self.engine.history.add(record)
         self._offer_requirements()
         return True
+
+    @staticmethod
+    def _recovered_note(loaded: Graph) -> str:
+        """What to say of the canvases a file had no way to (core.boxes)."""
+        tabs = [f"“{loaded.pages[page_id].title}”"
+                for page_id in loaded.recovered_canvases]
+        if not tabs:
+            return ""
+        return ("part of this flow was on a canvas without a tab, out of "
+                f"reach; it is on the tab {' and '.join(tabs)} now")
 
     def _offer_salvage(self, path: str, problem: Exception) -> bool:
         """A project file that is damaged rather than wrong — cut short by a
@@ -7550,14 +8076,16 @@ class MainWindow(QMainWindow):
     #: which is exactly the bug that adding grid/report/image/pdf fixed.
     _CARD_DATA_KINDS = ("figure", "webview", "table_viewer", "kpi",
                         "slicer", "control", "form", "grid", "report",
-                        "image", "pdf")
+                        "wiki", "image", "pdf")
 
     #: Of those, the kinds that display what their *inputs* hold rather than
     #: their own output: a slicer's options and a control's bounds come from
-    #: upstream, a linked Table merges the frame feeding it, and a report
-    #: renders the nodes its `![[...]]` embeds name. Their sources have to be
-    #: warmed too, and their cards have to be refreshed when one lands.
-    _CARD_READS_INPUTS = ("slicer", "control", "form", "grid", "report")
+    #: upstream, a linked Table merges the frame feeding it, a report
+    #: renders the nodes its `![[...]]` embeds name, and a wiki's folder may be
+    #: wired in. Their sources have to be warmed too, and their cards have to
+    #: be refreshed when one lands.
+    _CARD_READS_INPUTS = ("slicer", "control", "form", "grid", "report",
+                          "wiki")
 
     def _display_warm_ids(self, registered: list[str]) -> list[str]:
         """Which spilled entries the visible cards are waiting on.
@@ -7593,6 +8121,8 @@ class MainWindow(QMainWindow):
         # and won't let go of the hand. Clear both before the graph churns.
         self.scene.cancel_active_drags()
         self.view.cancel_pan()
+        if not self.view.search_bar.isHidden():
+            self.view.search_bar.cancel()   # it lists what is in this one
         # A run, or one still waiting to hear about its files, was for the
         # flow that is going. Left alone it would start in this one.
         running = self.engine.active or self._stop_left_something
@@ -7622,10 +8152,7 @@ class MainWindow(QMainWindow):
         self._ran_on.clear()
         self._suggested_name = None
         self._restoring_pages = True
-        # Folding is re-derived from scratch on every graph event, which is
-        # the right trade everywhere except here: a 500-node load would run
-        # it 500 times. Suspend it and fold once, at the end.
-        self.scene._suspend_collapse_refresh = True
+        self.scene.hold_sweeps(True)
         for page_id in list(self.graph.pages):
             self.graph.remove_page(page_id)
         # where the old project's canvas tabs stood means nothing to this one
@@ -7636,6 +8163,9 @@ class MainWindow(QMainWindow):
             self.graph.remove_frame(frame_id)
         for node_id in list(self.graph.nodes):
             self.graph.remove_node(node_id)
+        for shape_id in list(self.graph.shapes):
+            self.graph.remove_shape(shape_id)
+        self.editor_panel.forget_unapplied()
         for node in loaded.nodes.values():
             self.graph.add_node(node)
         for conn in loaded.connections.values():
@@ -7643,6 +8173,8 @@ class MainWindow(QMainWindow):
                                conn.dst_node, conn.dst_port, conn_id=conn.id)
         for frame in loaded.frames.values():
             self.graph.add_frame(frame)
+        for shape in loaded.shapes.values():
+            self.graph.add_shape(shape)
         # before the pages, so each group's header arrives in its colour
         self.graph.set_page_group_colors(loaded.page_group_colors)
         # The rest of what the file says about the project as a whole. The
@@ -7665,8 +8197,8 @@ class MainWindow(QMainWindow):
         for page in loaded.pages.values():
             self.graph.add_page(page)
         self._restoring_pages = False
-        self.scene._suspend_collapse_refresh = False
-        self.scene._refresh_collapsed_frames()
+        self.scene.hold_sweeps(False)
+        self.inspector_panel.forget_run()
         self.undo_stack.clear()
         self.undo_stack.setClean()
         # New, Open and an example all land here, and each is an answer to
@@ -7676,6 +8208,7 @@ class MainWindow(QMainWindow):
             self.view.frame_content()
 
     def _save(self, *, carry_from: "Optional[str]" = None) -> bool:
+        self._take_in_edits()
         if self._project_path is None:
             return self._save_as()
         # A .flowf that was opened is an imported workflow, not a project
@@ -7700,6 +8233,7 @@ class MainWindow(QMainWindow):
         Not the project file: `_project_path` and the unsaved-changes state
         are untouched, so a Save still writes the `.flograph` bundle. Re-run
         Export to update the `.flowf`."""
+        self._take_in_edits()
         stem = (Path(self._project_path).stem if self._project_path
                 else "workflow")
         start = str((Path(self._project_path).parent if self._project_path
@@ -7717,7 +8251,7 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, "Export failed", save_failure_text(
                 f'"{path}"', exc))
             return False
-        self.show_status(f"Exported workflow to {path}", 4000)
+        self._say_written(f"Exported workflow to {path}")
         return True
 
     def _start_project_save(self, carry_from: str) -> bool:
@@ -7737,7 +8271,7 @@ class MainWindow(QMainWindow):
         self._capture_view_state()
         plan = cache_persistence.plan_project_save(
             self.graph, self.engine.cache, self.engine.history)
-        self._save_clean_index = self.undo_stack.index()
+        self._edited_since_snapshot = False
         self._folded_sidecar = cache_persistence.has_sidecar(path)
 
         if not plan.blobs:
@@ -7756,8 +8290,7 @@ class MainWindow(QMainWindow):
                     f'"{path}"', exc))
                 return False
             else:
-                if self.undo_stack.index() == self._save_clean_index:
-                    self.undo_stack.setClean()
+                self._mark_saved()
                 self._announce_saved()
                 return True
 
@@ -7805,16 +8338,13 @@ class MainWindow(QMainWindow):
         if error:
             QMessageBox.critical(self, "Save failed", error)
             return
-        # Mark clean only if editing has not moved past the snapshot the
-        # writer just committed — an edit made *during* the write stays
-        # unsaved, as it should.
-        if self.undo_stack.index() == self._save_clean_index:
-            self.undo_stack.setClean()
+        self._mark_saved()
         self.what_changed.adopt()
         if self.engine.checking:
             # what Run is waiting for, which the saving was written over
             self.show_status(CHECKING_SOURCES)
-        elif not self.engine.active:    # do not talk over the run line
+        elif not self.engine.active or self._unapplied_code():
+            # do not talk over the run line, unless something was left out
             self._announce_saved()
 
     def _on_cache_save_kept(self, node_ids: list) -> None:
@@ -7853,7 +8383,15 @@ class MainWindow(QMainWindow):
             self._folded_sidecar = False
             msg += (f" · folded {Path(self._project_path).name}.cache "
                     f"into the project file")
-        self.show_status(msg, 4000)
+        self._say_written(msg)
+
+    def _say_written(self, message: str) -> None:
+        """Say what was written, and first what is not in it."""
+        steps = self._unapplied_code()
+        if steps:
+            message = (f"The new code for {self._node_names(steps)} isn't "
+                       f"applied, so it isn't in the file · {message}")
+        self.show_status(message, 8000 if steps else 4000)
 
     def _cache_still_writing(self) -> bool:
         """True while a background cache write from the last Save is going.
@@ -7895,6 +8433,7 @@ class MainWindow(QMainWindow):
             dialog.deleteLater()
 
     def _save_as(self) -> bool:
+        self._take_in_edits()
         # Before the dialog and before _project_path moves: refusing after
         # the switch would leave the project aimed at a file never written.
         if self._cache_save_signals is not None:

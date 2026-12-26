@@ -2,6 +2,8 @@
 putting a fraction on the model, and the model keeping it out of the file."""
 import json
 
+from PySide6.QtCore import QTimer
+
 from flograph.core import Graph, NodeInstance, NodeStatus, parse_spec
 from flograph.core.registry import NodeRegistry
 from flograph.core.serialization import graph_to_dict, graph_from_dict
@@ -131,9 +133,70 @@ def test_progress_reaches_the_engine_signal(qtbot):
     assert seen and all(nid == node.id for nid, _ in seen)
 
 
-def test_cancel_leaves_no_fraction_behind(qtbot):
-    from PySide6.QtCore import QTimer
+def step(body):
+    """A step that does `body`, and gives up by itself after a minute."""
+    lines = "\n".join("        " + line for line in body.splitlines())
+    return NodeInstance.create(parse_spec(f"""
+NODE = {{"label": "Step", "category": "Test",
+        "inputs": [], "outputs": [("value", "any")]}}
+def run(ctx):
+    import time
+    end = time.monotonic() + 60
+    while time.monotonic() < end:
+{lines}
+    return 1
+""", "test.step"))
 
+
+def test_an_inner_loop_does_not_flood_the_window(qtbot):
+    """Its count starts over for each round of the outer one, so nearly every
+    report is a big step. Each was sent to the window, which did nothing any
+    more but hear them."""
+    graph = Graph()
+    node = graph.add_node(step(
+        "for i in range(200_000): ctx.progress(i % 100 / 100)\n"
+        "ctx.progress(0.42)\nbreak"))
+    engine = ExecutionEngine(graph)
+    looks, seen = [], []
+    engine._progress_timer.timeout.connect(lambda: looks.append(1))
+    engine.node_progress.connect(lambda nid, f: seen.append((nid, f)))
+    with qtbot.waitSignal(engine.run_finished, timeout=60000):
+        engine.run_all()
+    assert seen[-1] == (node.id, 0.42)      # the last one always shows
+    assert len(seen) <= len(looks) + 1
+
+
+def test_what_was_reported_last_shows_while_the_step_goes_on(qtbot):
+    """However soon after the one before it."""
+    graph = Graph()
+    node = graph.add_node(step(
+        "ctx.progress(0.1); ctx.progress(0.5)\n"
+        "while time.monotonic() < end:\n"
+        "    time.sleep(0.005); ctx.check_cancelled()"))
+    engine = ExecutionEngine(graph)
+    engine.run_all()
+    qtbot.waitUntil(lambda: node.progress == 0.5, timeout=20000)
+    assert engine.running
+    engine.cancel()
+    qtbot.waitUntil(lambda: not engine.abandoned_nodes, timeout=20000)
+    assert node.progress == 0.0
+
+
+def test_stop_is_heard_beside_an_inner_loop_and_ends_it(qtbot):
+    """It asks for nothing else, so a report is where it can be ended."""
+    graph = Graph()
+    node = graph.add_node(step(
+        "for i in range(100): ctx.progress(i / 100)"))
+    engine = ExecutionEngine(graph)
+    QTimer.singleShot(200, engine.cancel)
+    with qtbot.waitSignal(engine.run_finished, timeout=20000):
+        engine.run_all()
+    qtbot.waitUntil(lambda: not engine.abandoned_nodes, timeout=20000)
+    assert node.status == NodeStatus.ERROR
+    assert node.status_message == "cancelled"
+
+
+def test_cancel_leaves_no_fraction_behind(qtbot):
     graph = Graph()
     node = graph.add_node(NodeInstance.create(parse_spec("""
 NODE = {"label": "Slow", "category": "Test",

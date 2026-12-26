@@ -229,6 +229,45 @@ class TestManager:
     def test_unchanged_round_trips_exactly(self, mgr):
         assert mgr.result_text() == mgr._text
 
+    @pytest.mark.parametrize("line", [
+        "show units, revenue",                      # they show in this order
+        "revenue > 5 => bg red, only",
+        "revenue > 5 => bg red, on groups",
+        "total => bg red, height 40",
+        "revenue scale green   # the big one",
+        "  revenue   scale green",
+        '"a, b", revenue bar blue',
+    ])
+    def test_ok_on_a_rule_only_looked_at_leaves_it_as_it_was(
+            self, qtbot, monkeypatch, line):
+        """The pages can't show all that a line may say. OK used to write
+        back only what they could."""
+        from PySide6.QtWidgets import QDialog
+        assert parse_rules(line)
+        m = RuleManager(f"# a note\n{line}", COLUMNS)
+        qtbot.addWidget(m)
+        seen = []
+        monkeypatch.setattr(RuleBuilder, "exec", lambda self: (
+            seen.append(self._preview.text()), QDialog.Accepted)[1])
+        m._list.setCurrentRow(1)
+        m._edit()
+        assert m.result_text() == f"# a note\n{line}"
+        assert seen == [line]                       # and it said so
+
+    def test_a_change_is_written(self, qtbot, monkeypatch):
+        from PySide6.QtWidgets import QDialog
+
+        def tick(self):
+            self._bold.setChecked(True)
+            return QDialog.Accepted
+
+        m = RuleManager("revenue > 5 => bg red", COLUMNS)
+        qtbot.addWidget(m)
+        monkeypatch.setattr(RuleBuilder, "exec", tick)
+        m._list.setCurrentRow(0)
+        m._edit()
+        assert m.result_text() == "revenue > 5 => bg red, bold"
+
     def test_remove_a_rule(self, mgr):
         mgr._list.setCurrentRow(0)
         mgr._remove()
@@ -360,6 +399,29 @@ def test_manager_duplicate_disabled_on_a_note(qtbot):
     qtbot.addWidget(m)
     m._list.setCurrentRow(0)
     assert not m._dup_btn.isEnabled()
+
+
+@pytest.mark.parametrize("columns", [[], ["jan"]])
+@pytest.mark.parametrize("name", [
+    "a, b", 'size "in"', "it's", "'tis", "#1", "heading", "total", "group",
+    "wrap", "20*"])
+def test_a_column_of_any_name_comes_back(qtbot, columns, name):
+    """Typed or loaded, whether the table has the column or not."""
+    from flograph.core.table_format import quote_column
+    for names in (columns, columns + [name]):
+        rule = parse_rules(f"{quote_column(name)}, jan bar blue")[0]
+        assert rule.columns == [name, "jan"]
+        b = RuleBuilder(names, rule=rule)
+        qtbot.addWidget(b)
+        assert set(parse_rules(b.line())[0].columns) == {name, "jan"}
+
+
+def test_typed_column_names(qtbot):
+    b = RuleBuilder([])
+    qtbot.addWidget(b)
+    b._col_edit.setText(""" jan , "a, b",it's, 'size "in"', "x" y,, """)
+    assert b._chosen_columns() == ["jan", "a, b", "it's", 'size "in"',
+                                   '"x" y']
 
 
 def test_free_text_columns_when_none_known(qtbot):

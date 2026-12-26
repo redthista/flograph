@@ -20,9 +20,12 @@ def test_a_clean_run():
     assert "3 nodes in 1.2 s, no errors" in text
 
 
-def test_a_failed_run_points_at_the_log():
-    text = idle_text(_record(["ok", "failed"]))
-    assert "1 node failed" in text and "Log" in text
+def test_a_failed_run_is_followed_by_what_stopped():
+    text = idle_text(_record(["ok", "failed"]),
+                     ([("n1", "Sales", "No such file.", 2)], 0))
+    assert "1 node failed" in text and "Log" not in text
+    assert text.endswith(
+        '<a href="node:n1">Sales</a>: No such file. <i>2 more wait for it.</i>')
 
 
 def test_a_cancelled_run():

@@ -28,6 +28,9 @@ ordering and cache invalidation exactly as a wire does. This is why a `--var`
 override on a [[Running Headless|headless run]] is identical to opening the
 project and typing the value in.
 
+To see every step that uses a variable, press **Ctrl+F** on the canvas and
+type its name ([[The Canvas]] ▸ Finding things).
+
 ## Input controls as variables
 
 Any [[Input Controls|input control]] can publish its value as a variable:

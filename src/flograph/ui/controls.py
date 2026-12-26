@@ -44,6 +44,7 @@ import shiboken6
 from PySide6.QtCore import QDate, QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import QColor, QPainter, QPen
 from PySide6.QtWidgets import (
+    QAbstractSpinBox,
     QCheckBox, QComboBox, QDateEdit, QDoubleSpinBox, QFormLayout,
     QHBoxLayout, QLabel, QLineEdit, QPlainTextEdit, QPushButton, QScrollArea,
     QSizePolicy, QSlider, QSpinBox, QStyle,
@@ -386,6 +387,9 @@ class ControlWidget(QWidget):
         self._syncing = False
         self._params: dict = {}
         self._upstream: dict = {}
+        # the value put on show last, and what the boxes then said
+        self._given = (_NO_DEFAULT, [])
+        self._behind = False    # more is to be put on show, after the typing
         # what Reset puts back; the host sets it from the node's spec. A
         # widget with no node behind it (a test) never offers a reset.
         self.value_default = _NO_DEFAULT
@@ -424,6 +428,7 @@ class ControlWidget(QWidget):
         self._reset_button.setText("\u21ba")
         self._reset_button.setToolTip("Reset to the default value")
         self._reset_button.setFocusPolicy(Qt.NoFocus)
+        self._reset_button.clicked.connect(self._hand_over)
         self._reset_button.clicked.connect(self.reset_requested)
         row.addWidget(self._reset_button)
         self._apply_button = QToolButton()
@@ -431,6 +436,7 @@ class ControlWidget(QWidget):
         self._apply_button.setText("\u2713 Apply")
         self._apply_button.setToolTip("Send this change on to the flow")
         self._apply_button.setFocusPolicy(Qt.NoFocus)
+        self._apply_button.clicked.connect(self._hand_over)
         self._apply_button.clicked.connect(self.apply_requested)
         row.addWidget(self._apply_button)
         self._pending.hide()
@@ -457,11 +463,22 @@ class ControlWidget(QWidget):
         """The editor's current value, as it should be stored."""
         raise NotImplementedError
 
+    def _in_boxes(self) -> list[str]:
+        """What the boxes say that somebody types in."""
+        return [box.text() for box in self.children()
+                if isinstance(box, QAbstractSpinBox)]
+
     def _commit(self, *_args) -> None:
         """Editor changed by the user: report it, unless we're the ones who
         just moved it."""
         if not self._syncing:
             self.value_committed.emit(self._read())
+
+    def _hand_over(self) -> None:
+        """Apply and Reset are for what the boxes say. A click on them leaves
+        the keyboard in the box, which has not handed over its text yet."""
+        from .mainwindow import MainWindow
+        MainWindow._take_in_typing()
 
     # ---------------------------------------------------------------- hosting
 
@@ -482,7 +499,13 @@ class ControlWidget(QWidget):
                 self._accent = accent
                 _theme.set_qss(self, _stylesheet(accent))
             self._sync_caption()
-            self._apply(shown)
+            # The end of a run comes here too, and must not write over what
+            # is being typed. Only another value does.
+            value, (last, said) = shown.get("value"), self._given
+            self._behind = value == last and said != self._in_boxes()
+            if not self._behind:
+                self._apply(shown)
+                self._given = value, self._in_boxes()
             self._sync_buttons(shown)
             self.refresh_validity()
         finally:
@@ -506,8 +529,11 @@ class ControlWidget(QWidget):
             widget.installEventFilter(self)
 
     def eventFilter(self, obj, event) -> bool:
-        from PySide6.QtCore import QEvent
+        from PySide6.QtCore import QEvent, QTimer
 
+        if event.type() == QEvent.FocusOut and self._behind:
+            # after the box has handed over what was typed
+            QTimer.singleShot(0, self, lambda: self.sync(self._params))
         if event.type() != QEvent.ToolTip or not isinstance(obj, QWidget):
             return super().eventFilter(obj, event)
         from PySide6.QtWidgets import QToolTip
@@ -1168,6 +1194,9 @@ class TextControl(ControlWidget):
         self._pause.setSingleShot(True)
         self._pause.setInterval(self.LIVE_TYPING_MS)
         self._pause.timeout.connect(self._commit)
+
+    def _in_boxes(self) -> list[str]:
+        return [self._read()]
 
     def _typed(self, *_args) -> None:
         """A keystroke in the one-line box. Only "Search as you type" acts
@@ -2065,10 +2094,12 @@ class PanelControl(ControlWidget):
         self._panel_reset.setToolTip("Put every field back to where it started")
         # reset *and* apply: clearing a form is one intent, and a cleared
         # form that still needs Apply pressed reads as a button that failed
+        self._panel_reset.clicked.connect(self._hand_over)
         self._panel_reset.clicked.connect(
             lambda: (self.reset_requested.emit(), self.apply_requested.emit()))
         self._panel_apply = QPushButton("✓  Apply")
         self._panel_apply.setObjectName("panel_apply")
+        self._panel_apply.clicked.connect(self._hand_over)
         self._panel_apply.clicked.connect(self.apply_requested)
         for button in (self._panel_reset, self._panel_apply):
             button.setFocusPolicy(Qt.NoFocus)
@@ -2292,7 +2323,8 @@ class FormControl(ControlWidget):
         key = tuple((f.name, f.kind, f.label, repr(f.default), f.options,
                      f.required) for f in fields)
         preserved = self._read_entry() if self._dirty else None
-        if key != self._schema_key:
+        rebuilt = key != self._schema_key
+        if rebuilt:
             self._rebuild(fields)
             self._schema_key = key
         self._fields = fields
@@ -2306,8 +2338,8 @@ class FormControl(ControlWidget):
             str(params.get("reset_label", "Reset") or "Reset"))
         self._submit_button.setText(
             str(params.get("submit_label", "Submit") or "Submit"))
-        if not fields:
-            return
+        if not fields or self._dirty and not rebuilt:
+            return      # to write it again would move the cursor
         if preserved is not None:
             entry = preserved
         else:
@@ -2396,6 +2428,9 @@ class FormControl(ControlWidget):
         raise ValueError(f"unsupported form field type {field.kind!r}")
 
     def _connect_editor(self, editor: QWidget) -> None:
+        inner = editor.findChild(QLineEdit)
+        if inner is not None:       # a number or date is half typed at first
+            inner.textEdited.connect(self._edited)
         if isinstance(editor, QLineEdit):
             editor.textEdited.connect(self._edited)
         elif isinstance(editor, QPlainTextEdit):
@@ -2520,6 +2555,19 @@ class FormControl(ControlWidget):
         self._problem.hide()
         self._sync_buttons(self._params)
         self.value_committed.emit(json.dumps(entry, ensure_ascii=False))
+
+    def unsubmitted(self) -> bool:
+        """Whether something is filled in that nobody submitted."""
+        from flograph.core.form import default_entry, parse_entry
+
+        entry = self._read_entry()
+        if not self._dirty or entry == default_entry(self._fields):
+            return False
+        try:
+            return entry != parse_entry(self._params.get("value"),
+                                        self._fields, check_required=False)
+        except ValueError:          # what was submitted can't be read
+            return True
 
     def _reset_form(self) -> None:
         from flograph.core.form import default_entry

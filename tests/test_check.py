@@ -1260,8 +1260,8 @@ class TestStops:
         assert flow.states() == {"A": "same", "B": "stops", "C": "unchecked",
                                  "Beside": "same"}
         assert flow["B"].began
-        assert flow["B"].reason == ("now stops with an error: ValueError: 1 "
-                                    "is not a number")
+        assert flow["B"].reason == ("now stops with an error: 1 is not a "
+                                    "number")
         assert flow["C"].reason == "comes after B, which now stops with an error"
         assert flow["C"].because == ["B"]
         assert report.exit_code() == 1

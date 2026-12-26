@@ -1,7 +1,9 @@
 """The User Form widget holds edits until Submit and is safe to sync."""
 import json
 
-from PySide6.QtTest import QSignalSpy
+import pytest
+from PySide6.QtTest import QSignalSpy, QTest
+from PySide6.QtWidgets import QDateEdit
 
 from flograph.ui.controls import FormControl, connect_control
 
@@ -59,6 +61,24 @@ class TestFormControl:
                      "name|text|Name|", "value": '{"name":"Saved"}'})
 
         assert widget._editors["name"].text() == "Draft"
+
+    @pytest.mark.parametrize("kind, keys, entry", [
+        ("textarea", "abc", "abc"), ("text", "abc", "abc"),
+        ("int", "-75", -75), ("date", "20271105", "2027-11-05")])
+    def test_a_run_that_ends_leaves_the_typing_alone(self, qtbot, kind, keys,
+                                                     entry):
+        """The cursor went back to the start of the text, and half a date
+        went altogether."""
+        widget = _widget(qtbot, f"x|{kind}|X|")
+        box = widget._editors["x"]
+        if kind == "date":
+            box.setSelectedSection(QDateEdit.YearSection)
+        elif kind == "int":
+            box.selectAll()
+        for key in keys:
+            QTest.keyClicks(box, key)
+            widget.sync(widget._params)
+        assert widget._read_entry() == {"x": entry}
 
     def test_sync_preserves_a_blank_required_value(self, qtbot):
         widget = _widget(qtbot, "name|text*|Name|Guest")

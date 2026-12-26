@@ -16,6 +16,7 @@ from __future__ import annotations
 import atexit
 import os
 import sys
+import threading
 from functools import lru_cache
 
 from PySide6.QtCore import (
@@ -36,6 +37,12 @@ RETIRE_WAIT_MS = 50
 #: gone. Held here because a QThread destroyed while running aborts the
 #: process; pruned whenever another one retires, and waited for at exit.
 _retiring: list = []
+
+#: One question to jedi at a time, whichever editor asks. All of them share
+#: one helper process, and its pipe can't carry two at once. On Windows two
+#: helpers started at the same moment also hold each other's pipes open, and
+#: jedi then waits for the end of one for ever as flograph exits.
+_one_at_a_time = threading.Lock()
 
 
 def _prune_retiring() -> None:
@@ -86,14 +93,17 @@ class JediWorker(QObject):
         if request_id < self.latest:
             return
         payload: list[tuple[str, str]] = []
-        try:
-            import jedi
-            completions = jedi.Script(
-                source, environment=_environment()).complete(line, col)
-            payload = [(c.name, c.complete or "") for c in
-                       completions[:MAX_COMPLETIONS]]
-        except Exception:
-            pass
+        with _one_at_a_time:
+            if request_id < self.latest:
+                return              # overtaken while another editor asked
+            try:
+                import jedi
+                completions = jedi.Script(
+                    source, environment=_environment()).complete(line, col)
+                payload = [(c.name, c.complete or "") for c in
+                           completions[:MAX_COMPLETIONS]]
+            except Exception:
+                pass
         try:
             self.completions_ready.emit(request_id, payload)
         except RuntimeError:
@@ -104,14 +114,18 @@ class JediWorker(QObject):
         if request_id < self.latest:
             return
         text = ""
-        try:
-            import jedi
-            sigs = jedi.Script(
-                source, environment=_environment()).get_signatures(line, col)
-            if sigs:
-                text = sigs[0].to_string()
-        except Exception:
-            pass
+        with _one_at_a_time:
+            if request_id < self.latest:
+                return
+            try:
+                import jedi
+                sigs = jedi.Script(
+                    source, environment=_environment()
+                ).get_signatures(line, col)
+                if sigs:
+                    text = sigs[0].to_string()
+            except Exception:
+                pass
         try:
             self.signatures_ready.emit(request_id, text)
         except RuntimeError:

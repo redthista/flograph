@@ -17,6 +17,8 @@ import pandas as pd
 import pytest
 from PySide6.QtCore import QDate, QSettings, Qt
 from PySide6.QtGui import QUndoStack
+from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QDateEdit, QLineEdit
 
 from flograph.core import Graph, NodeRegistry, NodeScriptError, Page, Tile
 from flograph.core.controls import (choice_value, date_value, lines_to_values,
@@ -915,6 +917,55 @@ class TestWiredSettings:
         toggle.sync({"text": "typed"})
         toggle.set_upstream({"text": "from the wire"})
         assert toggle._check.text() == "from the wire"
+
+    @pytest.mark.parametrize("taken_back", [False, True])
+    @pytest.mark.parametrize("kind, value, typed, wired, seen", [
+        ("text", "north", "south", {"placeholder": "Who?"},
+         lambda box: box.placeholderText() == "Who?"),
+        ("number", 3, "75", {"maximum": 80}, lambda box: box.maximum() == 80),
+    ], ids=["text", "number"])
+    def test_they_wait_for_what_is_being_typed(
+            self, qtbot, kind, value, typed, wired, seen, taken_back):
+        """The end of a run wrote the old value over it."""
+        widget, box = self._in_use(qtbot, kind, value)
+        box.selectAll()
+        QTest.keyClicks(box, typed)
+        widget.set_upstream(wired)
+        assert box.text() == typed and not seen(box)
+        if taken_back:
+            box.selectAll()
+            QTest.keyClicks(box, typed := str(value))
+        widget.focusNextChild()                 # the box is left
+        qtbot.waitUntil(lambda: seen(box))
+        assert box.text() == typed
+
+        box.setFocus()
+        box.selectAll()
+        QTest.keyClicks(box, "1")
+        widget.sync({"value": value * 2})       # by Flo, or on another view
+        assert widget._read() == value * 2
+
+    def test_half_a_date_waits_for_the_rest(self, qtbot):
+        widget, box = self._in_use(qtbot, "date", "2026-12-24")
+        box.setSelectedSection(QDateEdit.YearSection)
+        for key in "20271105":
+            QTest.keyClicks(box, key)
+            widget.set_upstream({})
+        assert widget._read() == "2027-11-05"
+
+    @staticmethod
+    def _in_use(qtbot, kind, value):
+        """A control whose value goes to and fro as on a card, and its box."""
+        widget = build_control(kind)
+        qtbot.addWidget(widget)
+        widget.value_committed.connect(lambda v: widget.sync({"value": v}))
+        widget.sync({"value": value})
+        QLineEdit(widget)                       # somewhere else to go
+        with qtbot.waitActive(widget):
+            widget.show()
+            widget.activateWindow()
+        widget._primary().setFocus()
+        return widget, widget._primary()
 
     def test_bounds_reach_the_card_after_a_run(self, qtbot, window):
         control = add_control(window, "slider", minimum=0, maximum=10,

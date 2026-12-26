@@ -9,7 +9,7 @@ from flograph.ui.console.log_dock import LogConsole
 
 class _Engine(QObject):
     """Just the signals LogConsole listens to."""
-    node_log = Signal(str, str, str)
+    node_lines = Signal(str, object)
     node_failed = Signal(str, object)
     run_started = Signal()
     run_finished = Signal(bool)
@@ -30,8 +30,7 @@ def _console(qtbot):
 
 def test_lines_carry_a_mark_as_well_as_a_colour(qtbot):
     console, engine, node = _console(qtbot)
-    engine.node_log.emit(node.id, "boom", "error")
-    engine.node_log.emit(node.id, "careful", "stderr")
+    engine.node_lines.emit(node.id, [("boom", "error"), ("careful", "stderr")])
     text = console._text.toPlainText()
     assert "✕" in text.splitlines()[0]
     assert "!" in text.splitlines()[1]
@@ -39,7 +38,7 @@ def test_lines_carry_a_mark_as_well_as_a_colour(qtbot):
 
 def test_clicking_the_node_name_asks_for_the_node(qtbot):
     console, engine, node = _console(qtbot)
-    engine.node_log.emit(node.id, "hello", "log")
+    engine.node_lines.emit(node.id, [("hello", "log")])
     viewport = console._text.viewport()
     cursor = console._text.document().find("[Table]")
     assert not cursor.isNull()

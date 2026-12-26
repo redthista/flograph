@@ -168,6 +168,18 @@ folder carries none at all).
   `"2.0"`). A rewrite that changes the param surface is a major bump.
 - `tests/test_node_versions.py` fails if any builtin has no version.
 
+### The words it is found by
+
+People look for a node by what they would call it: "vlookup", not Join. A
+builtin has a line in `src/flograph/core/node_words.py` with such words, and
+the library search, the Tab palette and Flo all use it. The top of that file
+says what makes a good one; above all, a word must be true of the node. They
+are not part of the script, because a changed script runs again in every
+saved flow.
+
+- `tests/test_find_node.py` fails for a builtin without words.
+- A node of your own or of a pack is found by its label and category.
+
 ---
 
 ## 4. Ports
@@ -345,8 +357,8 @@ the example.
 ```
 
 Show the row only while `format` is `"excel"`. Several keys are ANDed. A bare
-string is accepted for a single value. A param **cannot** depend on itself, and
-an empty allowed-list is an error.
+string is accepted for a single value, and `""` means while that box is empty.
+A param **cannot** depend on itself, and an empty allowed-list is an error.
 
 This is **purely presentational**: `run()` still receives every param, visible
 or not. Never treat a hidden row as an unset value.
@@ -581,8 +593,10 @@ the order from the first cell, and `errors="coerce"` drops cells without a word.
 - `plain=True` makes `amounts` read plain digits held as text. Words among them
   become blank, and it says so. Use it for charts and bins.
 - `amounts` and `to_dates` call `ctx.lost` themselves for cells they left blank.
-- Raise your own errors as plain exceptions. Set `exc.plain = True` to show the
-  message without the exception's name in front.
+- Raise your own errors as plain exceptions. The message of a `ValueError`,
+  `TypeError` or `RuntimeError` that your script raises is shown as you wrote
+  it. For another class, set `exc.plain = True` to show the message without the
+  exception's name in front.
 
 `ctx.lost(msg)` is for what only your node knows it left out:
 
@@ -974,6 +988,7 @@ QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest tests/ -q -n12 --dist loadf
 - `test_registry.py` parses **every** builtin script and catches contract
   violations at load time.
 - `test_node_versions.py` fails if any builtin has no `NODE["version"]`.
+- `test_find_node.py` fails if any builtin has no words in `core/node_words.py`.
 - For a visual check, launch the app and find the node with the Tab palette.
 
 ---
@@ -993,6 +1008,7 @@ Tick every line before declaring the node done.
 
 - [ ] `label`, `category`, `version` all present; `version` is `"1.0"` for a new node
 - [ ] `category` display name matches the package directory
+- [ ] A builtin has a line in `src/flograph/core/node_words.py`
 - [ ] Every port type is one of: `any dataframe series number string bool object figure`
 - [ ] Port names are valid identifiers, unique per direction, none named `flow`
 - [ ] Every input that may be unconnected has `{"optional": True}`
@@ -1026,7 +1042,7 @@ Tick every line before declaring the node done.
 **Tests**
 
 - [ ] Happy path + at least one error path in `tests/test_stdlib_nodes.py`
-- [ ] `test_stdlib_nodes.py`, `test_registry.py`, `test_node_versions.py` all pass
+- [ ] `test_stdlib_nodes.py`, `test_registry.py`, `test_node_versions.py`, `test_find_node.py` all pass
 
 ---
 

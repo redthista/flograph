@@ -1359,22 +1359,29 @@ class TestPainting:
         if collapsed:
             collapse(scene, "f1")
         self._render(scene)     # must not raise
-        item.set_members([])    # stop any pulse before teardown
-        item._stop_pulse()
 
-    def test_running_frame_pulses_only_while_collapsed(self, env, registry):
+    def test_a_running_frame_breathes_only_while_collapsed(
+            self, env, registry, monkeypatch):
         graph, stack, scene = env
         graph.add_frame(Frame(id="f1", rect=(0, 0, 400, 260)))
         node = add_node(graph, registry, "n0", pos=(10.0, 10.0))
         graph.set_status(node.id, NodeStatus.RUNNING)
         item = scene.frame_items["f1"]
         item.set_members([node.id])
-        assert item._pulse_anim is None          # expanded: no animation
+        asked = []
+        monkeypatch.setattr(scene.running_lights, "breathe",
+                            lambda who, _light: asked.append(who) or 0.5)
+
+        def breathes():
+            asked.clear()
+            self._render(scene)
+            return item in asked
+
+        assert not breathes()                    # expanded: it has no lights
         collapse(scene, "f1")
-        item.refresh_status()
-        assert item._pulse_anim is not None      # collapsed and indeterminate
+        assert breathes()                        # nothing finished to show
         stack.undo()
-        assert item._pulse_anim is None          # and stopped again on expand
+        assert not breathes()
 
 
 class TestNestedExpand:

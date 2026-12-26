@@ -18,8 +18,10 @@ import re
 from dataclasses import dataclass
 from typing import Any, Callable, Iterator, Optional
 
+from . import formulas, summarise
 from .column_refs import as_typed, quote_bare_columns, split_assignment, unquote
-from .headings import find, reads
+from .headings import _Labels, find, reads
+from .varlinks import MARKER
 
 
 @dataclass(frozen=True)
@@ -139,8 +141,8 @@ def lint_conditional_column(text: str, sample=None) -> list[Diagnostic]:
 
 # ----------------------------------------------------------------- Expression
 
-EXPRESSION_KEYWORDS = ("and", "or", "not", "abs", "sqrt", "log", "log10",
-                       "exp", "sin", "cos", "tan")
+EXPRESSION_KEYWORDS = tuple(dict.fromkeys((
+    "and", "or", "not", *formulas.FUNCTIONS, *formulas.PANDAS, "log")))
 
 _WORD_GAP = re.compile(r"\b(\w+)\s+(?=(\w+)\b)")
 
@@ -172,21 +174,35 @@ def _expression_problem(expression: str, known) -> Optional[Diagnostic]:
         held[key] = match.group(0)[1:-1]
         return key
 
+    try:
+        expression = formulas.one_quote(expression)
+    except formulas.FormulaError as exc:
+        return Diagnostic(0, str(exc))
     if known is not None:
         expression = quote_bare_columns(expression, known)
     probe = re.sub(r"`[^`]*`", hold, expression)
-    if known is None:
-        probe = _join_spaced_names(probe)
+    names = held | {name: name for name in known or ()}
     try:
-        tree = ast.parse(probe, mode="eval")
-    except SyntaxError as exc:
-        return Diagnostic(0, f"not a valid expression ({exc.msg})")
+        plain, _fresh = formulas.respell(probe, names)
+        if known is None:
+            plain = _join_spaced_names(plain)
+        tree = ast.parse(plain, mode="eval")
+    except formulas.FormulaError as exc:
+        return Diagnostic(0, str(exc))
+    except (SyntaxError, ValueError):
+        return Diagnostic(0, formulas.unreadable(
+            probe, names, None if known is None else
+            lambda name: f"no column {name!r} in the table coming in"))
+    if wrong := formulas.problem(tree):
+        return Diagnostic(0, re.sub(
+            r"__col\d+", lambda at: as_typed(held[at[0]]), wrong))
     if known is None:
         return None
     headings = set(map(reads, known))
     called = {id(node.func) for node in ast.walk(tree) if isinstance(node, ast.Call)}
     for node in ast.walk(tree):
-        if isinstance(node, ast.Name) and id(node) not in called:
+        if isinstance(node, ast.Name) and id(node) not in called \
+                and node.id != formulas.JOIN:
             name = held.get(node.id, node.id)
             if reads(name) not in headings:
                 return Diagnostic(
@@ -220,8 +236,8 @@ def lint_expression(text: str, sample=None) -> list[Diagnostic]:
             said = _Said()
             try:
                 answer = evaluate(work, expression, said)
-                work[target if _missing(work, target)
-                     else find(work, target)] = answer
+                at = _Labels(work).match(target)
+                work[work.columns[at[0]] if len(at) == 1 else target] = answer
             except Exception as exc:
                 out.append(Diagnostic(lineno, _message(exc) or type(exc).__name__))
             else:
@@ -337,6 +353,39 @@ def lint_replace_values(text: str, sample=None) -> list[Diagnostic]:
     return out
 
 
+# ------------------------------------------------------------------- Group By
+
+def lint_results(text: str, sample=None, by=()) -> list[Diagnostic]:
+    """`by` is what the step groups by. The box doesn't know it, and so can't
+    say that a name is taken; the Set Up Results window does."""
+    from .amounts import ORDERING, amounts
+
+    out: list[Diagnostic] = []
+    lines = list(_lines(text, sample, out))
+    if not lines and str(text or "").strip():
+        out.append(Diagnostic(1, summarise.NOTHING))
+    # what a ${variable} stands for is known when the step runs
+    lines = [each for each in lines if MARKER not in each[1]]
+    for lineno, result in summarise.read(lines, by):
+        if isinstance(result, ValueError):
+            out.append(Diagnostic(lineno, str(result)))
+            continue
+        if sample is None or result.how == summarise.ROWS:
+            continue
+        try:
+            label = summarise.column_of(sample, result)
+        except ValueError as exc:
+            out.append(Diagnostic(lineno, str(exc), "warning"))
+            continue
+        # whether text has a right largest depends on all of a group's rows
+        if len(sample) and result.how not in ORDERING:
+            try:
+                amounts(sample[label], label, result.how)
+            except ValueError as exc:
+                out.append(Diagnostic(lineno, str(exc)))
+    return out
+
+
 # --------------------------------------------------------------- table rules
 
 def _table_rule_keywords() -> tuple:
@@ -402,6 +451,9 @@ _ASSISTS = {
         TextAssist((), as_typed, lint_rename),
     ("flograph.transform.replace_values", "pairs"):
         TextAssist((), as_typed, lint_replace_values),
+    ("flograph.transform.group_by", "results"):
+        TextAssist((*summarise.CALCULATIONS, summarise.ROWS),
+                   summarise.written, lint_results),
     ("flograph.viz.show_plotly", "chart_rules"):
         TextAssist(_CHART_RULE_KEYWORDS, _chart_rule_column, lint_chart_rules),
     ("flograph.viz.chart_per_value_plotly", "chart_rules"):

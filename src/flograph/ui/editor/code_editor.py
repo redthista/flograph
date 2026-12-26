@@ -215,6 +215,9 @@ class CodeEditor(QPlainTextEdit):
             palette.setColor(QPalette.Disabled, role, color)
         palette.setColor(QPalette.Disabled, QPalette.Text, GUTTER_FG)
         self.setPalette(palette)
+        # Under a stylesheet the area the text is drawn on holds a palette of
+        # its own, and went on in the old theme's colours after a switch.
+        self.viewport().setPalette(palette)
 
     def _update_gutter_width(self) -> None:
         self.setViewportMargins(self.gutter_width(), 0, 0, 0)

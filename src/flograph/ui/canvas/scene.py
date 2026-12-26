@@ -7,18 +7,24 @@ travel the same path.
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import replace
 from types import SimpleNamespace
 from typing import Optional
 
-from PySide6.QtCore import QPointF, QRectF, QSizeF, Qt, QTimer, Signal
+from PySide6.QtCore import (
+    QPointF, QRectF, QSizeF, Qt, QThread, QTimer, Signal,
+)
 from PySide6.QtGui import QBrush, QColor, QPainter, QPen, QUndoStack
-from PySide6.QtWidgets import QGraphicsItem, QGraphicsScene
+from PySide6.QtWidgets import (
+    QGraphicsItem, QGraphicsPathItem, QGraphicsScene,
+)
 
 from flograph.core import (
     Connection, Frame, Graph, NodeInstance, NodeRegistry, PortSpec, Shape,
     can_connect,
 )
+from flograph.core.boxes import contents as box_contents
 from flograph.core.headings import find_all, join, reads, split
 from flograph.core.node import NodeStatus
 from flograph.core.ports import is_flow
@@ -29,11 +35,13 @@ from ..commands import (
     RemoveSelectionCommand, SetCompactViewCommand, SetLabelCommand,
     SetFrameCanvasCommand, SetNodeColorCommand, SetNodeMarkCommand,
     SetParamCommand, UpdateFrameCommand, UpdateShapeCommand,
+    HoldSweepsCommand,
 )
 from .base_view import SCENE_MARGIN
 from .connection_item import ConnectionItem, PendingConnectionItem
 from .frame_item import FrameItem
 from .grid import snap_point
+from .running_lights import RunningLights
 from .shape_item import ShapeItem
 from .node_item import (
     COMPACT_MIN_H, COMPACT_W, DEFAULT_LOD_THRESHOLD, HEADER_H, NODE_WIDTH,
@@ -218,7 +226,49 @@ class ContentFittedSceneRect:
             self.setSceneRect(target)
 
 
-class NodeGraphScene(QGraphicsScene, ContentFittedSceneRect):
+class CanvasScene(QGraphicsScene):
+    """A scene whose items are measured from the model."""
+
+    def removeItem(self, item: QGraphicsItem) -> None:
+        """Take an item out, and make sure nothing is left of it.
+
+        Qt keeps an index of where each item is and, when one goes, looks it
+        up by the bounds it gives at that moment. Ours follow the model, so
+        a frame that was folded or renamed, or a note made shorter, has other
+        bounds before Qt hears of it. What Qt then doesn't find stays in the
+        index and points at memory that is gone: the next paint crashes the
+        window. So Qt is made to forget the index, and builds a new one when
+        it is next asked where something is. A wire is spared that: its
+        bounds are its path's, which Qt keeps itself.
+        """
+        if not isinstance(item, QGraphicsPathItem):
+            # 0 is "as deep as it needs to be", and Qt puts the number there
+            # once it has built the index. So this does nothing for the
+            # second of many that go together.
+            self.setBspTreeDepth(0)
+        super().removeItem(item)
+
+    _under_way = 0      # clicks and keys on their way through the items
+
+    def event(self, event) -> bool:
+        self._under_way += 1
+        try:
+            return super().event(event)
+        finally:
+            self._under_way -= 1
+
+    def destroy(self, item: QGraphicsItem) -> None:
+        """Have the event loop destroy an item that was taken out. Not while
+        a dialog or menu that a card opened is up: the click that opened it
+        is still on its way through that card, and Qt would go on with a
+        card that is gone. Windows' own file dialog runs no loop of Qt's."""
+        if self._under_way or QThread.currentThread().loopLevel() > 1:
+            QTimer.singleShot(200, lambda: self.destroy(item))
+        else:
+            item.deleteLater()
+
+
+class NodeGraphScene(CanvasScene, ContentFittedSceneRect):
     node_double_clicked = Signal(str)   # node_id
     node_window_requested = Signal(str)  # node_id — Ctrl+double-click
     node_rename_requested = Signal(str)  # node_id — header was double-clicked
@@ -276,7 +326,13 @@ class NodeGraphScene(QGraphicsScene, ContentFittedSceneRect):
         # their output previews from it, so a scene without an engine simply
         # never fades anything.
         self.requested_nodes: frozenset = frozenset()
+        # For each step that stopped, and each that waits for one: which step
+        # to look at and what is the matter with it, as in “Sales” stopped
+        # (ui.stopped.StoppedSteps). Said by cards with nothing to show, and
+        # by tooltips.
+        self.stopped_above: dict[str, str] = {}
         self.node_items: dict[str, NodeItem] = {}
+        self.running_lights = RunningLights(self)
         # put-off card refreshes are caught up by ui.catch_up; while it runs
         # one here, defer_refresh lets it through
         self._catching_up = False
@@ -297,13 +353,15 @@ class NodeGraphScene(QGraphicsScene, ContentFittedSceneRect):
         self._hidden_frames: dict[str, list[str]] = {}
         # One pin per crossing wire end, keyed (conn_id, "src"|"dst").
         self._frame_pins: dict[tuple, "FramePortItem"] = {}
-        # Set while a bulk load replaces the graph node by node; the rebuild
-        # would otherwise run once per add and be quadratic in graph size.
-        self._suspend_collapse_refresh = False
+        # See hold_sweeps.
+        self._sweeps_held = False
         # Asked before a collapsed frame takes its hidden contents with it.
         # The main window supplies a message box; left None (tests, headless)
         # the delete simply goes ahead.
         self.confirm_collapsed_delete = None
+        # The same where one of them has a canvas of its own (G13). It is
+        # handed the frames, since what to do instead is not the same.
+        self.confirm_box_delete = None
         self._zoom = 1.0  # last zoom pushed by the view, see set_lod
 
         # Zoom-out node simplification preference; the main window is the
@@ -506,6 +564,8 @@ class NodeGraphScene(QGraphicsScene, ContentFittedSceneRect):
         # to ask it — it would answer "hidden" and stay that way.
         item._apply_port_visibility()
         item.refresh_link_card()  # its text needs the scene's graph to resolve
+        if node.id in self.stopped_above:
+            item.refresh_reason()
         # undoing a delete puts a collapsed frame's contents back; they have
         # to go straight back under the lid rather than appear on top of it
         self._refresh_collapsed_frames()
@@ -526,16 +586,35 @@ class NodeGraphScene(QGraphicsScene, ContentFittedSceneRect):
     def _on_node_removed(self, node_id: str) -> None:
         item = self.node_items.pop(node_id, None)
         if item is not None:
+            self._end_what_holds(item)
             # before removeItem: a QMovie still delivering frames into a
             # deleted item is a crash, not a leak
-            item.dispose_mark_image()
-            # then free what the card was displaying: the item won't be
-            # collected on its own (its own reference cycles pin it), so the
-            # webview's renderer, the table model's frame and the figure
-            # canvas would otherwise outlive the node
             item.teardown()
             self.removeItem(item)
+            # Destroyed by the event loop, on the main thread, with all that
+            # is on it, as a dashboard tile is. Python can't be left to do
+            # it. PySide loses track of who frees a pin once the pin has been
+            # asked for its scene, and it was freed twice. The collector may
+            # run on the thread of a running step, where deleting a widget
+            # crashes. And a card whose widgets know it was never freed.
+            self.destroy(item)
         self._refresh_collapsed_frames()
+
+    def _end_what_holds(self, item: NodeItem) -> None:
+        """This step is about to go, by an undo in the middle of a drag, say:
+        nothing under way may reach for it afterwards."""
+        if self._pending is not None \
+                and self._pending.fixed_port.node_id == item.node.id:
+            self.cancel_wire_drag()
+        if self._tinted_port is not None \
+                and self._tinted_port.node_item is item:
+            self._tint(None, None)
+        if self._drop_hint_node is item:
+            self.clear_drop_hint()
+        if self._group_drags:       # what a dragged frame takes along
+            for carried in (*self._group_riders.values(),
+                            *(f._grabbed for f in self.frame_items.values())):
+                carried[:] = [pair for pair in carried if pair[0] is not item]
 
     def _on_connected(self, conn: Connection) -> None:
         src = self.node_items[conn.src_node].port_item(conn.src_port, "output")
@@ -732,8 +811,11 @@ class NodeGraphScene(QGraphicsScene, ContentFittedSceneRect):
     def _frame_members(self, item) -> list:
         """Who a frame holds directly: what it wrote down if folded, whatever
         sits inside it if not. Not transitive — see frame_contents."""
+        if item.is_canvas:
+            return []       # its steps are elsewhere: it is only parked here
         if item.collapsed:
-            return list(item.frame.members)
+            # a step deleted since is still written down
+            return [nid for nid in item.frame.members if nid in self.node_items]
         free, _frames = self._free_to_hold(item.frame.id)
         rect = item.scene_rect()
         # its own canvas only (G12): canvases share one coordinate space, so
@@ -748,6 +830,8 @@ class NodeGraphScene(QGraphicsScene, ContentFittedSceneRect):
     def _frame_member_frames(self, item) -> list:
         """The frames a frame holds directly. A frame already folded away
         inside another is that one's to carry, for the same reason."""
+        if item.is_canvas:
+            return []
         if item.collapsed:
             return list(item.frame.member_frames)
         _nodes, free = self._free_to_hold(item.frame.id)
@@ -880,6 +964,50 @@ class NodeGraphScene(QGraphicsScene, ContentFittedSceneRect):
                       if fid not in frame_owner and self.on_canvas(item.frame)]
         return (top_nodes, top_frames, tree)
 
+    def frames_round(self, kind: str, item_id: str) -> list[Frame]:
+        """The frames a node, frame or shape is in, the outermost first.
+
+        What `canvas_outline` says of a whole canvas, for one item: Find
+        shows it on each row, and asks only for the rows it draws.
+        """
+        item = {"node": self.node_items, "frame": self.frame_items,
+                "shape": self.shape_items}[kind].get(item_id)
+        if item is None:
+            return []
+        canvas = getattr(self.graph, f"{kind}s")[item_id].canvas
+        frames = [frame for frame in self.graph.frames.values()
+                  if frame.canvas == canvas and not frame.own_canvas
+                  and frame.id in self.frame_items]
+
+        def lid(kind: str, item_id: str) -> Optional[Frame]:
+            """The folded frame directly round something. One further out has
+            written it down as well, but holds more frames."""
+            held = "members" if kind == "node" else "member_frames"
+            return min((frame for frame in frames if frame.collapsed
+                        and item_id in getattr(frame, held)),
+                       key=lambda frame: len(frame.member_frames),
+                       default=None)
+
+        around: list[Frame] = []
+        while True:
+            folded = lid(kind, item_id)
+            spot = (item.scene_rect() if kind == "frame"
+                    else item.sceneBoundingRect().center())
+            sized = []
+            for frame in frames:
+                rect = self.frame_items[frame.id].scene_rect()
+                if (not frame.collapsed and frame.id != item_id
+                        and rect.contains(spot)
+                        and lid("frame", frame.id) is folded):
+                    sized.append((rect.width() * rect.height(), frame))
+            sized.sort(key=lambda pair: pair[0])
+            around += [frame for _, frame in sized]
+            if folded is None or any(folded is frame for frame in around):
+                return around[::-1]
+            around.append(folded)
+            kind, item_id = "frame", folded.id
+            item = self.frame_items[item_id]
+
     def flagged_frame_members(self) -> dict:
         """`{frame_id: node_ids}` for the frames carrying a run flag.
 
@@ -909,6 +1037,8 @@ class NodeGraphScene(QGraphicsScene, ContentFittedSceneRect):
         plan is built, so a badge that has not caught up yet is a cosmetic
         lag rather than a node that runs when it should not.
         """
+        if self._sweeps_held:
+            return
         held: set = set()
         off: set = set()
         for frame_id, node_ids in self.flagged_frame_members().items():
@@ -1050,6 +1180,35 @@ class NodeGraphScene(QGraphicsScene, ContentFittedSceneRect):
             return frame_id
         return None
 
+    def box_over(self, kind: str, item_id: str) -> Optional[str]:
+        """The folded frame on the canvas that a node or a frame is folded
+        away in, None for one that isn't."""
+        if kind != "frame":
+            return self._owner_of(item_id)
+        burier, seen = self._burier_of(), {item_id}
+        while item_id in burier and burier[item_id] not in seen:
+            item_id = burier[item_id]
+            seen.add(item_id)
+        return item_id if len(seen) > 1 else None
+
+    def unfold_to(self, kind: str, item_id: str) -> list[str]:
+        """Unfold the frames a node or a frame is folded away in, the
+        outermost first, as one undo step. Returns their titles."""
+        opened: dict[str, str] = {}
+        try:
+            while True:
+                frame_id = self.box_over(kind, item_id)
+                if (frame_id is None or frame_id in opened
+                        or self.frame_items[frame_id].is_canvas):
+                    return list(opened.values())
+                if not opened:
+                    self.undo_stack.beginMacro("expand frame")
+                opened[frame_id] = self.graph.frames[frame_id].title
+                self.frame_items[frame_id].toggle_collapsed()
+        finally:
+            if opened:
+                self.undo_stack.endMacro()
+
     def wire_anchor(self, conn, side: str):
         """The item a wire's `side` end should be drawn from.
 
@@ -1070,6 +1229,26 @@ class NodeGraphScene(QGraphicsScene, ContentFittedSceneRect):
         table = item.output_ports if side == "src" else item.input_ports
         return table.get(port)
 
+    def hold_sweeps(self, held: bool) -> None:
+        """Put off the two walks over the whole flow that nearly every change
+        asks for, or let go and do each once. A paste of 300 nodes, or a
+        load, would otherwise do them for every node and every wire."""
+        self._sweeps_held = held
+        if not held:
+            self._refresh_collapsed_frames()
+            self.refresh_frame_holds()
+
+    @contextmanager
+    def one_sweep(self):
+        """Within a macro: one sweep for all that is pushed inside, and one
+        when that is undone or redone. Nothing in there may ask what shows;
+        a tab that comes or goes does, so it stays outside."""
+        self.undo_stack.push(HoldSweepsCommand(self, first=True))
+        try:
+            yield
+        finally:
+            self.undo_stack.push(HoldSweepsCommand(self, first=False))
+
     def _refresh_collapsed_frames(self) -> None:
         """Re-derive everything collapse implies, from scratch.
 
@@ -1081,7 +1260,7 @@ class NodeGraphScene(QGraphicsScene, ContentFittedSceneRect):
         collapse-time snapshot cannot know about — a wire made *through* a
         pin, after the fold — is exactly the one that would leak.
         """
-        if self._suspend_collapse_refresh:
+        if self._sweeps_held:
             return
         collapsed = [f for f in self.graph.frames.values() if f.collapsed]
         if (not collapsed and not self._hidden and not self._frame_pins
@@ -1602,12 +1781,19 @@ class NodeGraphScene(QGraphicsScene, ContentFittedSceneRect):
             if item is not None:
                 item.refresh_updating()
 
+    def set_stopped_above(self, said: dict[str, str]) -> None:
+        """Which steps have no result because one stopped. As above, only the
+        cards whose answer changes are touched."""
+        was, self.stopped_above = self.stopped_above, said
+        for node_id in was.keys() | said.keys():
+            item = self.node_items.get(node_id)
+            if item is not None and was.get(node_id) != said.get(node_id):
+                item.refresh_reason()
+
     def _on_progress_changed(self, node_id: str, fraction: float) -> None:
         item = self.node_items.get(node_id)
         if item is not None:
-            # No dearer than the pulse animation this replaces, which already
-            # repaints the whole item continuously while a node runs — and the
-            # RunContext has thinned these out long before they arrive here.
+            # a few times a second at most: ExecutionEngine._look_at_progress
             item.on_progress_changed()
         self._notify_owning_frame(node_id)
 
@@ -1845,7 +2031,6 @@ class NodeGraphScene(QGraphicsScene, ContentFittedSceneRect):
         item = self.frame_items.pop(frame_id, None)
         if item is None:
             return
-        item._stop_pulse()
         # Drop this frame's pins here, unconditionally, while the frame is
         # still in the scene — not inside the rebuild. The rebuild can be
         # suspended (a project load tears every frame down with it off), and
@@ -1897,6 +2082,9 @@ class NodeGraphScene(QGraphicsScene, ContentFittedSceneRect):
         item = self.shape_items.get(shape.id)
         if item is not None:
             item.sync_from_model()
+            # it knows whether it is hidden, not which canvas is shown: an
+            # undo can change one on another tab
+            item.setVisible(item.isVisible() and self.on_canvas(shape))
 
     def selected_shape_items(self) -> list[ShapeItem]:
         return [i for i in self.selectedItems() if isinstance(i, ShapeItem)]
@@ -2303,30 +2491,46 @@ class NodeGraphScene(QGraphicsScene, ContentFittedSceneRect):
         frame has never touched the nodes inside and still doesn't — but
         collapsed, the box is the only thing on the canvas and its contents
         cannot be seen or selected, so removing it alone would silently
-        strand nodes nobody can reach.
+        strand nodes nobody can reach. A frame turned into a model canvas is
+        such a box too: what is on its canvas goes with it, and its tab.
 
         `confirm=False` skips the are-you-sure. For a caller that is not
         really deleting anything — updating a component tears its contents
         down only to build them straight back — asking would be a question
         about something that isn't happening.
         """
-        from ..commands import RemoveFrameCommand, RemoveShapeCommand
+        from ..commands import (RemoveFrameCommand, RemovePageCommand,
+                                RemoveShapeCommand)
         if not (node_ids or conn_ids or frame_ids or shape_ids):
             return
-        collapsed = [fid for fid in frame_ids
-                     if fid in self.graph.frames
-                     and self.graph.frames[fid].collapsed]
+        closed = [frame for frame in self.graph.frames.values()
+                  if frame.id in frame_ids
+                  and (frame.collapsed or frame.own_canvas)]
         members: list = []
         nested: list = []
-        for frame_id in collapsed:
-            members.extend(self._hidden.get(frame_id, ()))
-            nested.extend(self._hidden_frames.get(frame_id, ()))
-        if confirm and members and self.confirm_collapsed_delete is not None:
-            titles = [self.graph.frames[f].title for f in collapsed]
-            if not self.confirm_collapsed_delete(titles, len(members)):
+        for frame in closed:
+            members.extend(self._hidden.get(frame.id, ()))
+            nested.extend(self._hidden_frames.get(frame.id, ()))
+        # and behind each box, one folded away in there included
+        nodes, frames, shapes = box_contents(self.graph,
+                                             [*frame_ids, *nested])
+        members.extend(node.id for node in nodes)
+        nested.extend(frame.id for frame in frames)
+        shape_ids = [*shape_ids, *(shape.id for shape in shapes)]
+        if confirm and (members or frames or shapes):
+            if any(frame.own_canvas for frame in closed):
+                sure = (self.confirm_box_delete is None
+                        or self.confirm_box_delete(closed, len(members)))
+            else:
+                sure = (self.confirm_collapsed_delete is None
+                        or self.confirm_collapsed_delete(
+                            [frame.title for frame in closed], len(members)))
+            if not sure:
                 return
         all_nodes = list(dict.fromkeys([*node_ids, *members]))
         all_frames = list(dict.fromkeys([*frame_ids, *nested]))
+        tabs = [self.graph.frames[fid].own_canvas for fid in all_frames
+                if fid in self.graph.frames]
 
         self.undo_stack.beginMacro("delete selection")
         if all_nodes or conn_ids:
@@ -2336,14 +2540,19 @@ class NodeGraphScene(QGraphicsScene, ContentFittedSceneRect):
         # way round, undo re-adds a collapsed frame while none of its members
         # exist yet, it folds around nothing, and the nodes then come back
         # visible on top of the box.
-        for frame_id in all_frames:
-            self.undo_stack.push(RemoveFrameCommand(self.graph, frame_id))
-        for shape_id in shape_ids:
-            if shape_id in self.graph.shapes:
-                self.undo_stack.push(RemoveShapeCommand(self.graph, shape_id))
-        if all_nodes or conn_ids:
-            self.undo_stack.push(
-                RemoveSelectionCommand(self.graph, all_nodes, conn_ids))
+        with self.one_sweep():
+            for frame_id in all_frames:
+                self.undo_stack.push(RemoveFrameCommand(self.graph, frame_id))
+            for shape_id in shape_ids:
+                if shape_id in self.graph.shapes:
+                    self.undo_stack.push(
+                        RemoveShapeCommand(self.graph, shape_id))
+            if all_nodes or conn_ids:
+                self.undo_stack.push(
+                    RemoveSelectionCommand(self.graph, all_nodes, conn_ids))
+        for page_id in tabs:
+            if page_id in self.graph.pages:
+                self.undo_stack.push(RemovePageCommand(self.graph, page_id))
         self.undo_stack.endMacro()
 
     # -------------------------------------------------------------- layering

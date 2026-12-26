@@ -44,6 +44,34 @@ _ID_PAGE_ZOOM = 1010
 _KEEP = object()
 
 
+class HoldSweepsCommand(QUndoCommand):
+    """One end of a run of commands that the canvas is swept once for (see
+    `NodeGraphScene.one_sweep`). The one command here that edits nothing.
+
+    Undo goes through the run backwards, so the end that lets go when the
+    edit is done is the one that holds when it is undone.
+    """
+
+    def __init__(self, scene, first: bool) -> None:
+        super().__init__("")
+        self._scene = scene
+        self._first = first
+
+    def redo(self) -> None:
+        self._scene.hold_sweeps(self._first)
+
+    def undo(self) -> None:
+        self._scene.hold_sweeps(not self._first)
+
+
+def _out_of_its_run(node: NodeInstance) -> None:
+    """A step taken away while it ran or waited to is out of that run for
+    good. Brought back as it was, it would say "running" or "queued" with no
+    run to end that."""
+    if node.status in (NodeStatus.QUEUED, NodeStatus.RUNNING):
+        node.status, node.progress = NodeStatus.IDLE, 0.0
+
+
 class AddNodeCommand(QUndoCommand):
     def __init__(self, graph: Graph, node: NodeInstance,
                  parent: Optional[QUndoCommand] = None) -> None:
@@ -59,6 +87,7 @@ class AddNodeCommand(QUndoCommand):
 
     def undo(self) -> None:
         self._graph.remove_node(self._node.id)
+        _out_of_its_run(self._node)
 
 
 class RemoveSelectionCommand(QUndoCommand):
@@ -86,10 +115,7 @@ class RemoveSelectionCommand(QUndoCommand):
         for node_id in self._node_ids:
             node, removed = self._graph.remove_node(node_id)
             self._nodes.append(node)
-            if node.status in (NodeStatus.QUEUED, NodeStatus.RUNNING):
-                # Out of the run it was waiting in, for good: brought back
-                # as it was, it would say "queued" with no run to start it.
-                node.status, node.progress = NodeStatus.IDLE, 0.0
+            _out_of_its_run(node)
             for conn in removed:
                 self._connections[conn.id] = conn
 
@@ -1063,14 +1089,15 @@ class SetFrameSourceCommand(QUndoCommand):
     """Record which library component a frame came from (or became)."""
 
     def __init__(self, graph: Graph, frame_id: str, source: str,
-                 fingerprint: str,
+                 fingerprint: str, source_id: str = "", mark: str = "",
                  parent: Optional[QUndoCommand] = None) -> None:
         super().__init__("link frame to component", parent)
         self._graph = graph
         self._frame_id = frame_id
         frame = graph.frames[frame_id]
-        self._old = (frame.source, frame.source_fingerprint)
-        self._new = (source, fingerprint)
+        self._old = (frame.source, frame.source_fingerprint,
+                     frame.source_id, frame.source_mark)
+        self._new = (source, fingerprint, source_id, mark)
 
     def redo(self) -> None:
         self._graph.set_frame_source(self._frame_id, *self._new)
@@ -1566,6 +1593,26 @@ class MoveResizeTileCommand(QUndoCommand):
             return False
         self._new = other._new
         return True
+
+
+class SetTilePortCommand(QUndoCommand):
+    """Which output of its step a tile shows."""
+
+    def __init__(self, graph: Graph, page_id: str, tile_id: str,
+                 port: Optional[str],
+                 parent: Optional[QUndoCommand] = None) -> None:
+        super().__init__("show another output", parent)
+        self._graph = graph
+        self._page_id = page_id
+        self._tile_id = tile_id
+        self._old = graph.page(page_id).tiles[tile_id].port
+        self._new = port
+
+    def redo(self) -> None:
+        self._graph.update_tile(self._page_id, self._tile_id, port=self._new)
+
+    def undo(self) -> None:
+        self._graph.update_tile(self._page_id, self._tile_id, port=self._old)
 
 
 class SetTileShapeCommand(QUndoCommand):

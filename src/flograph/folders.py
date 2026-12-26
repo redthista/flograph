@@ -257,6 +257,7 @@ def read_files(ctx, files: Sequence[str], read_one: Callable[[str], Any],
             # "No columns to parse from file" doesn't say which of fifty.
             said = f"{os.path.basename(path)}: {exc}"
             exc.args = (said,)
+            exc.in_file = os.path.basename(path)    # for engine.errors
             if str(exc) == said:
                 raise
             raise ValueError(said) from exc

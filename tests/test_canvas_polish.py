@@ -451,7 +451,7 @@ class TestFlushPendingEdits:
     open editor on Tab/click-away/FocusOut — so a value just typed and not
     yet closed off was invisible to the very run meant to pick it up.
     _flush_pending_edits closes that gap by blurring a still-open editor
-    (found via _focused_spreadsheet) before any of those actions run."""
+    before any of those actions run."""
 
     def test_flush_commits_an_open_cell_editor(self, window, qtbot):
         import json

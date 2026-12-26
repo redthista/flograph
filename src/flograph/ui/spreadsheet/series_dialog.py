@@ -35,7 +35,8 @@ class SeriesDialog(QDialog):
         super().__init__(parent)
         self._view = view
         self._model = view.sheet_model()
-        self._rect = rect
+        self._rows, self._cols = view.on_show(range(rect[0], rect[2] + 1),
+                                              range(rect[1], rect[3] + 1))
         self.setWindowTitle("Fill Series")
         layout = QVBoxLayout(self)
 
@@ -46,8 +47,8 @@ class SeriesDialog(QDialog):
         self.rows = QRadioButton("Rows — across")
         where_lay.addWidget(self.columns)
         where_lay.addWidget(self.rows)
-        r0, c0, r1, c1 = rect
-        (self.rows if c1 - c0 > r1 - r0 else self.columns).setChecked(True)
+        (self.rows if len(self._cols) > len(self._rows)
+         else self.columns).setChecked(True)
         row.addWidget(where)
 
         kind_box = QGroupBox("Type")
@@ -100,7 +101,7 @@ class SeriesDialog(QDialog):
         self.buttons.rejected.connect(self.reject)
         layout.addWidget(self.buttons)
 
-        first = self.first_value(r0, c0)
+        first = self.first_value(self._rows[0], self._cols[0])
         from flograph.core.sheet.fill import _as_date
         start = "date" if _as_date(first) is not None else (
             "linear" if series.check(first, "linear", "1", "") is None
@@ -135,11 +136,11 @@ class SeriesDialog(QDialog):
         """[(origin, values)] — each line's first cell and what follows it
         — or a sentence saying why not."""
         c = self.chosen()
-        r0, c0, r1, c1 = self._rect
-        single = (r0, c0) == (r1, c1)
-        lines = ([(r0, col) for col in range(c0, c1 + 1)] if c["down"]
-                 else [(row, c0) for row in range(r0, r1 + 1)])
-        length = (r1 - r0) if c["down"] else (c1 - c0)
+        rows, cols = self._rows, self._cols
+        single = len(rows) == len(cols) == 1
+        lines = ([(rows[0], col) for col in cols] if c["down"]
+                 else [(row, cols[0]) for row in rows])
+        along = rows if c["down"] else cols
         out = []
         for origin in lines:
             source = self._model.fill_source(*origin)
@@ -148,8 +149,9 @@ class SeriesDialog(QDialog):
             if not first.strip() and len(lines) > 1:
                 continue                     # an empty line stays empty
             values = series.series_values(
-                first, None if single else length, c["kind"], c["step"],
-                c["stop"], c["unit"], along="row" if c["down"] else "col")
+                first, None if single else len(along) - 1, c["kind"],
+                c["step"], c["stop"], c["unit"],
+                along="row" if c["down"] else "col", places=along)
             if isinstance(values, str):
                 return values
             out.append((origin, values))
@@ -197,10 +199,9 @@ class SeriesDialog(QDialog):
 
 def fill_series(view) -> None:
     model = view.sheet_model()
-    rect = view._selection_rect()
-    if model is None or model.read_only or rect is None:
+    if model is None or model.read_only or view.selected_block() is None:
         return
-    dialog = SeriesDialog(view, rect, real_window(view))
+    dialog = SeriesDialog(view, view._selection_rect(), real_window(view))
     if dialog.exec():
         plan = dialog.plan()
         if not isinstance(plan, str):

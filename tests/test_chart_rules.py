@@ -417,6 +417,30 @@ class TestTheWizard:
         dialog._remove()
         assert "legend bottom" not in dialog.result_text()
 
+    def test_ok_on_a_rule_only_looked_at_leaves_it_as_it_was(
+            self, qtbot, monkeypatch):
+        from PySide6.QtWidgets import QDialog
+
+        from flograph.ui.properties import chart_rule_wizard as w
+        text = ("series units width 5  # thick\n"
+                "legend inside top right border #cccccc 1")
+        dialog = w.ChartRuleManager(text, ["month", "units"])
+        qtbot.addWidget(dialog)
+        monkeypatch.setattr(w._RuleForm, "exec", lambda self: QDialog.Accepted)
+        for row in (0, 1):
+            dialog._list.setCurrentRow(row)
+            dialog._edit()
+        assert dialog.result_text() == text
+
+        def recolour(form):
+            form._set("colour", "red")
+            return QDialog.Accepted
+
+        monkeypatch.setattr(w._RuleForm, "exec", recolour)
+        dialog._list.setCurrentRow(0)
+        dialog._edit()
+        assert "red" in dialog.result_text().splitlines()[0]
+
     def test_the_box_offers_the_wizard_on_every_plotly_node(self, registry):
         for type_id in (SHOW, PER_VALUE, STYLE):
             assert registry.get(type_id).param("chart_rules").wizard == "chart"

@@ -128,7 +128,10 @@ class NoticeToast(QFrame):
             f"#{name} QLabel {{ border: none; background: transparent; }}"
             f"#{name} #notice_sub {{ color: #9ca3af; }}")
 
-        headline, self.sub = QLabel(headline), QLabel()
+        # The second line is shown before it is in the layout: without a
+        # parent it would be a window of its own for that moment, and take
+        # the keyboard from the one the user is typing in.
+        headline, self.sub = QLabel(headline, self), QLabel(self)
         # the name of a step can have a < in it
         headline.setTextFormat(Qt.PlainText)
         self.sub.setTextFormat(Qt.PlainText)

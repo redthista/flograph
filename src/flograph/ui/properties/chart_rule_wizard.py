@@ -475,7 +475,11 @@ class ChartRuleManager(QDialog):
         if row < 0:
             return
         dialog = _RuleForm(self._lines[row], self._columns, self)
-        if dialog.exec() == QDialog.Accepted and dialog.line():
+        # A form can't show everything a line may say (`width 5`), so OK on
+        # one that was only looked at leaves the line as it was written.
+        untouched = dialog.line()
+        if (dialog.exec() == QDialog.Accepted
+                and dialog.line() not in ("", untouched)):
             self._lines[row] = dialog.line()
             self._refresh(row)
 

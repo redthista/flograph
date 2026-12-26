@@ -7,16 +7,27 @@ fixes that, and in particular the two things easy to get wrong: that the
 clipboard carries the real values rather than the rounded display, and that
 "the whole table" means the whole frame and not just the rows paged in.
 """
+import re
+import threading
+
 import pandas as pd
 import pytest
-from PySide6.QtCore import QItemSelectionModel, Qt
+import shiboken6
+from PySide6.QtCore import QItemSelectionModel, QPoint, Qt
 from PySide6.QtGui import QGuiApplication
+from PySide6.QtTest import QTest
 
-from flograph.ui.data_table import (CONFIRM_ROWS, MAX_COL_WIDTH, MIN_COL_WIDTH,
-                                    DataTableView, cell_text, full_row_count,
-                                    put_on_clipboard, selection_block,
-                                    whole_block)
-from flograph.ui.inspector.pandas_model import PAGE_SIZE, PandasModel
+from flograph.core.table_format import style_payload
+from flograph.ui import table_copy
+from flograph.ui.data_table import (MAX_COL_WIDTH, MIN_COL_WIDTH,
+                                    DataTableView)
+from flograph.ui.inspector import pandas_model
+from flograph.ui.inspector.pandas_model import (
+    PAGE_SIZE, PandasModel, styled_model)
+from flograph.ui.report.layout_job import wait_idle
+from flograph.ui.spreadsheet.clipboard import parse_paste_text
+from flograph.ui.table_copy import (build, cell_text, put_on_clipboard,
+                                    selected_cells, whole_table)
 
 FRAME = {"region": ["North", "South", "East"],
          "sales": [1234.5678901234, 99.5, float("nan")],
@@ -36,6 +47,16 @@ def select(view, cells):
     model.clearSelection()
     for row, col in cells:
         model.select(view.model().index(row, col), QItemSelectionModel.Select)
+
+
+def selection_block(view, with_headings=False):
+    cells = selected_cells(view, with_headings)
+    return [] if cells is None else parse_paste_text(build(cells)[0])
+
+
+def whole_block(view):
+    cells = whole_table(view)
+    return [] if cells is None else parse_paste_text(build(cells)[0])
 
 
 class TestCellText:
@@ -66,11 +87,23 @@ class TestCellText:
         table.setModel(model)
         assert cell_text(model.index(0, 0)) == "plain"
 
+    def test_a_gappy_selection_of_a_model_without_a_frame(self, qtbot):
+        from PySide6.QtGui import QStandardItem, QStandardItemModel
+        table = DataTableView()
+        qtbot.addWidget(table)
+        model = QStandardItemModel(3, 2)
+        for row in range(3):
+            for col in range(2):
+                model.setItem(row, col, QStandardItem(f"{row}{col}"))
+        table.setModel(model)
+        select(table, [(0, 0), (2, 1)])
+        assert selection_block(table) == [["00", ""], ["", "21"]]
+
 
 class TestSelectionBlock:
     def test_copies_the_selected_rectangle(self, view):
         select(view, [(1, 0), (1, 1)])
-        assert selection_block(view, False) == [["South", "99.5"]]
+        assert selection_block(view) == [["South", "99.5"]]
 
     def test_headers_are_the_columns_selected(self, view):
         select(view, [(1, 1), (1, 2)])
@@ -81,7 +114,7 @@ class TestSelectionBlock:
         with them — which is what a spreadsheet does. Cells inside the
         resulting grid that were not selected come out blank."""
         select(view, [(0, 0), (2, 2)])
-        assert selection_block(view, False) == [["North", ""], ["", "30"]]
+        assert selection_block(view) == [["North", ""], ["", "30"]]
 
     def test_a_gappy_selection_keeps_the_columns_it_picked(self, view):
         select(view, [(0, 0), (2, 2)])
@@ -94,10 +127,10 @@ class TestSelectionBlock:
 
 class TestWholeBlock:
     def test_leads_with_the_column_names(self, view):
-        assert whole_block(view, True)[0] == ["region", "sales", "n"]
+        assert whole_block(view)[0] == ["region", "sales", "n"]
 
     def test_carries_every_row(self, view):
-        assert len(whole_block(view, True)) == 4
+        assert len(whole_block(view)) == 4
 
     def test_reaches_past_the_rows_paged_in(self, qtbot):
         """The model loads 500 rows at a time. Copying "the whole table" off
@@ -107,8 +140,7 @@ class TestWholeBlock:
         table.setModel(PandasModel(pd.DataFrame({"a": range(1200)}),
                                    parent=table))
         assert table.model().rowCount() == PAGE_SIZE
-        assert len(whole_block(table, True)) == 1201
-        assert full_row_count(table) == 1200
+        assert len(whole_block(table)) == 1201
 
     def test_a_model_without_a_frame_still_copies(self, qtbot):
         from PySide6.QtGui import QStandardItem, QStandardItemModel
@@ -119,23 +151,542 @@ class TestWholeBlock:
         for row in range(2):
             model.setItem(row, 0, QStandardItem(f"v{row}"))
         table.setModel(model)
-        assert whole_block(table, True) == [["thing"], ["v0"], ["v1"]]
+        assert whole_block(table) == [["thing"], ["v0"], ["v1"]]
 
     def test_no_model_is_no_block(self, qtbot):
         table = DataTableView()
         qtbot.addWidget(table)
-        assert whole_block(table, True) == []
+        assert whole_block(table) == []
 
 
 class TestClipboard:
     def test_puts_both_flavours_on_at_once(self, view):
-        assert put_on_clipboard([["a", "b"], ["1", "2"]])
+        assert put_on_clipboard("a\tb\n1\t2",
+                                "<table><tr><td>1</td></tr></table>")
         data = QGuiApplication.clipboard().mimeData()
         assert data.text() == "a\tb\n1\t2"
         assert "<table>" in data.html() and "<td>1</td>" in data.html()
 
-    def test_an_empty_block_is_not_copied(self, view):
-        assert put_on_clipboard([]) is False
+    def test_no_table_leaves_the_clipboard_alone(self, qtbot):
+        QGuiApplication.clipboard().setText("before")
+        table = DataTableView()
+        qtbot.addWidget(table)
+        assert table.copy_selection() is False
+        assert QGuiApplication.clipboard().text() == "before"
+
+
+def table_of(qtbot, data, rules="", **options):
+    from flograph.core.table_format import parse_rules
+    table = DataTableView()
+    qtbot.addWidget(table)
+    frame = data if isinstance(data, pd.DataFrame) else pd.DataFrame(data)
+    table.setModel(PandasModel(frame, parent=table, rules=parse_rules(rules),
+                               **options))
+    return table
+
+
+def marked(cells):
+    """The cells Excel is told to leave as the text they are."""
+    return re.findall(r"number-format:'\\@'\">([^<]*)<", build(cells)[1])
+
+
+class TestRowsNotLoadedYet:
+    """A table loads its rows 500 at a time, and Ctrl+A used to copy those
+    and not say so."""
+
+    def test_select_all_takes_every_row(self, qtbot):
+        table = table_of(qtbot, {"a": range(1200), "b": range(1200)})
+        table.selectAll()
+        block = selection_block(table)
+        assert len(block) == 1201 and block[0] == ["a", "b"]
+        assert block[-1] == ["1199", "1199"]
+
+    def test_and_goes_on_doing_so_once_more_are_loaded(self, qtbot):
+        """The rows that come in as the table is scrolled are not selected
+        by themselves, which left half of it out again."""
+        table = table_of(qtbot, {"a": range(1200), "b": range(1200),
+                                 "c": range(1200)})
+        table.selectColumn(0)
+        table.selectionModel().select(
+            table.model().index(0, 2), QItemSelectionModel.Select
+            | QItemSelectionModel.Columns)
+        table.model().fetchMore()
+        assert table.model().rowCount() == 2 * PAGE_SIZE
+        # one range a column, or a long table would get slower with each page
+        assert len(table.selectionModel().selection()) == 2
+        block = selection_block(table)
+        assert len(block) == 1201 and block[0] == ["a", "c"]
+
+    def test_rows_selected_by_hand_stay_those_rows(self, qtbot):
+        table = table_of(qtbot, {"a": range(1200), "b": range(1200)})
+        select(table, [(row, col) for row in range(3, 6) for col in (0, 1)])
+        table.model().fetchMore()
+        assert selection_block(table) == [[str(n)] * 2 for n in (3, 4, 5)]
+
+    def test_a_cell_beside_a_whole_column(self, qtbot):
+        table = table_of(qtbot, {"a": range(1200), "b": range(1200)})
+        table.selectColumn(0)
+        table.selectionModel().select(table.model().index(2, 1),
+                                      QItemSelectionModel.Select)
+        block = selection_block(table)
+        assert len(block) == 1201
+        assert block[:5] == [["a", "b"], ["0", ""], ["1", ""], ["2", "2"],
+                             ["3", ""]]
+
+    def test_what_a_click_to_filter_matched(self, qtbot, monkeypatch):
+        """It is selected in the rows that are loaded, and those further down
+        may not match: neither they nor silence would be right."""
+        said = []
+        monkeypatch.setattr(table_copy, "say", lambda _view, text:
+                            said.append(text))
+        table = table_of(qtbot, {"a": ["x"] * PAGE_SIZE + ["y"] * 700,
+                                 "b": range(1200)})
+        table.set_pick_mode("select many")
+        table.set_picks('{"cells": {"a": ["x"]}}')
+        assert table_copy.selected_spans(table) == {0: ((0, PAGE_SIZE - 1),)}
+        assert table.copy_selection()
+        assert parse_paste_text(QGuiApplication.clipboard().text()) \
+            == [["a"]] + [["x"]] * PAGE_SIZE
+        assert said == ["Copied 500 rows and 1 column, with their headings. "
+                        "The table has more rows to load, further down."]
+        table.model().fetchMore()
+        assert table_copy.selected_spans(table) == {0: ((0, PAGE_SIZE - 1),)}
+        table.selectAll()
+        assert len(selection_block(table)) == 1201
+
+
+class TestWhatACellHolds:
+    @pytest.mark.parametrize("dtype, texts", [
+        ("float32", ["0.1", "", "2.5"]), ("float64", ["0.1", "", "2.5"]),
+        ("Float64", ["0.1", "", "2.5"]), ("object", ["0.1", "", "2.5"])])
+    def test_a_number_as_it_would_be_typed(self, qtbot, dtype, texts):
+        table = table_of(qtbot, pd.DataFrame(
+            {"a": pd.Series([0.1, None, 2.5], dtype=dtype)}))
+        assert [row for [row] in whole_block(table)] == ["a", *texts]
+
+    def test_whole_numbers_yes_and_no_and_dates(self, qtbot):
+        table = table_of(qtbot, pd.DataFrame({
+            "n": pd.array([1, None, -3], dtype="Int64"),
+            "ok": pd.array([True, None, False], dtype="boolean"),
+            "flag": [True, False, True],
+            "day": [pd.Timestamp("2026-01-05"), None,
+                    pd.Timestamp("2026-02-01 10:30")],
+        }))
+        assert whole_block(table)[1:] == [
+            ["1", "True", "True", "2026-01-05 00:00:00"],
+            ["", "", "False", ""],
+            ["-3", "False", "True", "2026-02-01 10:30:00"]]
+
+    def test_every_cell_says_what_the_model_does(self, qtbot):
+        """The copy reads the frame and not the model, for speed. They have
+        to agree."""
+        import datetime
+        import decimal
+        import numpy as np
+        odd = [1, 2.5, "text", None, float("nan"), pd.NaT, pd.NA, True,
+               decimal.Decimal("1.10"), datetime.date(2026, 1, 5),
+               np.float64(0.1), np.float32(0.1), np.int64(7), [1, 2],
+               np.array([1, 2]), {"a": 1}]
+        table = table_of(qtbot, pd.DataFrame(
+            {"o": pd.Series(odd, dtype=object)}))
+        model = table.model()
+        assert [row for [row] in whole_block(table)][1:] == [
+            cell_text(model.index(row, 0)) for row in range(len(odd))]
+
+    def test_arrow_columns(self, qtbot):
+        pytest.importorskip("pyarrow")
+        table = table_of(qtbot, pd.DataFrame({
+            "code": pd.array(["007", None, "1-2"], dtype="string[pyarrow]"),
+            "n": pd.array([1, None, 3], dtype="int64[pyarrow]"),
+            "x": pd.array([0.1, None, 2.5], dtype="double[pyarrow]")}))
+        assert whole_block(table)[1:] == [
+            ["007", "1", "0.1"], ["", "", ""], ["1-2", "3", "2.5"]]
+        assert marked(whole_table(table))[3:] == ["007", "1-2"]
+
+    def test_two_columns_of_one_name_and_names_with_commas(self, qtbot):
+        table = table_of(qtbot, pd.DataFrame(
+            [[1, 2, 3]] * 2, columns=["a, b", "a, b", 2026]))
+        assert whole_block(table)[:2] == [["a, b", "a, b", "2026"],
+                                          ["1", "2", "3"]]
+
+    def test_a_table_of_one_row(self, qtbot):
+        """A cell of it is a cell, though it is all there is of its column."""
+        table = table_of(qtbot, {"a": [1], "b": [2]})
+        select(table, [(0, 1)])
+        assert selection_block(table) == [["2"]]
+        table.selectAll()
+        assert selection_block(table) == [["a", "b"], ["1", "2"]]
+
+    def test_a_table_of_no_rows(self, qtbot):
+        table = table_of(qtbot, {"a": [], "b": []})
+        table.selectAll()
+        assert table.copy_selection()
+        assert QGuiApplication.clipboard().text() == "a\tb"
+
+
+class TestRowLabels:
+    """They go with the whole table, where the table shows any that are more
+    than row numbers."""
+
+    LABELLED = pd.DataFrame({"n": [1, 2]},
+                            index=pd.Index(["x", "y"], name="key"))
+
+    def test_with_the_whole_table_and_not_with_a_column(self, qtbot):
+        table = table_of(qtbot, self.LABELLED)
+        rows = [["key", "n"], ["x", "1"], ["y", "2"]]
+        assert whole_block(table) == rows
+        table.selectAll()
+        assert selection_block(table) == rows
+        select(table, [(1, 0)])
+        assert selection_block(table) == [["2"]]
+
+    def test_not_where_the_table_hides_them(self, qtbot):
+        table = table_of(qtbot, self.LABELLED)
+        table.verticalHeader().hide()
+        assert whole_block(table) == [["n"], ["1"], ["2"]]
+
+    def test_row_numbers_are_left_out(self, qtbot):
+        table = table_of(qtbot, pd.DataFrame({"n": [1, 2]}, index=[5, 9]))
+        assert whole_block(table) == [["n"], ["1"], ["2"]]
+
+    @pytest.mark.parametrize("labels, taken", [
+        ([2021, 2022], True), ([1, 0], False), ([0, 0], True)])
+    def test_whole_numbers_the_table_was_told_to_show(
+            self, qtbot, labels, taken):
+        """Years, say: Show Table keeps its row index to itself unless Show
+        row index is on. In a preview they are what a filter left."""
+        table = table_of(qtbot, {})
+        frame = pd.DataFrame({"n": [1.5, 2.5]}, index=labels)
+        table.setModel(styled_model(frame, style_payload({"row_index": True}),
+                                    parent=table))
+        block = [["n"], ["1.5"], ["2.5"]]
+        assert whole_block(table) == ([
+            [str(label), *row] for label, row in zip(["", *labels], block)]
+            if taken else block)
+
+    def test_several_of_them(self, qtbot):
+        table = table_of(qtbot, pd.DataFrame(
+            {"n": [1, 2]}, index=pd.MultiIndex.from_tuples(
+                [("x", 1), ("y", 2)], names=["key", None])))
+        assert whole_block(table) == [["key", "", "n"], ["x", "1", "1"],
+                                      ["y", "2", "2"]]
+
+
+class TestGroups:
+    DATA = {"region": ["N", "S", "N"], "city": ["a", "b", "c"],
+            "v": [1, 2, 3.5]}
+    RULES = "group region\ntotal sum"
+
+    def test_a_copy_has_the_rows_on_show_without_their_arrows(self, qtbot):
+        table = table_of(qtbot, self.DATA, self.RULES)
+        table.selectAll()
+        assert selection_block(table) == [
+            ["region", "city", "v"],
+            ["N", "", "4.5"], ["", "a", "1.0"], ["", "c", "3.5"],
+            ["S", "", "2.0"], ["", "b", "2.0"], ["Total", "", "6.5"]]
+
+    def test_the_whole_table_is_its_own_rows(self, qtbot, monkeypatch):
+        """In the table's order, with the group on each row, and the rows of
+        a folded group among them."""
+        table = table_of(qtbot, self.DATA, self.RULES)
+        table.model().toggle_group(0)
+        said = []
+        monkeypatch.setattr(table_copy, "say", lambda _view, text:
+                            said.append(text))
+        assert table.copy_all()
+        assert parse_paste_text(QGuiApplication.clipboard().text()) == [
+            ["region", "city", "v"],
+            ["N", "a", "1.0"], ["N", "c", "3.5"], ["S", "b", "2.0"]]
+        assert said == [
+            "Copied 3 rows and 3 columns, with their headings. Subtotals and "
+            "totals are left out: to have them, select all rows and copy."]
+
+    def test_a_group_column_on_show_is_there_once(self, qtbot):
+        table = table_of(qtbot, self.DATA, self.RULES,
+                         shown=["city", "region"])
+        assert whole_block(table) == [
+            ["city", "region"], ["a", "N"], ["c", "N"], ["b", "S"]]
+
+    @pytest.mark.parametrize("fold", ["", " sum", " keep v"])
+    def test_columns_under_a_folded_heading_are_the_tables_too(
+            self, qtbot, fold):
+        """Folded, a heading shows a summary or nothing where its columns
+        are, and Copy Whole Table copied that."""
+        data = {"city": ["a", "b"], "u": [1, 2], "x": ["p", "q"],
+                "v": [3, 4], "w": [5, 6]}
+        table = table_of(
+            qtbot, data, f'u, v heading "Money › In" folded{fold}\n'
+                         f'heading "Money" folded{fold}', hidden=["w"])
+        opened = [["city", "u", "v", "x"], ["a", "1", "3", "p"],
+                  ["b", "2", "4", "q"]]
+        assert table.model().columnCount() == 3
+        assert whole_block(table) == opened
+        table.model().toggle_heading(("Money",))
+        assert whole_block(table) == opened
+
+    def test_opening_a_group_keeps_a_column_whole(self, qtbot):
+        table = table_of(qtbot, self.DATA, self.RULES)
+        table.model().toggle_group(0)
+        table.selectColumn(2)
+        table.model().toggle_group(0)
+        assert selection_block(table) == [
+            ["v"], ["4.5"], ["1.0"], ["3.5"], ["2.0"], ["2.0"], ["6.5"]]
+
+    def test_a_total_without_groups(self, qtbot):
+        table = table_of(qtbot, self.DATA, "total sum")
+        table.selectAll()
+        assert selection_block(table)[-1] == ["Total", "", "6.5"]
+        assert whole_block(table)[-1] == ["N", "c", "3.5"]
+
+
+class TestAClickOnAHeading:
+    """It selects the column and sorts by it. The sort used to take the
+    selection away, and Ctrl+C a second later copied the whole table."""
+
+    @pytest.mark.parametrize("rows", ["at once", "on a thread"])
+    def test_its_column_stays_selected(self, qtbot, monkeypatch, rows):
+        if rows == "on a thread":
+            monkeypatch.setattr(pandas_model, "SORT_AT_ONCE_ROWS", 2)
+        table = table_of(qtbot, {"a": [3, 1, 2], "b": ["x", "y", "z"]})
+        table.resize(400, 200)
+        table.show()
+        header = table.horizontalHeader()
+        with qtbot.waitSignal(table.model().modelReset, timeout=20_000):
+            QTest.mouseClick(
+                header.viewport(), Qt.LeftButton, Qt.NoModifier,
+                QPoint(header.sectionViewportPosition(0) + 5,
+                       header.height() // 2))
+            assert table_copy.selected_spans(table) == {0: ((0, 2),)}
+        assert selection_block(table) == [["a"], ["1"], ["2"], ["3"]]
+
+    def test_cells_are_not_as_the_order_has_changed(self, qtbot):
+        table = table_of(qtbot, {"a": [3, 1, 2], "b": ["x", "y", "z"]})
+        table.selectColumn(0)
+        table.selectionModel().select(table.model().index(1, 1),
+                                      QItemSelectionModel.Select)
+        table.model().sort(0)
+        assert table_copy.selected_spans(table) == {}
+
+    def test_nor_what_has_become_another_column(self, qtbot):
+        table = table_of(qtbot, {"a": [1, 2], "b": [3, 4], "c": [5, 6]},
+                         'a, b heading "H"')
+        table.selectColumn(1)
+        table.selectColumn(2)
+        table.model().set_all_headings(True)
+        assert table_copy.selected_spans(table) == {}
+
+
+class TestForExcel:
+    """Excel makes 7 of 007 and a date of 1-2, and starts a new row at a line
+    break, unless it is told not to."""
+
+    def test_codes_are_marked_a_column_at_a_time(self, qtbot):
+        table = table_of(qtbot, {
+            "code": ["007", "12", ""], "size": ["1-2", "3", "4"],
+            "amount": ["1,200", "12.50", "-3"], "n": [1234.5, 2, 3],
+            "id": [12345678901234567, 1, 2]})
+        cells = whole_table(table)
+        assert marked(cells) == [
+            "code", "size", "amount", "n", "id",
+            "007", "1-2", "12345678901234567", "12", "3", "1", "4", "2"]
+        assert cells.numbers_as_text == ["code", "size"]
+
+    @pytest.mark.parametrize("text", [
+        "007", "1-2", "1e5", "=1+1", "=A", "+3", "@x", "-x", "2026-01-05",
+        "12 kg", "\u00a31,200", "1.234,56", "12345678901234567"])
+    def test_what_excel_would_make_something_else_of(self, qtbot, text):
+        table = table_of(qtbot, {"a": [text, "5"]})
+        select(table, [(0, 0), (1, 0)])
+        assert marked(selected_cells(table)) == ["a", text, "5"]
+
+    @pytest.mark.parametrize("text", [
+        "n/a", "-", "closed", "\u2013", "12%", "12.5 %", "-3", ""])
+    def test_what_it_leaves_and_so_the_numbers_stay_numbers(
+            self, qtbot, text):
+        """One n/a in a column of amounts made text of them all."""
+        table = table_of(qtbot, {"a": [text, "5"]})
+        select(table, [(0, 0), (1, 0)])
+        cells = selected_cells(table)
+        assert marked(cells) == ["a"] and cells.numbers_as_text == []
+
+    def test_numbers_that_went_as_text_are_named(self, qtbot, monkeypatch):
+        said = []
+        monkeypatch.setattr(table_copy, "say", lambda _view, text:
+                            said.append(text))
+        table = table_of(qtbot, {"size": ["1-2", "3"], "n": [1, 2],
+                                 "code": ["007", "012"]})
+        select(table, [(0, 0), (1, 0)])
+        assert table.copy_selection()
+        note = (' The numbers in "size" went as text, because of codes or '
+                "other text among them.")
+        assert said == [
+            "Copied 2 rows and 1 column, with their headings." + note]
+        select(table, [(0, 1), (1, 2)])         # a few cells: no words
+        assert table.copy_selection() and len(said) == 1
+
+    @pytest.mark.parametrize("names, listed", [
+        (["a", "b"], '"a" and "b"'),
+        (["a", ""], '"a" and a column without a name'),
+        (list("abcd"), '"a", "b", "c" and "d"'),
+        (list("abcde"), '"a", "b", "c" and 2 other columns')])
+    def test_and_a_long_list_of_them_is_cut_short(self, names, listed):
+        assert table_copy.as_text_note(names).startswith(
+            f" The numbers in {listed} went as text")
+
+    def test_text_as_numbers_stays_free_to_add_up(self, qtbot):
+        table = table_of(qtbot, {"amount": ["1200", "0.5", "", None]})
+        select(table, [(0, 0), (1, 0), (2, 0)])
+        assert marked(selected_cells(table)) == []
+
+    def test_a_number_among_words_is_still_a_number(self, qtbot):
+        table = table_of(qtbot, pd.DataFrame(
+            {"mixed": pd.Series(["1-2", 12.5, 3, "007"], dtype=object)}))
+        select(table, [(row, 0) for row in range(3)])
+        cells = selected_cells(table)
+        assert marked(cells) == ["1-2"] and cells.numbers_as_text == []
+
+    def test_a_line_break_stays_in_its_cell(self, qtbot):
+        table = table_of(qtbot, {"note": ["two\nlines", "a\r\nb"]})
+        rich = build(whole_table(table))[1]
+        assert rich.count("<tr>") == 3
+        assert 'two<br style="mso-data-placement:same-cell;">lines' in rich
+        assert 'a<br style="mso-data-placement:same-cell;">b' in rich
+        assert whole_block(table)[1] == ["two\nlines"]
+
+    def test_markup_is_text(self, qtbot):
+        table = table_of(qtbot, {"a": ["<b>&\"", "x"]})
+        assert "&lt;b&gt;&amp;&quot;" in build(whole_table(table))[1]
+
+
+def no_copy_is_being_made(qtbot):
+    """One that was stopped has nothing to show for it, and counts as over
+    only once the window has been told so: the window has to go on."""
+    qtbot.waitUntil(lambda: wait_idle(0.01), timeout=20_000)
+
+
+class TestABigCopy:
+    """It is made on a thread, in pieces, with a note over the table."""
+
+    @pytest.fixture
+    def big(self, qtbot, monkeypatch):
+        monkeypatch.setattr(table_copy, "AT_ONCE", 100)
+        monkeypatch.setattr(table_copy, "SLICE", 300)
+        self.said = []
+        monkeypatch.setattr(table_copy, "say", lambda _view, text:
+                            self.said.append(text))
+        table = table_of(qtbot, {"a": range(1000), "b": ["x"] * 1000})
+        table.resize(300, 200)
+        table.show()
+        QGuiApplication.clipboard().setText("before")
+        return table
+
+    @pytest.fixture
+    def held(self, qtbot, monkeypatch):
+        """Nothing is made before `held.set()`."""
+        gate, make = threading.Event(), table_copy.build
+
+        def build_later(cells, *args):
+            gate.wait(10)
+            return make(cells, *args)
+        monkeypatch.setattr(table_copy, "build", build_later)
+        yield gate
+        gate.set()
+        no_copy_is_being_made(qtbot)
+
+    def test_pieces_are_the_same_text(self, big):
+        cells = whole_table(big)
+        pieces = build(cells)
+        table_copy.SLICE = 10 ** 6
+        assert build(cells) == pieces
+        assert pieces[0].splitlines()[-1] == "999\tx"
+
+    def test_it_arrives_and_says_so(self, qtbot, big, held):
+        assert big.copy_all()
+        assert QGuiApplication.clipboard().text() == "before"
+        qtbot.waitUntil(big._sort_note.isVisible)
+        assert big._sort_note.text() == "Copying 2,000 cells\u2026"
+        assert big.rect().contains(big._sort_note.geometry())
+        held.set()
+        qtbot.waitUntil(lambda: bool(self.said))
+        assert self.said == [
+            "Copied 1,000 rows and 2 columns, with their headings."]
+        assert big._sort_note.isHidden()
+        assert len(QGuiApplication.clipboard().text().splitlines()) == 1001
+
+    @pytest.mark.parametrize("since", ["another program", "a small copy"])
+    def test_what_is_copied_later_stays(self, qtbot, big, held, since):
+        big.copy_all()
+        if since == "a small copy":
+            select(big, [(0, 0), (0, 1)])
+            big.copy_selection()
+        else:
+            QGuiApplication.clipboard().setText("later")
+        later = QGuiApplication.clipboard().text()
+        held.set()
+        qtbot.waitUntil(lambda: bool(self.said))
+        assert self.said == [
+            "The copy of 1,000 rows and 2 columns was dropped: something "
+            "else was copied before it was ready."]
+        assert QGuiApplication.clipboard().text() == later != "before"
+        assert big._sort_note.isHidden()
+
+    def test_the_last_of_two_big_ones_counts(self, qtbot, big, held):
+        big.copy_all()
+        big.selectColumn(0)
+        big.copy_selection()
+        held.set()
+        qtbot.waitUntil(lambda: bool(self.said))
+        no_copy_is_being_made(qtbot)
+        assert self.said == [
+            "Copied 1,000 rows and 1 column, with their headings."]
+        assert QGuiApplication.clipboard().text().startswith("a\n0\n1\n")
+
+    def test_the_question_is_asked_once(self, qtbot, big, held, monkeypatch):
+        monkeypatch.setattr(table_copy, "ASK_ABOVE", 1500)
+        asked = []
+        monkeypatch.setattr(table_copy, "go_ahead",
+                            lambda *_: asked.append(1) or True)
+        big.selectAll()
+        for _ in range(3):                  # the key held down
+            assert big.copy_selection()
+        assert asked == [1]
+        held.set()
+        qtbot.waitUntil(lambda: bool(self.said))
+        assert len(self.said) == 1
+
+    def test_no_is_no(self, big, monkeypatch):
+        monkeypatch.setattr(table_copy, "ASK_ABOVE", 1500)
+        monkeypatch.setattr(table_copy, "go_ahead", lambda *_: False)
+        assert big.copy_all() is False
+        assert table_copy.being_copied(big) is None
+        assert QGuiApplication.clipboard().text() == "before"
+
+    def test_a_table_closed_meanwhile_is_copied_all_the_same(
+            self, qtbot, big, held):
+        table = DataTableView()
+        table.setModel(PandasModel(pd.DataFrame({"a": range(500)}),
+                                   parent=table))
+        assert table.copy_all()
+        shiboken6.delete(table)
+        held.set()
+        qtbot.waitUntil(
+            lambda: QGuiApplication.clipboard().text() != "before")
+
+    def test_a_new_result_meanwhile_changes_nothing(self, qtbot, big, held):
+        big.copy_all()
+        big.setModel(PandasModel(pd.DataFrame({"new": [1]}), parent=big))
+        held.set()
+        qtbot.waitUntil(lambda: bool(self.said))
+        assert QGuiApplication.clipboard().text().startswith("a\tb\n0\tx")
+
+    def test_too_little_memory_is_said(self, qtbot, big, monkeypatch):
+        def fail(*_):
+            raise MemoryError
+        monkeypatch.setattr(table_copy, "build", fail)
+        big.copy_all()
+        qtbot.waitUntil(lambda: bool(self.said))
+        assert self.said[0].startswith("Nothing copied: there is not enough")
+        assert QGuiApplication.clipboard().text() == "before"
 
 
 class TestCopyActions:
@@ -169,20 +720,25 @@ class TestCopyActions:
         assert len(QGuiApplication.clipboard().text().splitlines()) == 4
 
     def test_a_huge_table_asks_first(self, qtbot, monkeypatch):
+        monkeypatch.setattr(table_copy, "AT_ONCE", 5)
+        monkeypatch.setattr(table_copy, "ASK_ABOVE", 8)
         table = DataTableView()
         qtbot.addWidget(table)
-        table.setModel(PandasModel(
-            pd.DataFrame({"a": range(CONFIRM_ROWS + 1)}), parent=table))
+        table.setModel(PandasModel(pd.DataFrame(FRAME), parent=table))
         asked = []
-        monkeypatch.setattr(table, "_confirm_large",
-                            lambda rows: asked.append(rows) or False)
+        monkeypatch.setattr(
+            table_copy.QMessageBox, "question",
+            lambda _parent, _title, text, *_: asked.append(text)
+            or table_copy.QMessageBox.No)
         assert table.copy_all() is False
-        assert asked == [CONFIRM_ROWS + 1]
+        [text] = asked
+        assert "9 cells: 3 rows and 3 columns" in text
+        assert text.endswith("Copy anyway?")
 
     def test_an_ordinary_table_does_not_ask(self, view, monkeypatch):
         monkeypatch.setattr(
-            view, "_confirm_large",
-            lambda rows: pytest.fail("should not have asked"))
+            table_copy, "go_ahead",
+            lambda *_: pytest.fail("should not have asked"))
         assert view.copy_all()
 
 

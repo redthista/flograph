@@ -8,6 +8,7 @@ import pytest
 from PySide6.QtCore import QItemSelectionModel, QPoint, QPointF, Qt
 from PySide6.QtGui import QKeyEvent, QUndoStack
 from PySide6.QtCore import QEvent
+from PySide6.QtTest import QTest
 
 from flograph.core import Graph, NodeRegistry
 from flograph.ui.canvas import NodeGraphScene
@@ -69,6 +70,37 @@ def _pick(view, rows, cols):
 
 def _key(key, mods=Qt.NoModifier, text=""):
     return QKeyEvent(QEvent.KeyPress, key, mods, text)
+
+
+def test_a_click_on_a_heading_lists_the_rows_a_few_times(qtbot, monkeypatch):
+    """The rule of each command listed the selected cells anew, 246 times for
+    one click: the window stood still for 5 seconds with 10,000 rows."""
+    count = 200
+    view, model = _view(qtbot, _data([["1", "x", ""]] * count))
+    view.show()
+    view.actions.refresh()
+    lists, cells = [], []
+    on_show, flags = SpreadsheetView.on_show, SheetModel.flags
+    monkeypatch.setattr(
+        SpreadsheetView, "on_show", lambda self, rows, cols:
+        lists.append(rows) or on_show(self, rows, cols))
+    # what Qt asks of each cell when it is to list or check the selection
+    monkeypatch.setattr(SheetModel, "flags", lambda self, index:
+                        cells.append(index) or flags(self, index))
+    header = view.horizontalHeader()
+
+    def click(col, modifiers=Qt.NoModifier):
+        QTest.mouseClick(header.viewport(), Qt.LeftButton, modifiers, QPoint(
+            header.sectionViewportPosition(col) + 8, 8))
+
+    for do, columns in ((lambda: click(0), [0]), (lambda: click(1), [1]),
+                        (lambda: click(2, Qt.ControlModifier), [1, 2]),
+                        (view.selectAll, [0, 1, 2])):
+        lists.clear(), cells.clear()
+        do()
+        assert view.selected_columns() == columns
+        assert view.whole_columns_selected()
+        assert len(lists) <= 10 and len(cells) <= 2 * count
 
 
 # --------------------------------------------------------------- submit
@@ -598,6 +630,37 @@ def test_header_maximize_button_opens_full_editor(env, registry, qtbot,
     item.mouseReleaseEvent(_Click(rect.center() + QPointF(0, 80)))
     qtbot.wait(20)
     assert opened == [True]
+
+
+def test_the_full_editor_is_gone_once_it_closes(env, registry, monkeypatch):
+    """Each opening kept its window and a copy of the table until flograph
+    closed (issue #155)."""
+    import shiboken6
+    from PySide6.QtCore import QCoreApplication, QEvent
+    from flograph.ui.spreadsheet import SheetEditorDialog
+
+    graph, stack, scene = env
+    node = _table(graph, registry)
+    item = scene.node_items[node.id]
+    seen = []
+
+    def edited(dialog):
+        seen.append(dialog)
+        dialog.model.setData(dialog.model.index(0, 0), str(40 + len(seen)))
+        return len(seen) == 1       # OK the first time, Cancel after that
+
+    monkeypatch.setattr(SheetEditorDialog, "exec", edited)
+    for _ in range(3):
+        item._open_table_editor()
+    QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
+
+    assert len(seen) == 3
+    assert not any(shiboken6.isValid(dialog) for dialog in seen)
+    # and what was typed is in the flow, on one undo step, card in use again
+    assert str(item._table_model.sheet.rows[0][0]) == "41"
+    assert item._table_proxy.isEnabled()
+    stack.undo()
+    assert str(item._table_model.sheet.rows[0][0]) == "1"
 
 
 def test_header_maximize_button_only_on_open_table_cards(env, registry):

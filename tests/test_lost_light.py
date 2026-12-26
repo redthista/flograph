@@ -211,7 +211,8 @@ def test_the_log_marks_its_line(qtbot, flow):
     ((1, 0), False, "Run finished, 1 step left something out"),
     ((1, 2), False, "Run finished, 2 steps left something out"),
     ((1, 0), True,
-     "Run finished with errors, 1 step left something out"),
+     "Run finished with errors: 1 step stopped, 1 step left something out · "
+     "F8 goes through what stopped"),
 ])
 def test_the_end_of_a_run_says_it(qtbot, flow, bad, stop, said):
     for name, n in zip(("lossy", "whole"), bad):

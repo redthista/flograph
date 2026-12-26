@@ -59,6 +59,8 @@ class ShortcutRegistry(QObject):
         super().__init__(parent)
         self._settings = settings
         self._entries: dict[str, ShortcutEntry] = {}
+        #: the saved rebinds, by entry id
+        self._chosen: dict[str, QKeySequence] = {}
 
     # ------------------------------------------------------------ building
 
@@ -73,8 +75,27 @@ class ShortcutRegistry(QObject):
         self._entries[key] = entry
         stored = self._settings.value(f"{_PREFIX}{key}", None)
         if stored is not None:
-            action.setShortcut(QKeySequence(stored))
+            self._chosen[key] = QKeySequence(stored)
+        self._apply()
         return action
+
+    def _apply(self) -> None:
+        """Give every command its key: the one the user chose, or else its
+        default, if nobody chose that for another command.
+
+        A command that is new in a release comes with a default that may
+        have been in use here for years, and on one key two commands are
+        both dead. It goes without a key then, and has it back as soon as
+        the key is free."""
+        taken = [sequence for sequence in self._chosen.values()
+                 if not sequence.isEmpty()]
+        for entry in self._entries.values():
+            wanted = self._chosen.get(entry.key)
+            if wanted is None:
+                wanted = (QKeySequence() if entry.default in taken
+                          else entry.default)
+            if entry.action.shortcut() != wanted:
+                entry.action.setShortcut(wanted)
 
     # ------------------------------------------------------------ querying
 
@@ -121,24 +142,25 @@ class ShortcutRegistry(QObject):
         clash = self.owner_of(sequence, ignoring=key)
         if clash is not None:
             return clash.label
-        entry.action.setShortcut(sequence)
         if sequence == entry.default:
+            self._chosen.pop(key, None)
             self._settings.remove(f"{_PREFIX}{key}")
-        else:
+        elif sequence != entry.binding():
+            self._chosen[key] = QKeySequence(sequence)
             self._settings.setValue(f"{_PREFIX}{key}", sequence.toString())
+        self._apply()
         self.changed.emit()
         return None
 
-    def reset(self, key: str) -> None:
+    def reset(self, key: str) -> str | None:
+        """Back to the default. Answers as `set_binding` does: the default
+        may be another command's key by now."""
         entry = self._entries.get(key)
-        if entry is None:
-            return
-        entry.action.setShortcut(QKeySequence(entry.default))
-        self._settings.remove(f"{_PREFIX}{key}")
-        self.changed.emit()
+        return self.set_binding(key, entry.default) if entry else None
 
     def reset_all(self) -> None:
+        self._chosen.clear()
         for entry in self._entries.values():
-            entry.action.setShortcut(QKeySequence(entry.default))
             self._settings.remove(f"{_PREFIX}{entry.key}")
+        self._apply()
         self.changed.emit()

@@ -46,6 +46,7 @@ from flograph.processes import end_process_tree
 from . import theme, update_check
 from .settings_dialog import wrapped_tooltip
 from .stats_window import _BODY, _DIM
+from .table_copy import copy_on_ctrl_c
 
 #: Settings ▸ General: whether a check starts by itself after an update.
 SETTING = "updates/check_results"
@@ -556,6 +557,7 @@ class WhatChangedDialog(QDialog):
         tree.header().setStretchLastSection(False)
         tree.header().setSectionResizeMode(STEP, QHeaderView.Stretch)
         tree.itemClicked.connect(self._on_clicked)
+        copy_on_ctrl_c(tree)
         # Not itemActivated: a double click, and on some desktops a single
         # one, gives that as well, and what was opened would close again.
         for key in (Qt.Key_Return, Qt.Key_Enter):

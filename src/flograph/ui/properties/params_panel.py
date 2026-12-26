@@ -38,8 +38,12 @@ from .colour_row import ColourRow
 from .flow_panel import FlowPanel
 from ..canvas.node_item import card_kind
 from ..controls import UNCAPPED_TEXT, follow_order
+from ..edit_commands import goes_to_the_flow
 from ..number_box import NumberBox
-from ..commands import SetDescriptionCommand, SetLabelCommand, SetParamCommand
+from ..commands import (
+    AddNodeCommand, ResetCodeCommand, SetCodeCommand, SetDescriptionCommand,
+    SetLabelCommand, SetParamCommand,
+)
 from flograph.ui import theme as _theme  # noqa: E402
 
 # How long typing has to pause before a text param reaches the graph. Long
@@ -768,6 +772,27 @@ class ParamsPanel(QWidget):
             font.setBold(changed)
             item.setFont(0, font)
 
+    def show_setting(self, name: str) -> bool:
+        """Scroll to a setting's row and mark it, for Find on the canvas.
+        False when the grid has no such row."""
+        item = self._rows.get(name)
+        if item is None:
+            return False
+        if item.isHidden():
+            self.search.clear()     # it isn't what was searched for in here
+        header = item.parent()
+        if header is not None:
+            # Opened to show one row, so not remembered as a click on it is
+            self._arranging = True
+            try:
+                header.setExpanded(True)
+            finally:
+                self._arranging = False
+        self.tree.setCurrentItem(item)
+        # not at the top, where the pinned heading would cover it
+        self.tree.scrollToItem(item, QAbstractItemView.PositionAtCenter)
+        return True
+
     def rows(self) -> dict[str, QTreeWidgetItem]:
         """Every setting's row by its label, sections included — what a
         test or a caller means by "the rows", headings left out."""
@@ -1021,6 +1046,9 @@ class ParamsPanel(QWidget):
                 and not wheel_changes_choices()):
             QApplication.sendEvent(self.tree.viewport(), event)
             return True
+        if goes_to_the_flow(self._undo_stack, obj, event):
+            event.ignore()          # the window's own Undo takes the key
+            return True
         return super().eventFilter(obj, event)
 
     def _add_row(self, label: str, widget: QWidget,
@@ -1036,7 +1064,8 @@ class ParamsPanel(QWidget):
         guarded = widget.findChildren(QWidget)
         guarded.append(widget)
         for child in guarded:
-            if isinstance(child, _WHEEL_GUARDED):
+            if isinstance(child, (*_WHEEL_GUARDED, QLineEdit,
+                                  QPlainTextEdit)):
                 child.installEventFilter(self)
         # rows default to a single text line's height -- taller widgets
         # (the multiline "text" editor) would get clipped without this, but
@@ -1123,6 +1152,9 @@ class ParamsPanel(QWidget):
                 widget = self._with_rule_wizard(spec, text, "chart")
             elif spec.wizard == "panel":
                 widget = self._with_panel_wizard(spec, text)
+            elif spec.wizard == "results":
+                widget = self._with_panel_wizard(
+                    spec, text, "Set Up Results…", self._open_results_wizard)
             elif spec.rule_wizard:
                 widget = self._with_rule_wizard(spec, text)
             elif spec.insert_columns:
@@ -1285,18 +1317,20 @@ class ParamsPanel(QWidget):
         col.addWidget(button, 0, Qt.AlignLeft)
         return host
 
-    def _with_panel_wizard(self, spec: ParamSpec,
-                           text: QPlainTextEdit) -> QWidget:
+    def _with_panel_wizard(self, spec: ParamSpec, text: QPlainTextEdit,
+                           says: str = "Set Up Fields…",
+                           opens: Optional[Callable] = None) -> QWidget:
         """An Input Panel's Fields box with "Set Up Fields…" under it — the
-        setup wizard, which writes the same lines into the box."""
+        setup wizard, which writes the same lines into the box. Group By's
+        Results box has a window of its own."""
         host = QWidget()
         col = QVBoxLayout(host)
         col.setContentsMargins(0, 0, 0, 0)
         col.setSpacing(3)
         col.addWidget(text)
-        button = QPushButton("Set Up Fields…")
+        button = QPushButton(says)
         button.setObjectName(f"param_{spec.name}_wizard")
-        button.clicked.connect(self._open_panel_wizard)
+        button.clicked.connect(opens or self._open_panel_wizard)
         col.addWidget(button, 0, Qt.AlignLeft)
         return host
 
@@ -1307,6 +1341,15 @@ class ParamsPanel(QWidget):
         self.flush_pending()     # half-typed field lines belong in first
         open_panel_wizard(self, self._graph, self._undo_stack, self._cache,
                           self._node_id)
+
+    def _open_results_wizard(self) -> None:
+        from .results_wizard import open_results_wizard
+        if self._node_id is None:
+            return
+        self.flush_pending()
+        open_results_wizard(self, self._graph, self._undo_stack,
+                            self._resident_sample(self._node_id),
+                            self._node_id)
 
     def _wizard_columns(self) -> list:
         """Column names to offer the rule wizard: the table feeding this
@@ -2217,7 +2260,7 @@ class ParamsPanel(QWidget):
             # the rebuild is about to delete. Qt would be left holding a
             # combo it destroyed mid-emit. Next event loop turn is soon
             # enough and the widget has finished by then.
-            QTimer.singleShot(0, self._rebuild_if_live)
+            QTimer.singleShot(0, self._rebuild_if_rows_differ)
 
     def _on_label_changed(self, node_id: str) -> None:
         item = self._rows.get(_LABEL_ROW)
@@ -2228,11 +2271,100 @@ class ParamsPanel(QWidget):
             self._silently(self._label_edit.setText, label or "")
         self._mark_changed(item, bool(label))
 
+    def undo_rewrites(self, box: QWidget, command) -> bool:
+        """Would undoing this command of the flow write `box` here anew, or
+        take it away? Either way it forgets what it could redo."""
+        parts = command.childCount()
+        if parts:
+            return any(self.undo_rewrites(box, command.child(i))
+                       for i in range(parts))
+        if isinstance(command, AddNodeCommand):
+            return command._node.id == self._node_id
+        if getattr(command, "_node_id", None) != self._node_id:
+            return False
+        if not isinstance(command, SetParamCommand):
+            return isinstance(command, (SetCodeCommand, ResetCodeCommand))
+        old, new = command._old, command._new
+        if old == new:      # typed, and undone in its box again
+            return False
+        row = self._rows.get(command._name)
+        editor = self.tree.itemWidget(row, 1) if row is not None else None
+        if editor is not None and (editor is box or editor.isAncestorOf(box)):
+            return True
+        # another setting makes all of them anew if other rows come of it
+        node = self._graph.node(self._node_id)
+        before = {**node.params, command._name: old}
+        return (varlinks.binding_of(old) != varlinks.binding_of(new)
+                or any(spec.visible_for(before) != spec.visible_for(node.params)
+                       for spec in node.spec.params))
+
     def _rebuild_if_live(self) -> None:
         """Deferred rebuild — the node may have been deselected or deleted
-        between scheduling and firing."""
+        between scheduling and firing. Whoever is typing goes on typing."""
         if self._node_id is not None and self._node_id in self._graph.nodes:
+            self.flush_pending()    # a key pressed since then
+            typing = self._typing_in()
+            scrolled = self.tree.verticalScrollBar().value()
             self._rebuild()
+            self.tree.doItemsLayout()       # or there is nothing to scroll
+            self.tree.verticalScrollBar().setValue(scrolled)
+            if typing is not None:
+                self._type_on(*typing)
+
+    def _rebuild_if_rows_differ(self) -> None:
+        """Most letters typed into a box that decides which rows there are
+        change nothing about the rows."""
+        node = self._graph.nodes.get(self._node_id)
+        if node is not None and {
+                spec.name for spec in node.spec.params
+                if spec.visible_for(node.params)} != set(self._rows) - {
+                _LABEL_ROW}:
+            self._rebuild_if_live()
+
+    def _typing_in(self) -> Optional[tuple]:
+        """The setting that has the keyboard, its editor, where the caret of
+        a text box is (anchor, position), and whether its list of words is
+        open."""
+        editor = self.window().focusWidget()
+        if editor is None or not self.tree.isAncestorOf(editor):
+            return None
+        caret, listed = (0, 0), False
+        if isinstance(editor, QPlainTextEdit):
+            cursor = editor.textCursor()
+            caret = cursor.anchor(), cursor.position()
+            words = getattr(editor, "completer", None)
+            listed = words is not None and words.popup.isVisible()
+        elif isinstance(editor, QLineEdit):
+            caret = (editor.cursorPosition(),) * 2
+        for name, item in self._rows.items():
+            widget = self.tree.itemWidget(item, 1)
+            if widget is not None and (widget is editor
+                                       or widget.isAncestorOf(editor)):
+                return name, editor, caret, listed
+        return None
+
+    def _type_on(self, name: str, old: QWidget, caret: tuple,
+                 listed: bool) -> None:
+        """Take up again in the setting's new editor what `_typing_in` found
+        in the old one."""
+        widget = self.tree.itemWidget(self._rows[name], 1) \
+            if name in self._rows else None
+        # asked of the row, as the old one is in the panel until Qt deletes it
+        new = widget if widget is None or type(widget) is type(old) \
+            else widget.findChild(type(old), old.objectName())
+        if new is None:
+            return
+        new.setFocus()
+        if isinstance(new, QLineEdit):
+            new.setCursorPosition(caret[1])
+        if not isinstance(new, QPlainTextEdit):
+            return
+        cursor, end = new.textCursor(), len(new.toPlainText())
+        cursor.setPosition(min(caret[0], end))
+        cursor.setPosition(min(caret[1], end), QTextCursor.KeepAnchor)
+        new.setTextCursor(cursor)
+        if listed:
+            new.completer.show()
 
     def _on_code_changed(self, node_id: str) -> None:
         if node_id == self._node_id:

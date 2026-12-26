@@ -175,7 +175,8 @@ class _Labels:
             want = reads(name).lower()
             # Read Excel (Folder) used to write a second Units as Units_1.
             near = next((s for s in shown if s.lower() in (
-                want, re.sub(r"_(\d+)$", r".\1", want))), "")
+                want, re.sub(r"_(\d+)$", r".\1", want))), "") \
+                or _nearest(want, shown)
             said.append(f"No column called {reads(name)!r}."
                         + (f" Did you mean {near!r}?" if near else ""))
             if name.startswith("__UNNAMED__"):
@@ -212,6 +213,22 @@ class _Labels:
             out.append(reads(",".join(parts[at:at + width[at]])))
             at += width[at]
         return [name for name in out if name]
+
+
+def _nearest(want: str, shown: list[str]) -> str:
+    """The heading that a slip of the finger was meant for, or "". Spaces and
+    signs don't count: unitprice may be Unit Price. A number does: 2024 is
+    not a slip for 2025."""
+    from difflib import get_close_matches
+
+    def bare(text: str) -> str:
+        return re.sub(r"[\W_]+", "", text).lower()
+
+    numbers = re.findall(r"\d+", want)
+    alike = {bare(name): name for name in reversed(shown)
+             if bare(name) and re.findall(r"\d+", name) == numbers}
+    near = get_close_matches(bare(want), alike, 1, 0.75)
+    return alike[near[0]] if near else ""
 
 
 # -------------------------------------------------- tables put on each other

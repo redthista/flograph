@@ -1159,13 +1159,17 @@ def visible_columns(columns, shown=(), hidden=()) -> list[str]:
 
 def quote_column(name: str) -> str:
     """Wrap a column name in quotes for the DSL when it would otherwise be
-    ambiguous — a space, a comma, or a bare keyword."""
+    ambiguous — a space, a comma, a `#` (a comment) or a bare keyword."""
     name = str(name)
-    if (any(ch in name for ch in ', "\'')
+    if (any(ch in name for ch in ', "\'#')
             or name.lower() in _KEYWORDS
             or name.lower() in _LEADING_KEYWORDS
             or name.lower() in _HEIGHT_WORDS
-            or name.lower() in _MAP_COUNT_WORDS):
+            or name.lower() in _MAP_COUNT_WORDS
+            or name.lower() in _LINE_WORDS):
+        if '"' in name and "'" not in name:
+            return f"'{name}'"
+        # with both kinds in it there is no way to write the name
         return '"' + name.replace('"', "") + '"'
     return name
 
@@ -2290,6 +2294,13 @@ def _parse_one_line(lineno: int, line: str) -> Rule:
     line = _strip_inline_comment(line)
     if not line:
         raise ValueError(f"line {lineno}: nothing but a comment")
+    # Asked first, for the rules below look for their words inside quotes
+    # too: `heading "Sales by bar code"` was a data bar to them.
+    tokens = _quoted_tokens(line)
+    heading = (_parse_heading_line(lineno, tokens)
+               if _names_a_heading(tokens) else None)
+    if heading is not None:
+        return heading
     try:
         return (_parse_condition_line(lineno, line) if "=>" in line
                 else _parse_token_line(lineno, line))
@@ -2400,6 +2411,24 @@ def _parse_totals_line(lineno: int, line: str) -> "Rule | None":
 
 
 _HEADING_WORDS = ("heading", "headings")
+
+#: Words a whole line is read by, wherever they stand or in front. A column
+#: of such a name has to be in quotes.
+_LINE_WORDS = _HEADING_WORDS + (
+    "total", "totals", "subtotal", "subtotals", "group", "groups",
+    "group-by", "groupby", "wrap")
+
+
+def _names_a_heading(tokens: list) -> bool:
+    """Do `tokens` hold `heading "a name"`, and no other rule's word outside
+    quotes before it? Then the line is a heading's, whatever words the name
+    is made of."""
+    for word, name in zip(tokens, tokens[1:]):
+        if word.lower() in _HEADING_WORDS and _is_quoted(name):
+            return not any("=>" in t for t in tokens if not _is_quoted(t))
+        if _keyword_of(word) or word.lower() in _LEADING_KEYWORDS:
+            return False
+    return False
 
 
 def _parse_heading_line(lineno: int, tokens: list) -> "Rule | None":

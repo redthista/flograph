@@ -12,6 +12,7 @@ Escape like any menu.
 """
 from __future__ import annotations
 
+import shiboken6
 from PySide6.QtCore import QPoint, QRect, QSize, Qt
 from PySide6.QtWidgets import (QFrame, QHBoxLayout, QLabel, QLineEdit,
                                QListWidget, QListWidgetItem, QPushButton,
@@ -191,6 +192,11 @@ class FilterPopup(DismissedByAClickElsewhere, QFrame):
 
     def hideEvent(self, event) -> None:
         super().hideEvent(event)
+        # The canvas no longer knows which card had the keyboard, and Delete
+        # would be for the step. At once, as the click that closes the list
+        # may go on to what it hit.
+        if shiboken6.isValid(self._view):
+            self._view.setFocus(Qt.PopupFocusReason)
         self.deleteLater()
 
 

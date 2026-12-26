@@ -64,7 +64,10 @@ none if that table has no rows). Text in it finds the same text only.
 - **Query expression** — a pandas query, e.g. `price > 5 and region == 'North'`.
   A column with a space in its name can be written as it is spelled
   (`unit price > 5`) or in backticks (`` `unit price` > 5 ``). Here capitals
-  matter. In a column of dates a quoted date means what it means above:
+  matter. Each side of `and`, `or` and `not` is a test, `paid == 'Yes'` and not
+  `paid`, or a column of true and false or of 1 and 0. For *not equal* write
+  `<>`, which keeps the blank cells of every column. In a column of dates a
+  quoted date means what it means above:
   `day <= '2026-04-03'` keeps all of the 3rd. In a column of text it is only
   a word, so `<=` and the like stop where the alphabet has the dates in another
   order or would leave out part of that day, and `==` finds the very same text.
@@ -81,7 +84,7 @@ _CONTROLS = ["flograph.input.slider", "flograph.input.date",
 NODE = {
     "label": "Filter Rows",
     "category": "Transform",
-    "version": "1.3",
+    "version": "1.4",
     "inputs": [("table", "dataframe"),
                ("value", "any", {"optional": True, "suggest": _CONTROLS}),
                ("value_to", "any",

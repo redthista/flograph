@@ -65,6 +65,14 @@ def by_region(column, north, south, east, **more):
         (None if key == "blank" else key,): value for key, value in more.items()}
 
 
+RESULTS = """Total = sum of amount
+Orders = rows
+With an amount = count of amount
+Products = distinct count of product
+mean of amount
+Most = max of amount"""
+
+
 # ----------------------------------------------------------- the plain table
 
 ANSWERS = [Case("transform." + step if "." not in step else step, *rest) for step, *rest in [
@@ -75,6 +83,9 @@ ANSWERS = [Case("transform." + step if "." not in step else step, *rest) for ste
     ("group_by", dict(by="region", values="amount", agg="max"), by_region("amount", 1250.25, 1000, 75.75)),
     ("group_by", dict(by="region, product", values="qty", agg="sum"), (_, ("region", "product"), "qty", {
         (N, "Tea"): 33, (N, "Coffee"): 2, (S, "Tea"): 22, (S, "Coffee"): 1, (E, "Tea"): 7, (E, "Coffee"): 4})),
+    *[("group_by", dict(by="region", results=RESULTS), by_region(*column)) for column in [
+        ("Total", 1559.75, 1109, 95.75), ("Orders", 3, 3, 2), ("Products", 2, 2, 2),
+        ("mean of amount", 1559.75/3, 1109/3, 47.875), ("Most", 1250.25, 1000, 75.75)]],
     ("pivot", dict(index="region", columns="product", values="amount"), by_region("Tea", 309.5, 1100, 20)),
     ("pivot", dict(index="region", columns="product", values="amount"), by_region("Coffee", 1250.25, 9, 75.75)),
     ("pivot", dict(index="region", columns="product", values="amount", totals="rows + columns"),
@@ -139,6 +150,10 @@ ANSWERS = [Case("transform." + step if "." not in step else step, *rest) for ste
     ("conditional_column", dict(rules="day > 2026-04-30 => late\n=> early", output_column="w"),
      by_id("w", *["early"] * 3, *["late"] * 5)),
     ("expression", dict(expressions="w = amount - cost"), by_id("w", 5.5, 39.5, 350.25, 7.75, 7, 150, 25.75, 360)),
+    ("expression", dict(expressions="w = if(amount > 50, round(amount - cost), 0)"),
+     by_id("w", 0, 40, 350, 0, 0, 150, 26, 360)),
+    ("expression", dict(expressions='w = left(region, 2) & "-" & month(day)'),
+     by_id("w", "No-3", "So-4", "No-4", "Ea-5", "So-5", "No-6", "Ea-7", "So-12")),
     ("filter_rows", dict(column="amount", match="> greater than", value="50"), only(2, 3, 6, 7, 8)),
     ("filter_rows", dict(column="day", match="> greater than", value="2026-04-30"), only(4, 5, 6, 7, 8)),
     ("duplicate_filter", dict(columns="region"), ("unique", *only(1, 2, 4)[1:])),
@@ -208,6 +223,8 @@ ANSWERS += [Case("transform." + step if "." not in step else step, settings, wan
             for step, settings, want, *says in [
     ("group_by", dict(by="region", values="amount", agg="sum"),
      by_region("amount", 309.5, 1009, 95.75, blank=100)),
+    *[("group_by", dict(by="region", results=RESULTS), by_region(*column, blank=blank)) for *column, blank in [
+        ("Total", 309.5, 1009, 95.75, 100), ("Orders", 3, 2, 2, 1), ("With an amount", 2, 2, 2, 1)]],
     ("pivot", dict(index="region", columns="product", values="amount", totals="rows + columns"),
      by_region("Total", 309.5, 1009, 95.75, blank=100, Total=1514.25)),
     ("pivot", dict(index="region", columns="qty", values="amount"), by_region("10", _, _, _, blank=100)),
@@ -263,7 +280,8 @@ _DRAWS = dict.fromkeys(("viz.bump_chart", "viz.calendar_heatmap", "viz.circle_pa
 #: gives the answer. (Not where each cell has one row: nothing is added up.)
 NEEDS_NUMBERS = {
     "transform.crosstab": lambda s: s["values"] and s["agg"] in _ADDS,
-    "transform.group_by": lambda s: s["values"] == "amount" and "region" in s["by"] and s["agg"] in _ADDS,
+    "transform.group_by": lambda s: "of amount" in s["results"] and s["by"] != "id"
+    or s["values"] == "amount" and "region" in s["by"] and s["agg"] in _ADDS,
     "transform.period_comparison": lambda s: s["agg"] in _ADDS,
     "transform.pivot": lambda s: s["values"] and s["columns"] == "product" and s["agg"] in _ADDS,
     "transform.sort": lambda s: "amount" in s["by"],
@@ -288,7 +306,8 @@ READS_DATES = dict.fromkeys(
      "transform.date_part", "transform.period_comparison", "viz.calendar_heatmap", "viz.gantt"), lambda s: True) | {
     **dict.fromkeys(("viz.show_plot", "viz.chart_per_value", "viz.chart_per_value_plotly", "viz.show_plotly"),
                     lambda s: s["x"] == "day" and s["kind"] in ("line", "scatter")),
-    "transform.group_by": lambda s: s["values"] == "day" and s["agg"] in ("min", "max"),
+    "transform.group_by": lambda s: "of day" in s["results"]
+    or s["values"] == "day" and s["agg"] in ("min", "max"),
     "transform.sort": lambda s: "day" in s["by"],
     "transform.window_function": lambda s: "day" in s["order_by"],
     "viz.card": lambda s: s["column"] == "day" and s["aggregation"] in ("Min", "Max"),

@@ -99,14 +99,43 @@ to them. The sort box orders the list **Name A–Z**, **Name Z–A** or by
 
 **Lock** a finished page from its tab menu and it *is* the dashboard: tiles
 stop moving, the arranging chrome goes, and the page stops behaving like a
-canvas (no zoom, wheel, panning, rubber band, or context menu). What still
-works is everything inside the tiles — slicers filter, sliders move,
-spreadsheets take typing, a PDF turns its pages, any tile maximises.
+canvas (no zoom, wheel, panning or rubber band, and no menu but one to copy
+a picture or a table). What still works is everything inside the tiles —
+slicers filter, sliders move, spreadsheets take typing, a PDF turns its
+pages, any tile maximises.
 
 **Scale to fit the window** sits beside the lock: the page zooms as the
 window resizes so the same tiles stay framed, for when a dashboard is opened
 on a different screen than it was built on. Both settings travel with the
 project.
+
+### Taking a table to Excel
+
+Click a table, on a page or on the canvas, and press **Ctrl+C**: the selected
+cells go on the clipboard as the values they are, not as the rounded figures
+on show. **Ctrl+A** first takes all of it, and so does **Copy Table** in the
+right-click menu of a tile or a Show Table, on a locked page too. A column
+selected from top to bottom, by a click on its heading (which sorts the table
+as well) or by **Ctrl+A**, brings its heading and its rows from further down
+that the table has not loaded yet. In a table that filters **On click**, a
+click on a heading only sorts: with nothing picked, **Ctrl+C** then copies the
+whole table.
+
+Codes such as `007` or `1-2` arrive in Excel as they are, not as a 7 and a
+date, also out of a Table step. For that, a column of text with such a code in
+it goes as text: anything with a digit that is not a plain number or a
+percentage, or that begins with `=`, `+`, `-` or `@`. Plain numbers among them
+go as text too, and Excel doesn't add those up, so the status line names the
+column. Words such as `n/a` make no difference.
+
+In a grouped table a selection is copied as it is on show, group and total
+rows with it. **Copy Table** and **Copy Whole Table** give the table's own
+rows instead, those of folded groups included, with the group written on each
+row and no totals. The columns under folded headings are in it too.
+
+A large copy is made while you go on working: a note on the table says so, and
+the status line when it has been copied. If you copy something else meanwhile,
+the large one is dropped. Above a million cells flograph asks first.
 
 ## Getting around a dashboard
 
@@ -300,8 +329,9 @@ feeds. On a chart you click a bar or drag a box. On a table you click a
 row, or **Ctrl+click a column header** to keep only that column. A plain
 header click still sorts. Set the table's **Select** to *row* and a click
 takes the whole row instead; with *select many*, a drag down the table
-picks every row it covered. Wire the table's **filtered** output onwards, not
-**table**, which stays whole so there is always every row to pick from.
+picks every row it covered. **Ctrl+A** picks nothing: it selects the table for
+a copy. Wire the table's **filtered** output onwards, not **table**, which
+stays whole so there is always every row to pick from.
 Click the pick again, or press Esc, to let everything back through. If what
 you clicked on a **Waffle**, **Tile Map**, **Slope Chart** or **Bump Chart**
 is no longer in the picture, every row goes through as well, and an amber
@@ -875,8 +905,12 @@ and as a dashboard tile. Point its **Notes folder** at a directory of notes;
 leave it blank and it shows this handbook. A `_Sidebar.md` in the folder — a
 nested bullet list of page links — becomes the nav tree, the same as it
 would on a GitHub wiki. Navigating is cosmetic — it never re-runs the flow.
-Write your model's user guide once and it ships on the dashboard to whoever
-opens it. Dropping a folder of `.md` files onto the canvas creates the node
+Write your model's user guide once and people read it beside the figures. The
+pages stay in their folder and are not saved in the flow: on a PC that doesn't
+have the folder, the card says where it looked. It looks again after every
+Run, and when the mouse comes to the card. A folder that comes by wire, or is
+written with a variable such as `${docs_dir}`, shows once the step that gives
+it has run. Dropping a folder of `.md` files onto the canvas creates the node
 for you.
 
 When the folder is writable, use **Edit** to change the current page's raw

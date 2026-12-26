@@ -5,6 +5,7 @@ made during a run, save-without-cache, results a save could not store, what
 a reopen could not restore, and folding in a legacy side-car folder.
 """
 import json
+import os
 import threading
 import zipfile
 
@@ -286,6 +287,87 @@ class TestPassThroughs:
                             read.append(cache.outputs_for(dot.id)))
         _plan_and_write(graph, cache, path)
         assert [list(out["value"]["a"]) for out in read] == [[1, 2]]
+
+
+class TestTheHelperFile:
+    DAY = container.LEFTOVER_AGE_S
+
+    def test_two_saves_at_the_same_moment(self, tmp_path, registry):
+        """Two windows, or two PCs on a shared folder. They wrote into one
+        file, and the project would not open any more."""
+        path = tmp_path / "p.flograph"
+
+        def work_of(who):
+            graph, *nodes = _two_node_graph(registry)
+            cache = OutputCache()
+            for node in nodes:
+                graph.set_param(node.id, "value", who)
+                cache.set(node.id, {"value": who * 5000}, 0.1)
+            return graph, cp.plan_project_save(graph, cache)
+        graph, mine = work_of("mine")
+        _, theirs = work_of("theirs")
+
+        def meanwhile(done, total):
+            if done == 1:
+                cp.write_project(path, theirs, patience=0.1)
+                assert _said(path, registry) == {"theirs"}
+        cp.write_project(path, mine, patience=0.1, progress=meanwhile)
+        assert _said(path, registry) == {"mine"}
+        back = _open(graph, path)
+        assert [back.outputs_for(n) for n in graph.nodes] == [
+            {"value": "mine" * 5000}] * 2
+        assert os.listdir(tmp_path) == ["p.flograph"]
+
+    def test_a_helper_that_is_there_already_is_somebody_elses(
+            self, tmp_path, registry, monkeypatch):
+        path, theirs = tmp_path / "p.flograph", tmp_path / "theirs"
+        theirs.write_text("half of a save")
+        monkeypatch.setattr(container, "_helper_file", lambda _path: theirs)
+        with pytest.raises(FileExistsError):
+            _plan_and_write(Graph(), OutputCache(), path)
+        assert theirs.read_text() == "half of a save"
+
+    def _leave(self, folder, name, age):
+        path = folder / name
+        path.write_text("x")
+        now = path.stat().st_mtime
+        os.utime(path, (now - age, now - age))
+        return path
+
+    def test_what_a_crash_left_is_cleared_and_nothing_else(self, tmp_path):
+        path = tmp_path / "p.flograph"
+        (tmp_path / "p.flograph.~00000000aa.tmp").mkdir()
+        for name in ("p.flograph.~0123456789.tmp", "p.flograph.tmp"):
+            self._leave(tmp_path, name, self.DAY + 60)
+        self._leave(tmp_path, "p.flograph.~9876543210.tmp", self.DAY - 600)
+        for name in ("p.flograph.20251225.tmp", "p.flograph.~0123456789",
+                     "p.flograph.~0123456789.tmp.bak", "q.flograph.tmp",
+                     "p.flograph.~012345678.tmp", "p.flograph.~012345678x.tmp",
+                     "p-flograph.~0123456789.tmp", "p.flograph.bak",
+                     "my p.flograph.~0123456789.tmp", "tmp",
+                     "q.flograph.~0123456789.tmp"):
+            self._leave(tmp_path, name, 9 * self.DAY)
+        before = set(os.listdir(tmp_path))
+
+        plan = cp.plan_project_save(Graph(), OutputCache())
+        cp.write_project(path, plan, patience=0)    # the window is waiting
+        assert set(os.listdir(tmp_path)) == before | {"p.flograph"}
+        cp.write_project(path, plan)
+        assert before - set(os.listdir(tmp_path)) == {
+            "p.flograph.~0123456789.tmp", "p.flograph.tmp"}
+
+    def test_a_wrong_clock_does_not_make_one_old(self, tmp_path):
+        """The folder's own PC dates both files."""
+        path = self._leave(tmp_path, "p.flograph", 900 * self.DAY)
+        helper = self._leave(tmp_path, "p.flograph.~0123456789.tmp",
+                             900 * self.DAY + 60)
+        container._clear_leftovers(path)
+        assert helper.exists()
+
+
+def _said(path, registry):
+    return {node.params["value"]
+            for node in serialization.load(path, registry).nodes.values()}
 
 
 class TestTheRightFile:
@@ -756,8 +838,7 @@ class TestContainerPrimitives:
                 raise RuntimeError("boom")
         except RuntimeError:
             pass
-        assert not path.exists()
-        assert not path.with_name("x.flograph.tmp").exists()
+        assert os.listdir(tmp_path) == []
 
     def test_blobs_are_stored_not_deflated(self, tmp_path, registry):
         graph, src, _ = _two_node_graph(registry)

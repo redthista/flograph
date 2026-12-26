@@ -678,8 +678,8 @@ class SettingsDialog(QDialog):
         rows.add("Compress cache", compress_check,
                  "Cached results are kept inside the project file. "
                  "Compressed they take a fraction of the room — most for "
-                 "tables with text in them — at the cost of extra time the "
-                 "first time each one is saved; later saves copy the ones "
+                 "tables with text in them — at the cost of a little time "
+                 "the first time each one is saved; later saves copy the ones "
                  "that haven't changed. Turn off if you would rather have "
                  "raw speed. Changing this rewrites loaded results at the "
                  "next save; ones not loaded yet stay as they are. Both "
@@ -1226,22 +1226,22 @@ class SettingsDialog(QDialog):
         revert.setText("↺")
         revert.setAutoRaise(True)
         revert.setToolTip("Back to the default key")
-        revert.clicked.connect(lambda _=False, key=entry.key: registry.reset(key))
 
-        def commit(key=entry.key, field=edit) -> None:
-            clash = registry.set_binding(key, field.keySequence())
+        def commit(wanted, key=entry.key, field=edit) -> None:
+            clash = registry.set_binding(key, wanted)
             if clash is None:
                 note.hide()
                 return
             note.setText(
-                f"{field.keySequence().toString()} is already {clash}'s "
+                f"{wanted.toString()} is already {clash}'s "
                 f"shortcut. Change that one first, or pick another key.")
             note.show()
             # put the field back: leaving the refused key sitting in it
             # would read as though it had been accepted
             field.setKeySequence(registry.entry(key).binding())
 
-        edit.editingFinished.connect(commit)
+        edit.editingFinished.connect(lambda: commit(edit.keySequence()))
+        revert.clicked.connect(lambda: commit(entry.default))
 
         row.addWidget(edit, 1)
         row.addWidget(revert)

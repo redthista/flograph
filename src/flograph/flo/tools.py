@@ -33,12 +33,15 @@ from typing import Any, Optional
 from ..core import ai_disclosure as disc
 from ..core.ai_disclosure import Disclosure
 from ..core.datatypes import can_connect
+from ..core.find_node import FAR, NAME_BEGINS, NEAR, WORD
 from ..core.graph import Graph, GraphError
 from ..core.params import PARAM_TYPES
 from ..core.ports import PortType, is_flow
 from ..core.script import NodeScriptError, UnreadableSpec, parse_spec, read_spec
 from ..llm.toolcall import ToolCall, ToolSpec
-from ..secrets import count_marks, put_back, typed, values
+from ..secrets import (
+    count_marks, in_dots, only_refers, put_back, typed, values, without_dotted,
+)
 from ..sources import tracks
 
 ADVISE, PROPOSE, ACT = "advise", "propose", "act"
@@ -743,9 +746,14 @@ class Toolbox:
                 continue
             value = node.params.get(spec.name, spec.default)
             if value != spec.default:
-                out[spec.name] = self.disclosure.param_value(
-                    value, spec.type, spec.name)
+                out[spec.name] = self._setting(node, spec)
         return out
+
+    def _setting(self, node, spec) -> Any:
+        """A step's setting as the model is shown it."""
+        value = node.params.get(spec.name, spec.default)
+        return self.disclosure.param_value(
+            without_dotted(node, spec, value), spec.type, spec.name)
 
     def _wired_inputs(self, node) -> dict:
         out = {}
@@ -791,9 +799,7 @@ class Toolbox:
             if spec.hidden:
                 continue
             entry = {"name": spec.name, "type": spec.type,
-                     "value": self.disclosure.param_value(
-                         inst.params.get(spec.name, spec.default), spec.type,
-                         spec.name)}
+                     "value": self._setting(inst, spec)}
             if spec.label and spec.label != spec.name:
                 entry["label"] = self._told(inst.type_id, spec.label,
                                             inst.forked)
@@ -1178,8 +1184,7 @@ class Toolbox:
         for name, value in list(checked.items()):
             pspec = inst.spec.param(name)
             current = inst.params.get(name, pspec.default)
-            shown = self.disclosure.outgoing(
-                self.disclosure.param_value(current, pspec.type, name))
+            shown = self.disclosure.outgoing(self._setting(inst, pspec))
             checked[name] = self._real(value, current, shown,
                                        f"the setting {name}")
             if shown != current and checked[name] == current:
@@ -1188,6 +1193,16 @@ class Toolbox:
         if kept and not checked:
             return {"node": self.handle(inst.id), "changed": [],
                     "left_as_they_are": sorted(kept)}
+        # With the dots off it is a setting like any other, and the next
+        # get_node would show it.
+        if not checked.get("mask", True) and any(
+                text and not only_refers(text)
+                and text in str(checked.get("value", text))
+                for text in in_dots(inst)):
+            raise _ToolError(
+                f"{self.handle(inst.id)} hides what is typed in it, and only "
+                "the user can turn that off while there is text in the box. "
+                "Nothing was changed")
         card_report = (inst.spec.card == "report"
                        and isinstance(checked.get("text"), str))
         problems: list = []
@@ -1817,23 +1832,6 @@ def _unfenced(code: str) -> str:
     return match.group(1) if match else code
 
 
-# The node most people mean by a word, where the label alone can't say it:
-# no node is called "Bar Chart" — that is Show Plotly with kind = bar — and
-# "join" scores AsOf Join and Fuzzy Join as high as Join itself. A short,
-# deliberate list; test_flo checks every id still exists.
-USUAL_NODE = {
-    "chart": "flograph.viz.show_plotly", "plot": "flograph.viz.show_plotly",
-    "graph": "flograph.viz.show_plotly", "visualise": "flograph.viz.show_plotly",
-    "visualize": "flograph.viz.show_plotly",
-    "join": "flograph.transform.join", "merge": "flograph.transform.join",
-    "group": "flograph.transform.group_by",
-    "aggregate": "flograph.transform.group_by",
-    "summarise": "flograph.transform.group_by",
-    "summarize": "flograph.transform.group_by",
-    "filter": "flograph.transform.filter_rows",
-    "table": "flograph.viz.show_table",
-}
-
 _STOP_WORDS = {"a", "an", "the", "of", "to", "for", "and", "or", "in", "on",
                "by", "with", "from", "node", "nodes", "make", "show", "me"}
 
@@ -1859,23 +1857,40 @@ def catalogue(registry, scrub=lambda text: text) -> str:
 
 
 def search_types(registry, query: str, limit: int = 12) -> list[dict]:
-    """Node types for what a model *says* it wants, not what a palette user
-    types. The palette's fuzzy label match finds nothing for "bar chart" —
-    no node is called that; a bar chart is Show Plotly with kind = bar. So
-    every word is looked for in the label, the type id, the category, the
-    documentation and the settings' choices, and a choice that matches is
-    returned as the setting to use."""
+    """Node types for what a model *says* it wants, which can be a sentence.
+    What the palette finds counts most: it knows that "vlookup" is Join. But a
+    model needs more than that: for "bar chart" it has to be told that Show
+    Plotly wants kind = bar. So every word is also looked for in the label, the
+    type id, the category, the documentation and the settings' choices, and a
+    choice that matches is returned as the setting to use."""
     words = [w for w in "".join(c if c.isalnum() else " "
                                 for c in query.lower()).split()
              if w not in _STOP_WORDS]
     if not words:
         return []
+    # A model doesn't mistype, so what is only a slip away isn't what it meant.
+    found = {match.spec.type_id: max((8 if match.how == NEAR else 10) - place, 0)
+             for place, match in enumerate(registry.find(query))
+             if match.how != FAR}
+    # In a sentence each word has a node that most people mean by it: none is
+    # called just "chart", and Show Plotly is the usual one.
+    for word in words[:12]:
+        matches = registry.find(word)
+        usual = next((m for m in matches if m.how == WORD), None)
+        if usual is not None:
+            weight = 8
+        elif matches and matches[0].how == NAME_BEGINS:
+            usual, weight = matches[0], 4       # "filter" is Filter Rows
+        else:
+            continue
+        type_id = usual.spec.type_id
+        found[type_id] = found.get(type_id, 0) + weight
     scored = []
     for spec in registry.all():
         if spec.broken:
             continue
         label, doc = spec.label.lower(), (spec.doc or "").lower()
-        score, settings = 0.0, {}
+        score, settings = found.get(spec.type_id, 0.0), {}
         for word in words:
             hit = 0.0
             if word in label.split():
@@ -1899,15 +1914,12 @@ def search_types(registry, query: str, limit: int = 12) -> list[dict]:
             hit += 1 if count else 0
             hit += 1 if count >= 3 else 0
             score += hit
-        if any(USUAL_NODE.get(w) == spec.type_id for w in words):
-            score += 8
         # all the words is worth more than one word many times over
         if all(w in label or w in doc for w in words):
             score += 2
-        # a general node beats a special-purpose one with a longer name
-        score -= len(label) * 0.15
         if score:
-            scored.append((score, spec, settings))
+            # a general node beats a special-purpose one with a longer name
+            scored.append((score - len(label) * 0.15, spec, settings))
     scored.sort(key=lambda item: (-item[0], item[1].label))
     out = []
     for _score, spec, settings in scored[:limit]:

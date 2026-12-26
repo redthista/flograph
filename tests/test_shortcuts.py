@@ -13,7 +13,7 @@ flograph.conf).
 import pytest
 from PySide6.QtCore import QSettings
 from PySide6.QtGui import QKeySequence
-from PySide6.QtWidgets import QLabel
+from PySide6.QtWidgets import QLabel, QToolButton
 
 from flograph.core import NodeRegistry
 from flograph.ui import mainwindow as mod
@@ -157,6 +157,60 @@ class TestPersistence:
         window.reset_settings()
 
         assert window.action_toggle_panels.shortcut() == QKeySequence("Ctrl+Shift+H")
+
+
+class TestAKeyThatWasTakenBefore:
+    """Next Stopped Step came with F8. Whoever had given that key to another
+    command lost both: Qt runs neither of two commands on one key."""
+
+    @staticmethod
+    def with_choice(ini_path, key, sequence, registry, qtbot):
+        stored = QSettings(ini_path, QSettings.IniFormat)
+        stored.setValue(f"shortcuts/{key}", sequence)
+        stored.sync()
+        win = mod.MainWindow(registry)
+        win.confirm_close = False
+        qtbot.addWidget(win)
+        return win
+
+    @pytest.mark.parametrize("chosen, key, loses", [
+        ("run_selected", "F8", "next_stopped_step"),    # registered later
+        ("next_stopped_step", "F6", "run_selected"),    # registered before
+    ])
+    def test_the_users_choice_wins(self, qtbot, registry, ini_path,
+                                   chosen, key, loses):
+        win = self.with_choice(ini_path, chosen, key, registry, qtbot)
+        assert [entry.key for entry in win.shortcuts.entries()
+                if entry.binding() == QKeySequence(key)] == [chosen]
+        assert win.shortcuts.entry(loses).binding().isEmpty()
+
+        dialog = SettingsDialog(win)
+        qtbot.addWidget(dialog)
+        assert dialog._shortcut_editors[loses].keySequence().isEmpty()
+
+    def test_the_default_comes_back_with_the_key(self, qtbot, registry,
+                                                 ini_path):
+        win = self.with_choice(ini_path, "run_selected", "F8", registry, qtbot)
+        assert win.shortcuts.set_binding(
+            "next_stopped_step", QKeySequence("F8")) == "Run Selected"
+        # leaving the empty field is not a choice to have no key
+        win.shortcuts.set_binding("next_stopped_step", QKeySequence())
+
+        win.shortcuts.set_binding("run_selected", QKeySequence("F9"))
+        assert win.action_next_stopped.shortcut() == QKeySequence("F8")
+        assert win.settings.value("shortcuts/next_stopped_step", None) is None
+
+    def test_back_to_a_default_that_another_command_has(self, window, qtbot):
+        window.shortcuts.set_binding("save", QKeySequence("Ctrl+Alt+1"))
+        window.shortcuts.set_binding("duplicate", QKeySequence("Ctrl+S"))
+        dialog = SettingsDialog(window)
+        qtbot.addWidget(dialog)
+        dialog.findChild(QToolButton, "shortcut_reset_save").click()
+
+        assert window.action_save.shortcut() == QKeySequence("Ctrl+Alt+1")
+        assert window.action_duplicate.shortcut() == QKeySequence("Ctrl+S")
+        note = dialog.findChild(QLabel, "shortcut_conflict_note")
+        assert "Duplicate" in note.text() and not note.isHidden()
 
 
 class TestSettingsPage:

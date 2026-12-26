@@ -11,13 +11,15 @@ it. `print()` is the one that matters: see _StreamRouter.
 """
 from __future__ import annotations
 
-import contextlib
+import ast
+import functools
 import io
 import re
 import sys
 import threading
 import time
 import weakref
+from collections import deque
 from typing import Any, Callable, Mapping, Optional
 
 from PySide6.QtCore import QObject, QRunnable, QThreadPool, Signal
@@ -25,18 +27,43 @@ from PySide6.QtCore import QObject, QRunnable, QThreadPool, Signal
 from flograph.core.datatypes import validate_value
 from flograph.core.losses import Lost
 from flograph.core.ports import PortSpec
-from flograph.core.script import NodeScriptError, compile_run
+from flograph.core.script import NodeScriptError, compile_run, node_filename
 from flograph.sources import Reading
 
 from .context import CancellationToken, NodeCancelled, RunContext, leaving
-from .errors import NodeError, build_node_error
+from .errors import NodeError, build_node_error, build_script_error
 
 
 class WorkerSignals(QObject):
     finished = Signal(str, object, float)  # node_id, outputs: dict, wall_time
     failed = Signal(str, object)           # node_id, NodeError
-    logged = Signal(str, str, str)         # node_id, line, stream
-    progressed = Signal(str, float)        # node_id, fraction 0..1
+    logged = Signal(str, object)           # node_id, Said: lines are waiting
+
+
+class Said:
+    """The lines a step has said and nobody has taken yet.
+
+    Each line used to be a signal of its own, and a step that printed 50,000 of
+    them held the window for three and a half seconds. The step puts them in
+    here, and sends word only when none were waiting: whoever hears it takes
+    all there are by then.
+    """
+
+    def __init__(self) -> None:
+        self._lines: list[tuple[str, str]] = []
+        self._lock = threading.Lock()       # a step may have threads of its own
+
+    def add(self, line: str, stream: str) -> bool:
+        """Put a line in. True if none was waiting, so word must be sent."""
+        with self._lock:
+            self._lines.append((line, stream))
+            return len(self._lines) == 1
+
+    def take(self) -> list[tuple[str, str]]:
+        """Every (line, stream) there is, in the order they were said."""
+        with self._lock:
+            lines, self._lines = self._lines, []
+            return lines
 
 
 #: What `start_job` holds: a weak reference to the job, its messenger, and the
@@ -86,28 +113,48 @@ def see_steps_out() -> None:
         leaving.clear()
 
 
-class _LineWriter(io.TextIOBase):
-    """Buffers writes and hands off complete lines."""
+class _Stopped(NodeCancelled, RecursionError):
+    """A step ended at something it said. Python's `logging` takes any other
+    error in a write for a fault of its own, prints it at length and goes on:
+    after Stop the Log would end in twenty lines of that."""
 
-    def __init__(self, emit: Callable[[str], None]) -> None:
+
+class _LineWriter(io.TextIOBase):
+    """Buffers writes and hands off complete lines. `written` is called after
+    each write, whether it ended a line or not, and may end the step."""
+
+    def __init__(self, emit: Callable[[str], None],
+                 written: Callable[[], None] = lambda: None) -> None:
         super().__init__()
         self._emit = emit
-        self._buffer = ""
+        self._written = written
+        self._half: list[str] = []      # what there is of a line so far
 
     def writable(self) -> bool:
         return True
 
     def write(self, text: str) -> int:
-        self._buffer += str(text)
-        while "\n" in self._buffer:
-            line, self._buffer = self._buffer.split("\n", 1)
+        # Nothing is copied twice: a table printed as one text of 20,000 lines
+        # was, for each of them, and so was a line that comes dot by dot.
+        *lines, rest = str(text).split("\n")
+        if lines:
+            lines[0] = "".join(self._half) + lines[0]
+            self._half.clear()
+        if rest:
+            self._half.append(rest)
+        for line in lines:
             self._emit(line)
+        try:
+            self._written()
+        except NodeCancelled:
+            self.flush_remainder()      # the rest of this line won't come
+            raise
         return len(text)
 
     def flush_remainder(self) -> None:
-        if self._buffer:
-            self._emit(self._buffer)
-            self._buffer = ""
+        if self._half:
+            self._emit("".join(self._half))
+            self._half.clear()
 
 
 class _StreamRouter(io.TextIOBase):
@@ -269,6 +316,14 @@ def _load_excel_library(source: str) -> None:
         _excel_loaded = True
 
 
+@functools.lru_cache(maxsize=8)
+def _finally_lines(source: str) -> tuple[range, ...]:
+    """The lines of a script that stand in a `finally`."""
+    return tuple(range(body[0].lineno, body[-1].end_lineno + 1)
+                 for node in ast.walk(ast.parse(source))
+                 if (body := getattr(node, "finalbody", None)))
+
+
 class NodeRunnable(QRunnable):
     def __init__(
         self,
@@ -282,6 +337,8 @@ class NodeRunnable(QRunnable):
         variables: Optional[Mapping[str, Any]] = None,
         reading: Optional[Reading] = None,
         lost: Optional[Lost] = None,
+        reached: Optional[deque] = None,
+        asks: bool = False,
     ) -> None:
         super().__init__()
         self.node_id = node_id
@@ -297,11 +354,21 @@ class NodeRunnable(QRunnable):
         self.reading = reading if reading is not None else Reading([])
         # The same for what the step says its result leaves out (ctx.lost).
         self.lost = lost if lost is not None else Lost()
+        # The last fraction the step reported and nobody has looked at yet.
+        self.reached = reached if reached is not None else deque(maxlen=1)
+        self._said = Said()
+        # A step of flograph's own, which Stop ends only where it asks.
+        self._asks = asks
+        # What first told the step to stop (`by`), for each thread it talks
+        # on. See _end_if_stopped.
+        self._told = threading.local()
 
     def run(self) -> None:  # executes on a pool thread
         node_id = self.node_id
-        stdout = _LineWriter(lambda line: self._log(node_id, line, "stdout"))
-        stderr = _LineWriter(lambda line: self._log(node_id, line, "stderr"))
+        stdout = _LineWriter(lambda line: self._say(line, "stdout"),
+                             self._end_if_stopped)
+        stderr = _LineWriter(lambda line: self._say(line, "stderr"),
+                             self._end_if_stopped)
         _acquire_streams(stdout, stderr)
         try:
             run_fn = compile_run(self.source, node_id)
@@ -318,7 +385,13 @@ class NodeRunnable(QRunnable):
             _load_excel_library(self.source)
             with self.reading:
                 started = time.perf_counter()
-                result = run_fn(ctx, **self.inputs)
+                try:
+                    result = run_fn(ctx, **self.inputs)
+                finally:
+                    # Half a line comes before the end of the step, or the
+                    # Log has it below "run finished".
+                    stdout.flush_remainder()
+                    stderr.flush_remainder()
                 wall_time = time.perf_counter() - started
                 self.reading.finish()
             outputs = self._normalize(result)
@@ -329,10 +402,8 @@ class NodeRunnable(QRunnable):
                 exc_type="NodeCancelled", formatted_tb="", script_line=None,
             ))
         except NodeScriptError as exc:
-            self.signals.failed.emit(node_id, NodeError(
-                node_id=node_id, message=str(exc),
-                exc_type="NodeScriptError", formatted_tb=str(exc), script_line=None,
-            ))
+            self.signals.failed.emit(node_id, build_script_error(
+                node_id, self.source, exc))
         except BaseException as exc:
             self.signals.failed.emit(node_id, build_node_error(
                 node_id, self.source, exc, self.inputs))
@@ -340,9 +411,8 @@ class NodeRunnable(QRunnable):
             # Order matters: the buffered partial lines are flushed while this
             # thread still owns its sinks, or the last line of a node that did
             # not end in a newline would be routed to the fallback instead.
-            for stream in (stdout, stderr):
-                with contextlib.suppress(NodeCancelled):
-                    stream.flush_remainder()
+            stdout.flush_remainder()
+            stderr.flush_remainder()
             _release_streams()
             # Given up before the job itself goes, so that this thread is not
             # the last to hold it (see start_job).
@@ -350,18 +420,27 @@ class NodeRunnable(QRunnable):
             # PySide never lets go of a job that is over before `pool.start`
             # has returned, a few in every hundred quick ones. Each kept its
             # input tables for as long as the engine lived.
+            # What told the step to stop holds on to them too.
             self.inputs = self.reading = None
+            self._told = threading.local()
 
-    def _log(self, node_id: str, line: str, stream: str) -> None:
-        self._say("logged", node_id, line, stream)
+    def _log(self, _node_id: str, line: str, stream: str) -> None:
+        self._say(line, stream)
+        self._end_if_stopped()
 
-    def _progress(self, node_id: str, fraction: float) -> None:
-        self._say("progressed", node_id, fraction)
+    def _progress(self, _node_id: str, fraction: float) -> None:
+        self._heard_by()
+        self.reached.append(fraction)
+        self._end_if_stopped()
 
-    def _say(self, signal: str, *what: Any) -> None:
-        """Hand on what the step says. While flograph is leaving, stop the
-        step here instead: one that never calls check_cancelled() has no other
-        place to be stopped at.
+    def _say(self, line: str, stream: str) -> None:
+        signals = self._heard_by()
+        # nobody is left to read it once flograph is leaving
+        if not leaving.is_set() and self._said.add(line, stream):
+            signals.logged.emit(self.node_id, self._said)
+
+    def _heard_by(self) -> WorkerSignals:
+        """What to hand on with what the step says.
 
         Once the step is over this raises, and must: Watch Folder's warning
         that files will come again takes another way out on hearing it, and a
@@ -369,9 +448,62 @@ class NodeRunnable(QRunnable):
         signals = self.signals
         if signals is None:
             raise RuntimeError("this step is over, and its log is closed")
-        if leaving.is_set():
-            raise NodeCancelled()
-        getattr(signals, signal).emit(*what)
+        return signals
+
+    def _end_if_stopped(self) -> None:
+        """End the step here, after what it has just said, if Stop was
+        pressed or flograph is leaving. One that never calls check_cancelled()
+        has no other place to be ended at.
+
+        flograph's own steps ask where they can be stopped, and Stop leaves
+        them to it. One of them may have taken the old files away, say so, and
+        only then put the new one there: Dataiku Upload does.
+
+        A step may talk while it clears up: ended there, it would leave its
+        half-written file or its lock behind. It always may in a `finally`.
+        Elsewhere that goes for the first time it is told only. One that takes
+        this for one more failure, says so and tries again is told again, and
+        then it is over.
+
+        On leaving, flograph waits for every step. So a step of its own, or
+        one in a `finally` that it came to by itself, is ended then as well.
+        """
+        if not self.token.cancelled:
+            return
+        if not leaving.is_set() and (self._asks or self._in_a_finally()):
+            return
+        if self._clearing_up():
+            return
+        if hasattr(self._told, "by"):
+            raise _Stopped()
+        self._told.by = _Stopped()
+        raise self._told.by
+
+    def _in_a_finally(self) -> bool:
+        """Whether this thread is in a `finally` of the step's script. It may
+        have got there without being told anything: its work was done, or the
+        threads it waited for were ended first."""
+        script, lines = node_filename(self.node_id), _finally_lines(self.source)
+        frame = sys._getframe(1)
+        while frame is not None:
+            if frame.f_code.co_filename == script and any(
+                    frame.f_lineno in part for part in lines):
+                return True
+            frame = frame.f_back
+        return False
+
+    def _clearing_up(self) -> bool:
+        """Whether this thread is at what it does on being told to stop. The
+        error in hand may be another, met on the way, such as a file that is
+        gone already: then the stop lies behind it."""
+        stop, error = None, sys.exc_info()[1]
+        while error is not None:
+            if isinstance(error, NodeCancelled):
+                stop = error
+            error = error.__context__
+        if stop is not None and not hasattr(self._told, "by"):
+            self._told.by = stop        # by its own check_cancelled()
+        return stop is not None and stop is self._told.by
 
     def _normalize(self, result: Any) -> dict[str, Any]:
         """Map run()'s return value onto the declared output ports, validating

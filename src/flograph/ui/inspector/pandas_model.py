@@ -147,6 +147,8 @@ class PandasModel(QAbstractTableModel):
     headingsChanged = Signal()
     #: the rows wait for a sort, or are in their order — see `is_sorting`
     sortingChanged = Signal()
+    #: the Show Table's `style` the table is shown under, None for none
+    style_payload = None
 
     def __init__(self, df: pd.DataFrame, parent=None, rules=None,
                  hidden=None, shown=None, grand=None,
@@ -257,25 +259,30 @@ class PandasModel(QAbstractTableModel):
         if keep == names:
             self._visible = None            # nothing projected: the fast path
         else:
-            # back to positions, because a frame is allowed two columns of
-            # the same name and both of them still belong in the view. Each
-            # mention takes the next position holding that name, so a `hide`
-            # that kept both keeps both — and a `show` that named it once
-            # (the list is de-duplicated) gets the first, which is the only
-            # answer a name can give when two columns answer to it.
-            where: dict = {}
-            for i, name in enumerate(names):
-                where.setdefault(name, []).append(i)
-            taken: dict = {}
-            visible = []
-            for c in keep:
-                slots = where.get(c, ())
-                if not slots:
-                    continue
-                n = taken.get(c, 0)
-                visible.append(slots[min(n, len(slots) - 1)])
-                taken[c] = n + 1
-            self._visible = visible
+            self._visible = self._where(keep)
+
+    def _where(self, keep) -> list:
+        """The positions in the frame of the columns named in `keep`.
+
+        Positions, because a frame is allowed two columns of the same name
+        and both of them still belong in the view. Each mention takes the
+        next position holding that name, so a `hide` that kept both keeps
+        both — and a `show` that named it once (the list is de-duplicated)
+        gets the first, which is the only answer a name can give when two
+        columns answer to it."""
+        where: dict = {}
+        for i, name in enumerate(self._df.columns):
+            where.setdefault(str(name), []).append(i)
+        taken: dict = {}
+        found = []
+        for c in keep:
+            slots = where.get(c, ())
+            if not slots:
+                continue
+            n = taken.get(c, 0)
+            found.append(slots[min(n, len(slots) - 1)])
+            taken[c] = n + 1
+        return found
 
     def _src(self, col: int) -> int:
         """A visible column index -> its position in the underlying frame;
@@ -884,6 +891,94 @@ class PandasModel(QAbstractTableModel):
         if self._visible is None:
             return self._df
         return self._df.iloc[:, self._visible]
+
+    # ------------------------------------------------- copying (table_copy)
+
+    def cells_to_copy(self, columns, rows=None, labels: bool = False):
+        """The table as it is on show, for a copy: these of its columns, and
+        these of its rows, as numbers from the top, or all of them for None.
+        A total or group row says what it is and leaves out its arrow and its
+        count. `labels` puts the row labels in front, where they are any."""
+        from ..table_copy import Cells, Column
+        df, layout = self._df, self._layout
+        entries = None if layout is None else layout.entries
+        if rows is not None:
+            entries = rows if entries is None else entries[rows]
+        own = self._row_labels() if labels else []
+        return Cells(
+            own + [Column(self.column_name(col),
+                          None if src < 0 else df.iloc[:, src],
+                          added=self._added_to(col))
+                   for col in columns for src in (self._src(col),)],
+            height=len(df) if entries is None else len(entries),
+            rows=entries, specials=[] if layout is None else layout.specials,
+            labels=len(own), source=(df, layout))
+
+    def table_to_copy(self, labels: bool = False):
+        """The table's own rows for a copy, in the order it has them, folded
+        away or not, and with the columns under a folded heading. Those it is
+        grouped by are filled in, and come first where they are not among the
+        others; total and group rows are the table's and not among them."""
+        from flograph.core import table_bands
+        from flograph.core.table_totals import build_layout, column_of
+
+        from ..table_copy import Cells, Column
+        df, entries = self._df, None
+        if self.is_grouped():
+            with self._in_order():
+                entries = build_layout(
+                    df, self._plan, expand_all=True).data_positions()
+        own = self._row_labels() if labels else []
+        shown = self._visible
+        if self._tree:
+            # the columns there are with every heading open: a folded one
+            # shows a summary, or nothing, where its own columns would be
+            folded = {path for path, heading in self._tree.headings.items()
+                      if heading.start_folded}
+            shown = self._where(table_bands.arrange(
+                self._tree, self._band_base, folded).names)
+        data = [Column(str(df.columns[i]), df.iloc[:, i]) for i in
+                (range(len(df.columns)) if shown is None else shown)]
+        names = {column.heading for column in data}
+        by = [Column(name, column_of(df, name))
+              for name in self._plan.group_by
+              if self._lead and name not in names]
+        return Cells(
+            own + by + data,
+            height=len(df), rows=entries, labels=len(own),
+            source=(df, self._layout))
+
+    def _added_to(self, col: int):
+        """What a total or group row says in a visible column, by row."""
+        if col < self._lead:
+            return lambda special: special.label
+        from flograph.core.table_totals import label_column
+        names = self._visible_names()
+        name = names[col - self._lead]
+        first = not self._lead and name == label_column(self._plan, names)
+        return lambda special: special.values.get(
+            name, special.label if first and special.kind == "total" else None)
+
+    def _row_labels(self) -> list:
+        """The row labels as columns, unless they are only row numbers.
+
+        Whole numbers without a name mostly are: a filter leaves gaps in
+        them. A Show Table shows them only when it is told to, for labels
+        that mean something, such as years, so there they are taken along
+        unless they are just the numbers from 0."""
+        from ..table_copy import Column
+        index = self._df.index
+        if index.nlevels == 1 and index.name is None \
+                and pd.api.types.is_integer_dtype(index.dtype) and (
+                    self.style_payload is None
+                    or not len(index) or index.is_unique
+                    and index.min() == 0 and index.max() == len(index) - 1):
+            return []
+        return [Column("" if name is None else str(name),
+                       pd.Series(index.get_level_values(level)),
+                       added=(lambda s: s.label if s.kind == "total" else None)
+                       if not level else lambda special: None)
+                for level, name in enumerate(index.names)]
 
     # ------------------------------------------------------------- sorting
 

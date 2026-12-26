@@ -68,6 +68,10 @@ class AppState:
     #: Whether a node runs only when asked. The frame it sits in may say so
     #: for it, and what a frame holds is the canvas's to know.
     held: Optional[Callable[[str], bool]] = None
+    #: The engine's run flags (`engine.scheduler.RunFlags`), and whether a
+    #: node has a result: what a run goes by when it leaves a node out.
+    run_flags: Optional[Callable] = None
+    has_result: Optional[Callable[[str], bool]] = None
 
 
 _providers: "weakref.WeakKeyDictionary" = weakref.WeakKeyDictionary()

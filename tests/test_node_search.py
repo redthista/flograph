@@ -122,6 +122,7 @@ class TestSearchBar:
         far = add(graph, registry, "Faraway", pos=(4000.0, 3000.0))
         bar.open_bar()
         bar._edit.setText("faraway")
+        bar.follow_now()
 
         item = scene.node_items[far.id]
         assert item.isSelected()
@@ -160,6 +161,7 @@ class TestSearchBar:
 
         bar.open_bar()
         bar._edit.setText("faraway")
+        bar.follow_now()
         assert view.zoom == pytest.approx(REVEAL_ZOOM, abs=0.01)
 
     def test_a_jump_from_close_in_leaves_the_zoom_alone(self, env, bar,
@@ -169,6 +171,7 @@ class TestSearchBar:
         view.set_zoom(1.8)
         bar.open_bar()
         bar._edit.setText("faraway")
+        bar.follow_now()
         assert view.zoom == pytest.approx(1.8, abs=0.01)
 
     def test_enter_keeps_the_node_and_closes(self, env, bar, registry):
@@ -190,6 +193,8 @@ class TestSearchBar:
 
         bar.open_bar()
         bar._edit.setText("faraway")
+        bar.follow_now()
+        assert view.zoom > 0.3      # setup: it went there
         bar.cancel()
 
         assert not bar.isVisible()
@@ -202,6 +207,7 @@ class TestSearchBar:
         add(graph, registry, "Alpha")
         bar.open_bar()
         bar._edit.setText("qqqq")
+        bar.finish_reading()
         assert bar.matches() == []
         assert bar.current_node_id() is None
         assert bar._count.text() == "none"
@@ -330,6 +336,7 @@ class TestFindNodeAction:
         bar = window.view.search_bar
         bar._edit.setText("Faraway")
         assert bar.matches() == [far.id]
+        bar.follow_now()
         assert window.page_bar.current_page_id() == canvas_id
         assert window.scene.canvas_id == canvas_id
         assert window.scene.node_items[far.id].isSelected()
@@ -351,6 +358,7 @@ class TestFindNodeAction:
         window.action_find_node.trigger()
         bar = window.view.search_bar
         bar._edit.setText("Faraway")
+        bar.follow_now()
         assert window.scene.canvas_id == canvas_id
         bar.cancel()
         assert window.page_bar.current_page_id() is None

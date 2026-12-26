@@ -270,6 +270,126 @@ class TestSaveOpen:
         assert window.isWindowModified()
 
 
+def _saved(qtbot, window, path) -> None:
+    window._project_path = str(path)
+    assert window._save()
+    qtbot.waitUntil(lambda: window._cache_save_signals is None, timeout=5000)
+
+
+#: What a flow holds that is not handed over from the file to the canvas, and
+#: why. Everything else must be: see test_nothing_a_flow_holds_is_forgotten.
+WORKED_OUT_AGAIN = {
+    "links", "var_links", "report_links", "_edge_index",  # from the steps
+    "frame_holds",                      # by the canvas, each time it saves
+}
+OF_THIS_WINDOW = {
+    "events",
+    "secrets_seen",                     # only ever grows: keeps keys out
+    "dropped_connections", "recovered_canvases",    # told, then done with
+    "proposed_new", "proposed_changed",     # go with the steps they are about
+}
+
+
+class TestDrawings:
+    """Drawings were left out when one flow took the place of another: a
+    flow opened without its own and with the last one's, and the next save
+    wrote that down."""
+
+    def _draw(self, window, text, **more):
+        from flograph.core import Shape
+        shape = Shape(id=f"s-{text}", kind="text", text=text, **more)
+        window.graph.add_shape(shape)
+        return shape.id
+
+    def _drawn(self, window) -> set:
+        assert set(window.scene.shape_items) == set(window.graph.shapes)
+        return {s.text for s in window.graph.shapes.values()}
+
+    def test_they_come_back_with_the_flow(self, qtbot, window, tmp_path):
+        build_small_project(window)
+        self._draw(window, "Read me first")
+        path = tmp_path / "a.flograph"
+        for _ in range(2):
+            _saved(qtbot, window, path)
+            window._new_project()
+            assert self._drawn(window) == set()
+            assert window.open_path(str(path), confirm=False)
+            assert self._drawn(window) == {"Read me first"}
+
+    def test_a_new_flow_starts_without_the_last_ones(self, qtbot, window,
+                                                     tmp_path):
+        build_small_project(window)
+        self._draw(window, "Budget of the team")
+        _saved(qtbot, window, tmp_path / "a.flograph")
+        window._new_project()
+        assert self._drawn(window) == set()
+
+        build_small_project(window)
+        self._draw(window, "Another")
+        _saved(qtbot, window, tmp_path / "b.flograph")
+        assert window.open_path(str(tmp_path / "a.flograph"), confirm=False)
+        assert self._drawn(window) == {"Budget of the team"}
+        assert window.open_path(str(tmp_path / "b.flograph"), confirm=False)
+        assert self._drawn(window) == {"Another"}
+
+    def test_one_inside_a_box_does_not_leave_a_tab_behind(
+            self, qtbot, window, tmp_path):
+        """It stood on the canvas of a box that was gone, which the next
+        flow then showed as a tab of its own named Recovered."""
+        from flograph.core import Frame
+        build_small_project(window)
+        window.graph.add_frame(Frame(id="f1", title="Cleaning",
+                                     rect=(-50, -50, 600, 400)))
+        self._draw(window, "Inside", rect=(20.0, 200.0, 100.0, 60.0))
+        window._frame_to_canvas("f1")
+        assert window.graph.shapes["s-Inside"].canvas
+        _saved(qtbot, window, tmp_path / "a.flograph")
+        window._new_project()
+        build_small_project(window)
+        _saved(qtbot, window, tmp_path / "b.flograph")
+        assert window.open_path(str(tmp_path / "b.flograph"), confirm=False)
+        assert not window.graph.pages
+        assert window.open_path(str(tmp_path / "a.flograph"), confirm=False)
+        assert self._drawn(window) == {"Inside"}
+        assert not window.graph.recovered_canvases
+
+
+def test_nothing_a_flow_holds_is_forgotten(window):
+    """Opening moves a flow across piece by piece, so a new kind of thing is
+    lost until somebody adds it there. This finds out which are moved, and a
+    new one fails here until it is moved or listed above."""
+    from flograph.core import Frame, Graph, Page, Shape
+    loaded = Graph()
+    steps = [loaded.add_node(window.registry.instantiate(
+        "flograph.util.reroute", pos=(x, 0))) for x in (0, 200)]
+    loaded.connect(steps[0].id, "value", steps[1].id, "value")
+    loaded.add_frame(Frame(id="f", title="F", rect=(0, 0, 50, 50)))
+    loaded.add_shape(Shape(id="s"))
+    loaded.add_page(Page(id="p", title="P", group="G"))
+    loaded.set_page_group_colors({"G": "#112233"})
+    loaded.folded_page_groups = {"G"}
+    loaded.canvases_folded = True
+    loaded.canvas_views = {"": (0.5, 10.0, 20.0)}
+    loaded.env_path, loaded.env, loaded.env_keys = "x.env", {"A": "1"}, ["A"]
+    loaded.set_date_order("month" if window.graph.date_order != "month"
+                          else "day")
+    loaded.ai_privacy = {"level": "names"}
+
+    empty, moved = vars(Graph()), set(vars(loaded))
+    moved -= WORKED_OUT_AGAIN | OF_THIS_WINDOW
+    assert not {name for name in moved
+                if getattr(loaded, name) == empty[name]}, "give it a value"
+    wanted = {name: getattr(loaded, name) for name in moved}
+    window._replace_graph(loaded)
+    assert {name: getattr(window.graph, name) for name in moved} == wanted
+
+    window._replace_graph(Graph())
+    empty = vars(Graph())
+    left = {name for name in moved - {"date_order"}
+            if getattr(window.graph, name) != empty[name]}
+    assert not left
+
+
 class TestCacheLoadInProgress:
     """Opening a project restores its cache on a background thread (see
     flograph.engine.cache_worker) so unpickling large blobs doesn't freeze

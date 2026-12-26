@@ -72,7 +72,9 @@ not for storing a secret.
 
 Edits stay in the form until Submit. The amber dot means the visible values
 have not been submitted yet. Reset fills in the field defaults locally; it
-does not replace the last submitted record until Submit.
+does not replace the last submitted record until Submit. Saving the project
+does not keep unsubmitted entries, and flograph asks before it closes or opens
+another project.
 
 **Form from Table** writes a schema from a DataFrame's columns. Wire its
 `fields` output to User Form's `fields` input to derive field names, labels

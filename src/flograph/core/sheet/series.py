@@ -82,9 +82,10 @@ def check(first: str, kind: str, step: str, stop: str,
 
 def series_values(first: str, count: Optional[int], kind: str,
                   step: str = "1", stop: str = "", unit: str = "day",
-                  along: str = "row") -> Union[list[str], str]:
+                  along: str = "row", places=None) -> Union[list[str], str]:
     """The values after `first`: `count` of them (None: as many as it
-    takes to reach `stop`), cut short at `stop`. Or why not."""
+    takes to reach `stop`), cut short at `stop`. Or why not. `places` as
+    `fill_values` takes them."""
     why = check(first, kind, step, stop, unit)
     if why:
         return why
@@ -95,7 +96,7 @@ def series_values(first: str, count: Optional[int], kind: str,
         return "AutoFill needs the cells to fill selected."
     limit = MAX_CELLS if count is None else count
     if kind == "autofill":
-        return fill_values([first], limit, along=along)
+        return fill_values([first], limit, along=along, places=places)
     out: list[str] = []
     if kind == "date":
         start = _as_date(first)

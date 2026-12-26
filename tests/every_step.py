@@ -177,7 +177,9 @@ STEPS = [
         amount=lambda t: t.amount.where(t.id != 4, 21.0))}),
     _step("transform.duplicate_filter", columns="region", goes_by="order"),
     _step("transform.explode_column", column="note", split_on=","),
-    _step("transform.expression", expressions="margin = amount - cost\nbig = amount > 50"),
+    _step("transform.expression", expressions="margin = amount - cost\nbig = amount > 50",
+          more=({"expressions": "w = round(amount, 1)\nbig = if(amount > 50, 1, 0)"},
+                {"expressions": "w = max(amount, 50)\nlabel = left(region, 2) & \"-\" & year(day)"})),
     _step("transform.fill", goes_by="order", all_columns=True),
     _step("transform.filter_rows", column="amount", match="> greater than", value="50",
           needs={("match", "between"): {"value_to": "500"}} | {
@@ -193,6 +195,14 @@ STEPS = [
                 {"values": "amount", "agg": "min"}, {"values": "region", "agg": "count"},
                 {"values": "day", "agg": "min"}, {"by": "day", "values": "amount"},
                 {"by": "qty", "values": "amount"})),
+    _step("transform.group_by", by="region", goes_by="whole", skip=("*",),
+          results="Total = sum of amount\nOrders = rows\nProducts = distinct count of product\n"
+                  "First = min of day\nLast = max of day",
+          more=({"results": "sum of qty\nmean of cost\nmedian of amount\nstd of amount\ncount of note\n"
+                            "first of note\nlast of note"},
+                {"results": "Least = min of amount\nMost = max of amount\nA = min of note\nZ = max of product"},
+                {"by": "region, product"}, {"by": "day"}, {"by": "id", "results": "min of amount\nmax of amount"}),
+          may_differ={"rows in another order": "first and last go by the order of the rows"}),
     _step("transform.index_column", goes_by="order"),
     _step("transform.join", "left", on="region", others={"right": small}, goes_by="whole", skip=("validate",)),
     _step("transform.join", "left", on="qty", others={"right": lambda: plain()[["qty", "cost"]]},

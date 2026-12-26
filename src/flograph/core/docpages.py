@@ -21,6 +21,7 @@ import stat
 from dataclasses import dataclass
 from pathlib import Path
 import tempfile
+from typing import NamedTuple
 
 # `[[Target]]`, `[[Target#anchor]]`, `[[Target|shown label]]`, or a
 # combination. The negative lookbehind leaves the `![[embed]]` form to
@@ -111,15 +112,37 @@ def docs_dir() -> Path:
 
 
 def resolve_wiki_dir(folder: str | None) -> Path:
-    """Which folder a wiki shows. A real directory path is used as given;
-    blank, whitespace or a missing path falls back to the bundled handbook
-    (`docs_dir()`) — so the Markdown Wiki node with no folder set shows
-    flograph's own docs."""
+    """Which folder a wiki shows. Blank means the bundled handbook
+    (`docs_dir()`), so the Markdown Wiki node with no folder set shows
+    flograph's own docs. A folder that was chosen is used as given, also when
+    it isn't there: the reader then says so (`DocsBrowser`), where the
+    handbook in its place would pass for the notes somebody was sent."""
     if folder and folder.strip():
-        candidate = Path(folder.strip())
-        if candidate.is_dir():
-            return candidate
+        return Path(folder.strip())
     return docs_dir()
+
+
+class WikiFolder(NamedTuple):
+    """What a Markdown Wiki step says about where its pages are:
+    `engine.introspect.wiki_folder` works it out."""
+    #: the folder; blank is the bundled handbook
+    path: str = ""
+    #: why there is no folder to look in yet, in words for the reader
+    why: str = ""
+    #: the label of the step that gives the folder, if one does
+    giver: str = ""
+
+
+def folder_state(directory: Path) -> str:
+    """What is in the way of showing the pages in `directory`: "missing",
+    "file" (it is one, and not a folder), "empty", or "" for nothing."""
+    # os.path, because Path.is_dir raises for some drives that can't be reached
+    if os.path.isdir(directory):
+        try:
+            return "" if next(_md_files(directory), None) else "empty"
+        except OSError:
+            return "missing"    # the drive went away in between
+    return "file" if os.path.exists(directory) else "missing"
 
 
 def is_bundled_docs(directory: Path) -> bool:

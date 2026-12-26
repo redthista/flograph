@@ -1318,6 +1318,9 @@ class SlicerToolbar(QWidget):
 
 # ------------------------------------------------------------------- panel
 
+RUN_PROMPT = "Run the graph to load slicer values."
+
+
 class SlicerPanel(QWidget):
     """A Slicer's whole card body: the run-me placeholder, the toolbar and
     whichever layout the node asks for. The only thing a host talks to."""
@@ -1343,7 +1346,7 @@ class SlicerPanel(QWidget):
         column.setSpacing(0)
         self._column = column
 
-        self._placeholder = QLabel("Run the graph to load slicer values.")
+        self._placeholder = QLabel(RUN_PROMPT)
         self._placeholder.setAlignment(Qt.AlignCenter)
         self._placeholder.setWordWrap(True)
         _theme.set_qss(self._placeholder, "color: #6b7280;")
@@ -1388,6 +1391,10 @@ class SlicerPanel(QWidget):
         if self._has_options:
             self.view.rebuild()
             self.view.show()
+
+    def set_prompt(self, text: str) -> None:
+        """What to say until there are values."""
+        self._placeholder.setText(text)
 
     # ---- the host's four calls
 

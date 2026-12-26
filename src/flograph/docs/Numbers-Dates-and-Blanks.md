@@ -126,10 +126,13 @@ same choice is under **Tools ▸ Dates Like 03/04/2026 Are**.
 | --- | --- |
 | Join, AsOf Join, Fuzzy Join, Lookup Chooser | It matches nothing, not even another blank. With several keys, one blank is enough. In Join you can tick **Blank keys match each other**. |
 | Group By, Pivot, a Show Table matrix | Rows without a value form a group of their own. |
+| *count* in Group By | Not counted. For all the rows of a group write `rows` in **Results**. A cell with only spaces or an empty text in it is counted. |
+| A group with only blanks | In Group By its sum is 0. Its average, smallest and largest are blank. |
 | Crosstab | They are left out and the Log says how many. Tick **Keep missing** to give them the last row and column. |
 | Totals and averages | Skipped. An average is over the filled cells. |
 | Card | With nothing to work out, such as the largest of no rows, it shows **No value**. |
 | Filter Rows, Conditional Column, colour rules | A blank passes only the tests for a blank, for *not equal* and for *does not contain*. |
+| Formulas | The same for a comparison: only `isblank(a)`, `a <> 1` and `a != 1` let a blank pass. A `not` turns that round: `not (a > 1)` lets a blank pass, and `a <= 1` doesn't. One older case differs, see **Blanks** under *Functions* below. |
 | Data Quality Gate | It passes every check but `not_null` and `unique`. Two blanks are a repeat. |
 
 ## How values are compared
@@ -192,6 +195,61 @@ A `+` between two of them doesn't stop. It joins `10` and `5` to `105`, and
 the step shows an amber triangle. Where one of the columns looks like codes,
 because its numbers begin with 0 or all have the same number of digits, there
 is no triangle, and only the Log shows what came out.
+
+**Functions** in a formula work out one value for each row. Capitals make no
+difference, except that `LOG` is refused: in Excel that is `log10`.
+Expression's bigger editor offers the functions as you type:
+
+| Write | For |
+| --- | --- |
+| `if(qty >= 100, "big", "small")` | One value where the test is passed, another where it isn't |
+| `and(a > 1, b > 1)`, `or(…)`, `not(…)` | Excel's way to write `a > 1 and b > 1` |
+| `round(price, 2)`, `floor`, `ceil`, `abs`, `sqrt`, `exp` | Numbers |
+| `log10(a)`, `log(a)` | What Excel calls `LOG`, and the natural logarithm |
+| `max(price, 5)`, `min(start, end)` | The larger or smaller in each row. For a whole column, write `price.max()` |
+| `left(code, 3)`, `right(code, 2)`, `mid(code, 2, 3)`, `len(code)` | Part of a text, or how long it is |
+| `upper(name)`, `lower(name)`, `trim(name)` | Capitals, small letters, no spaces too many |
+| `isblank(price)`, `coalesce(price, 0)` | Is it blank? The first value that isn't |
+| `year(day)`, `month(day)`, `day(day)` | Part of a date, as a number |
+
+`=` compares, as `==` does, so `north = region = 'North'` gives true or false.
+`<>` is not equal, and `^` is to the power of.
+
+- **Tests.** What stands in `if`, `and`, `or` and `not` is a test, a column of
+  true and false, or one of 1 and 0, or of -1 and 0. With text, a date or
+  another number there the step stops. Write `paid = "Yes"` and not `paid`, and
+  `a = 1 or a = 4` and not `a = 1 or 4`. A text that reads TRUE isn't true
+  either: write `paid = "TRUE"` and not `paid = TRUE`.
+- **Joining text.** `first & " " & last` joins texts, numbers and dates, and a
+  blank adds nothing. A decimal is written with up to 15 digits, as in Excel.
+  With `+` the answer is blank where one of the texts is. To join two columns
+  of numbers, put a text between them: `a & "" & b`. Put what you join in
+  brackets to compare it: `(house & flat) = "12a"`.
+- **Quotes in a text.** Type the quote twice, as in Excel, or use the other
+  kind of quotes around the text: `'O''Neil'` or `"O'Neil"`.
+- **Blanks.** `max` and `min` skip them. A blank passes only `isblank` and *not
+  equal*. A `not` round another comparison turns that round: `not (price > 10)`
+  is true for a blank price, so write `price <= 10` to leave it out. In a column
+  of true and false, a blank or true is true, a blank and false is false, and a
+  test that is still open doesn't pass. For a blank cell, leave out the last
+  value of `if` or write `None`. In Excel an empty cell equals `""`. Here it
+  doesn't, so write `isblank(region)`. One case is older than that: with none
+  of the functions, `=`, `<>` or `^` in the formula, a blank in a column of
+  whole numbers with gaps doesn't pass `!=` or `not (n > 10)`. Write `<>` for
+  `!=`.
+- **Dates.** A formula doesn't add days to a date. The **Date Arithmetic** step
+  does, and finds how far apart two dates are.
+- **Long numbers.** Beside decimals, a whole number of more than 15 digits can
+  lose the last ones. The step shows an amber triangle then. Write `id & ""` to
+  keep all of them, as text.
+- **Text in some rows and numbers in others**, as in `if(qty > 0, price, "none")`,
+  makes a column of both. Each cell stays what it is, and the Log says so.
+- **Rounding.** `round(2.5, 0)` gives 3, and `round(1.005, 2)` gives 1.01, as in
+  Excel. `price.round(1)` still goes by pandas' rule, where a half goes to the
+  even number.
+
+All of this works in the **Query expression** of Filter Rows as well:
+`left(code, 2) = "UK" and round(price, 0) > 10`.
 
 **Upper and lower case.** Filter Rows and Conditional Column take `North` and
 `north` as the same until you tick **Match case**. Join, Group By, Data

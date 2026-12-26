@@ -27,6 +27,8 @@ from flograph.secrets import mark
 SQL = "flograph.connect.sql_query"
 HTTP = "flograph.connect.http_request"
 PDF = "flograph.io.read_pdf"
+TEXT = "flograph.input.text"
+FORM = "flograph.input.user_form"
 SCRIPT = "flograph.scripting.python_script"
 VARS = "flograph.util.variables"
 TABLE = "flograph.viz.show_table"
@@ -198,7 +200,14 @@ def _flow(registry, own_type):
         "who": ["Jane", "Omar"],
         "note": ["uses FAKEenv21value", "Cookie: sid=FAKEsid22"],
         "password": ["FAKEpw23", "hunter-FAKE"],
-        "link": ["redis://:FAKEpw24@cache/0", None]})}
+        "link": ["redis://:FAKEpw24@cache/0", None],
+        "answer": ["FAKE door 36", "FAKEpw38"]})}
+    # what their cards show as dots, and an error that says it again
+    text = add(TEXT, value="FAKE door 36", mask=True)
+    text.status = NodeStatus.ERROR
+    text.status_message = "no door opens with FAKE door 36"
+    add(FORM, fields="who|text|Who|Ann\nword|password|Word|FAKEpw37",
+        value=json.dumps({"who": "Ann", "word": "FAKEpw38"}))
     page = Page(id="page1", title="Sales, token: FAKEtok25", kind="report",
                 body="# Sales\n\nAPI key: FAKEkey26\n\nAll good.\n",
                 custom_css="/* https://bob:FAKEpw27@cdn.test/a.css */")
@@ -211,8 +220,8 @@ def _flow(registry, own_type):
 
 READS = [
     [("describe_flow", {})],
-    [("get_node", {"node": f"n{i}"}) for i in range(1, 11)],
-    [("get_node_code", {"node": f"n{i}"}) for i in range(1, 11)],
+    [("get_node", {"node": f"n{i}"}) for i in range(1, 13)],
+    [("get_node_code", {"node": f"n{i}"}) for i in range(1, 13)],
     [("get_output", {"node": "n10"}), ("get_rows", {"node": "n10"}),
      ("get_page", {"page": "p1", "css": True}),
      ("find_node_types", {"query": "crm"}),
@@ -257,6 +266,7 @@ def test_no_secret_reaches_the_server(server, stack, theirs, level, provider,
         assert "${env:DATABASE_URL}" in text and "${env:API_TOKEN}" in text
         assert "region = North" in text
         assert f"X-API-Key: {mark('FAKEkey3')}" in text
+        assert f"word|password|Word|{mark('FAKEpw37')}" in text
     # what is kept on this PC as "what was sent" is what was sent
     assert "FAKE" not in json.dumps(chat.outbox)
 
@@ -439,6 +449,62 @@ def test_a_password_setting_cannot_be_masked_over(registry, stack):
     for other in ("<hidden>", mark("FAKEpw1")):
         out = _call(box, "set_params", node="n1", params={"auth_token": other})
         assert "error" in out and node.params["auth_token"] == ""
+
+
+@pytest.mark.parametrize("level", [disc.STRUCTURE, disc.SCHEMA, disc.PROFILE,
+                                   disc.FULL])
+def test_a_text_that_its_card_hides(registry, stack, level):
+    """It is an ordinary word, so a box that shows it goes on doing so."""
+    box, graph, _ = _box(registry, stack, level=level)
+    text = graph.add_node(registry.instantiate(TEXT))
+    text.params.update(value="meadow", mask=True)
+    graph.add_node(registry.instantiate(TEXT)).params["value"] = "meadow"
+    box.begin_turn("x")
+
+    def shown():
+        steps = _call(box, "describe_flow")["nodes"]
+        told = {s["name"]: s["value"]
+                for s in _call(box, "get_node", node="n1")["settings"]}
+        assert steps[0]["settings"].get("value", "") == told["value"]
+        assert (steps[1]["settings"]["value"] == "meadow") == (
+            level >= disc.SCHEMA)
+        return told["value"]
+    assert shown() == mark("meadow")
+    # sent back as it was shown, it stays, and so do the dots
+    out = _call(box, "set_params", node="n1", params={
+        "value": mark("meadow"), "mask": False})
+    assert "only the user" in out["error"] and "meadow" not in str(out)
+    _call(box, "set_params", node="n1", params={
+        "value": mark("meadow"), "caption": "Door"})
+    assert [text.params[name] for name in ("value", "mask", "caption")] == [
+        "meadow", True, "Door"]
+    # a reference says where it is, and an empty box or a new text hides none
+    for value in ("${env:DOOR}", ""):
+        text.params.update(value=value, mask=True)
+        assert shown() == value or level < disc.SCHEMA
+        _call(box, "set_params", node="n1", params={"mask": False})
+        assert text.params["mask"] is False
+    text.params.update(value="meadow", mask=True)
+    _call(box, "set_params", node="n1", params={"mask": False, "value": "hill"})
+    assert (text.params["mask"], text.params["value"]) == (False, "hill")
+
+
+def test_a_form_keeps_the_text_of_its_password_fields(registry, stack):
+    box, graph, _ = _box(registry, stack)
+    fields = "town|text|Town|Leeds\npin|password*|Pin|meadow\nage|int|Age|3"
+    form = graph.add_node(registry.instantiate(FORM))
+    form.params["fields"] = fields
+    box.begin_turn("x")
+    shown = _call(box, "describe_flow")["nodes"][0]["settings"]["fields"]
+    assert shown == fields.replace("meadow", mark("meadow"))
+    _call(box, "set_params", node="n1", params={
+        "fields": shown.replace("Leeds", "York") + "\nok|toggle|OK|"})
+    assert form.params["fields"] == fields.replace("Leeds", "York") \
+        + "\nok|toggle|OK|"
+    # in a field that shows its text it could be read
+    out = _call(box, "set_params", node="n1", params={
+        "fields": shown.replace("pin|password*", "pin|text")})
+    assert "error" in out and "pin|password*|Pin|meadow" in form.params["fields"]
 
 
 def test_a_choice_is_picked_as_it_was_shown(theirs, stack):

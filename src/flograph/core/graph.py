@@ -127,8 +127,13 @@ class Frame:
     # (see core.user_frames). `source` is the library frame's id and
     # `source_fingerprint` the hash of the payload it was stamped from, so a
     # copy that nobody has edited can still be recognised and updated later.
+    # `source_id` is what the file goes by when it is renamed or moved, and
+    # `source_mark` the hash of the copy as it was put in, switches and
+    # colours included. Both are empty in a copy from before they were kept.
     source: str = ""
     source_fingerprint: str = ""
+    source_id: str = ""
+    source_mark: str = ""
 
 
 @dataclass
@@ -378,6 +383,9 @@ class Graph:
         # Filled by `graph_from_dict` only; runtime-only, never serialized,
         # and a save simply does not write the wires that were left off.
         self.dropped_connections: list[str] = []
+        # The canvases that nothing in the file led to, which have been given
+        # a tab (core.boxes). Filled and kept as the line above is.
+        self.recovered_canvases: list[str] = []
         # What the Flo Assistant has proposed and the user has not yet kept
         # or discarded: nodes it added, which don't run until kept
         # (engine.scheduler.RunFlags), and existing nodes it changed. Shown
@@ -1325,14 +1333,16 @@ class Graph:
         self.events.frame_changed.emit(frame)
         return frame
 
-    def set_frame_source(self, frame_id: str, source: str,
-                         fingerprint: str) -> Frame:
+    def set_frame_source(self, frame_id: str, source: str, fingerprint: str,
+                         source_id: str = "", mark: str = "") -> Frame:
         """Stamp where this frame was inserted from — see core.user_frames."""
         frame = self.frames.get(frame_id)
         if frame is None:
             raise GraphError(f"no frame with id {frame_id!r}")
         frame.source = source
         frame.source_fingerprint = fingerprint
+        frame.source_id = source_id
+        frame.source_mark = mark
         self.events.frame_changed.emit(frame)
         return frame
 
@@ -1612,6 +1622,7 @@ class Graph:
                     rect: Optional[tuple[float, float, float, float]] = None,
                     aspect: Any = _KEEP,
                     style: Any = _KEEP,
+                    port: Any = _KEEP,
                     ) -> Tile:
         page = self.page(page_id)
         tile = page.tiles.get(tile_id)
@@ -1623,6 +1634,8 @@ class Graph:
             tile.aspect = None if aspect is None else float(aspect)
         if style is not _KEEP:
             tile.style = style.copy() if style is not None else TileStyle()
+        if port is not _KEEP:
+            tile.port = port
         self.events.tile_changed.emit(page_id, tile)
         return tile
 

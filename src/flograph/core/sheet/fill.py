@@ -27,7 +27,7 @@ from __future__ import annotations
 import math
 import re
 from datetime import date, datetime, timedelta
-from typing import Optional
+from typing import Optional, Sequence
 
 from .formula import translate
 from .schema import is_formula, normalize_date
@@ -101,19 +101,24 @@ def _steps(values: list[float]) -> Optional[float]:
 
 
 def fill_values(seed: list[str], count: int, *, along: str = "row",
-                backwards: bool = False, series: bool = False) -> list[str]:
+                backwards: bool = False, series: bool = False,
+                places: Optional[Sequence[int]] = None) -> list[str]:
     """The `count` cells a fill writes after `seed`.
 
     `along` is "row" when the fill runs down/up a column (formulas shift
-    rows) and "col" when it runs across a row (they shift columns)."""
+    rows) and "col" when it runs across a row (they shift columns). `places`
+    are the rows or columns of the seed and then of the cells written, for a
+    fill that passes over some, so that a formula is shifted by how far it
+    really goes."""
     seed = ["" if s is None else str(s) for s in seed]
     if count <= 0 or not seed:
         return []
     n = len(seed)
     sign = -1 if backwards else 1
 
-    def shift(text: str, distance: int) -> str:
-        d = distance * sign
+    def shift(text: str, start: int, end: int) -> str:
+        d = ((end - start) * sign if places is None
+             else places[end] - places[start])
         return translate(text, d, 0) if along == "row" else translate(
             text, 0, d)
 
@@ -123,7 +128,7 @@ def fill_values(seed: list[str], count: int, *, along: str = "row",
         out = []
         for k in range(count):
             src = k % n
-            out.append(shift(seed[src], n + k - src))
+            out.append(shift(seed[src], src, n + k))
         return out
 
     numbers = [_number(s) for s in seed]

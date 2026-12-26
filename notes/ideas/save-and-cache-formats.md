@@ -2,8 +2,9 @@
 
 Status: report and recommendations, 2026-12-22, against `919cf6e`. All
 benchmark data was generated. Stage 1 was approved the same day, and pyarrow
-for stage 2 on one condition: see the rule below. Stage 1 is built (see "Stage 1
-as built"); "today" everywhere else in this report means before it.
+for stage 2 on one condition: see the rule below. Stages 1 and 2 are built (see
+"Stage 1 as built" and "Stage 2 as built", which is not what is proposed here);
+"today" everywhere else in this report means before them.
 
 **Rule for stage 2 (2026-12-22): pyarrow is a benefit, never a
 requirement.** flograph uses it when it is there and falls back to pickle when
@@ -199,6 +200,44 @@ The same 680-node, 1.11 GB project, before and after:
   it would make older flographs discard the whole cache. They would instead
   re-run only the results they cannot read.
 
+#### Stage 2 as built
+
+Not Arrow tables. A large result (1 MB in memory or more) is still flograph's own
+pickle, but its arrays are handed over apart from it, and everything is packed in
+pieces of 1 MB on up to 8 threads (`engine/blobs.py`). Most of the time was
+going into packing on one thread, not into pickle.
+
+The same tables of 12 columns, before and after:
+
+| | Before | After |
+|---|---|---|
+| Save, 212 MB | 2.7 s | 0.4 s |
+| Load, 212 MB | 0.5 s | 0.2 s |
+| Save, 691 MB | 9.6 s | 1.3 s |
+| Load, 691 MB | 1.9 s | 0.8 s |
+| Extra memory to save 691 MB | 388 MB | 59 MB |
+| Extra memory to load 691 MB, the table included | 1.38 GB | 1.01 GB |
+| File | the same | the same |
+
+- **Every table comes back exactly**, because it is the same pickle: there is no
+  list of types that are safe. `tests/test_blobs.py` holds some seventy awkward
+  shapes, each in every form.
+- **It needs no library.** zstd from pyarrow would save another 0.2 s on the
+  212 MB table, but such a result would not open without pyarrow.
+- **Text is written so that it opens without pyarrow**, in small results as well.
+  That was fault 2 above, and it took in every table, for its headings. A PC with
+  pyarrow gets its text back in pyarrow. Only columns whose own type is Arrow's
+  (`int64[pyarrow]`) still need it.
+- **Nothing is written again because flograph was updated.** A result keeps its
+  old form until its step runs again, so a file from before this has to be run
+  and saved once before its tables open without pyarrow.
+- **An older flograph** opens the small results. The large ones are out of date
+  there and run again.
+- Not measured or judged large: a chart. Only tables, arrays and what holds them
+  have a size worth the name (`cache.estimate_size`).
+- Left out: a preview of a large result without loading it, and saving several
+  results at once.
+
 ### Stage 3: results survive a crash
 
 - Write each large finished result to a local folder in the background during
@@ -281,4 +320,5 @@ text.
    without it.
 3. Crash recovery: stage 1 restores the latest unsaved flow with a fresh undo
    history, as recommended.
-4. Still open: when to start stages 2 and 3.
+4. Stage 2: built 2026-12-25, without Arrow tables: see "Stage 2 as built".
+5. Still open: when to start stage 3.

@@ -7,6 +7,7 @@ timing-dependent and a test that sleeps its way to them is slow and flaky.
 import pytest
 
 from flograph.engine.runstats import NodeRun, RunHistory, RunRecord
+from flograph.engine.scheduler import NothingToRun
 from flograph.ui import mainwindow as mw
 
 
@@ -147,4 +148,39 @@ class TestShowStatus:
         win.show_status("Saved /tmp/x.flograph", 20)
         win.show_status("Running…")
         qtbot.wait(80)
+        assert win.status_message() == "Running…"
+
+
+class TestSomethingSaidDuringARun:
+    """The run line is written every half second, and took away whatever
+    else was said before anybody could read it."""
+
+    def test_it_stands_for_a_few_seconds(self, win):
+        win._run_begin()
+        win.show_status("Copied 600 rows", 60_000)
+        assert status(win, index=2, total=4) == "Copied 600 rows"
+        assert win._run_bar.value() == 25       # the bar goes on
+
+        win._status_stands_until -= mw.MESSAGE_STANDS_S     # they have gone by
+        assert status(win).startswith("Running Read Excel")
+
+    def test_so_does_one_from_just_before_the_run(self, win):
+        """Such as that a table has edits that this run does not use."""
+        win.show_status("Orders has edits not submitted", 8000)
+        win._run_begin()
+        assert win.status_message() == "Orders has edits not submitted"
+
+    def test_no_longer_than_it_was_meant_to(self, win, qtbot):
+        win._run_begin()
+        win.show_status("Copied 600 rows", 20)
+        qtbot.waitUntil(lambda: "Running" in status(win), timeout=5000)
+
+    def test_how_the_last_run_ended_makes_room_at_once(self, win, qtbot):
+        win.engine.nothing_to_run.emit(NothingToRun())
+        assert "nothing to run" in win.status_message()
+        win._run_begin()
+        assert win.status_message() == "Running…"
+        win.engine.run_finished.emit(True)
+        assert win.status_message() == "Run finished"
+        win._run_begin()
         assert win.status_message() == "Running…"

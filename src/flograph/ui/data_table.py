@@ -9,14 +9,7 @@ thing you most want when the destination is a spreadsheet — could not be
 got out at all.
 
 One subclass serves all four places rather than four sets of key handling.
-It puts both flavours on the clipboard at once, so a text editor gets tab-
-separated values and Excel gets a real table.
-
-Values are taken from `Qt.EditRole`, falling back to `Qt.DisplayRole`. That
-distinction is the whole reason a copy is not just a screen scrape: the
-display rounds floats to six significant figures so a column reads cleanly,
-and pasting those into a spreadsheet would silently discard precision from
-every number in the table.
+What a copy holds is worked out in `table_copy`.
 """
 from __future__ import annotations
 
@@ -30,19 +23,18 @@ from PySide6.QtGui import (
     QFont, QFontMetrics, QGuiApplication, QKeySequence, QPainter,
 )
 from PySide6.QtWidgets import (
-    QHeaderView, QLabel, QMenu, QMessageBox, QStyle, QStyleOptionHeader,
+    QHeaderView, QLabel, QMenu, QStyle, QStyleOptionHeader,
     QStyleOptionViewItem, QTableView, QToolTip,
 )
 
 from flograph.core import perf
 from flograph.core.table_picks import Picks, parse_picks
 
-from .spreadsheet.clipboard import block_to_html, block_to_tsv
-
-# Above this, copying the whole table is worth a confirmation: a few million
-# cells is a string of hundreds of megabytes and a noticeable pause, and
-# nobody means to do it by mistake.
-CONFIRM_ROWS = 50_000
+from .edit_commands import DONE
+from .table_copy import (
+    being_copied, copy_cells, joined, say, selected_cells, selected_spans,
+    whole_table,
+)
 
 # Column-fit bounds for the read-only view. A column is sized to the wider of
 # its header and its visible content, then held between these: MIN keeps a
@@ -89,7 +81,7 @@ ROW_PADDING = 5
 #: How long a selection has to sit still before it is committed as a pick.
 #: Long enough that Ctrl+clicking three cells is one re-run, not three.
 PICK_SETTLE_MS = 200
-#: How long the rows may wait for a sort before the table says so.
+#: How long a sort or a big copy may take before the table says so.
 SORT_SAID_AFTER_MS = 200
 
 
@@ -117,105 +109,6 @@ def set_table_text_size(points: float) -> None:
     """Store the size and push it at every table already open."""
     QSettings(_ORG, _APP).setValue(TEXT_SIZE_SETTING, float(points))
     _text_size_notifier.changed.emit()
-
-
-def cell_text(index) -> str:
-    """One cell as it should land on the clipboard."""
-    value = index.data(Qt.EditRole)
-    if value is None:
-        value = index.data(Qt.DisplayRole)
-    return "" if value is None else str(value)
-
-
-def headers_for(model, columns: list[int]) -> list[str]:
-    """The header row a copy carries: the columns' real names.
-
-    A `label` rule renames a header on screen, and the values below it are
-    copied raw — so pairing the presentation header with the real values
-    would produce a block that says one thing and means another.
-    """
-    real = getattr(model, "column_name", None)
-    if real is not None:
-        return [str(real(col)) for col in columns]
-    return [str(model.headerData(col, Qt.Horizontal, Qt.DisplayRole) or "")
-            for col in columns]
-
-
-def selection_block(view: QTableView, with_headers: bool) -> list[list[str]]:
-    """The selected cells as a rectangle of strings.
-
-    A gappy selection is compacted to the rows and columns that were
-    actually selected, so picking rows 1 and 4 copies them next to each
-    other rather than dragging along the rows between. Cells inside that
-    grid which were not selected come out blank. This is what a spreadsheet
-    does, and the alternative — refusing — is an error message about
-    something the user cannot see they did.
-    """
-    indexes = view.selectionModel().selectedIndexes() if view.selectionModel() else []
-    if not indexes:
-        return []
-    rows = sorted({i.row() for i in indexes})
-    columns = sorted({i.column() for i in indexes})
-    model = view.model()
-    picked = {(i.row(), i.column()): cell_text(i) for i in indexes}
-    block = [[picked.get((row, col), "") for col in columns] for row in rows]
-    if with_headers:
-        block.insert(0, headers_for(model, columns))
-    return block
-
-
-def whole_block(view: QTableView, with_headers: bool = True) -> list[list[str]]:
-    """Every row of the model, headers included.
-
-    Goes to the source frame when the model exposes one, because the model
-    itself only knows about the rows it has paged in — copying "the whole
-    table" off a lazily loaded view would otherwise hand back the first
-    five hundred rows and say nothing about it.
-    """
-    model = view.model()
-    if model is None:
-        return []
-    frame = getattr(model, "dataframe", None)
-    if callable(frame):
-        return _frame_block(frame(), with_headers)
-    columns = list(range(model.columnCount()))
-    block = [[cell_text(model.index(row, col)) for col in columns]
-             for row in range(model.rowCount())]
-    if with_headers:
-        block.insert(0, headers_for(model, columns))
-    return block
-
-
-def _frame_block(df, with_headers: bool) -> list[list[str]]:
-    block = [["" if v is None else str(v) for v in row]
-             for row in df.astype(object).where(df.notna(), None).values.tolist()]
-    if with_headers:
-        block.insert(0, [str(c) for c in df.columns])
-    return block
-
-
-def put_on_clipboard(block: list[list[str]]) -> bool:
-    """Both formats at once. False when there was nothing to copy."""
-    if not block:
-        return False
-    from PySide6.QtCore import QMimeData
-
-    data = QMimeData()
-    data.setText(block_to_tsv(block))
-    data.setHtml(block_to_html(block))
-    clipboard = QGuiApplication.clipboard()
-    if clipboard is None:
-        return False
-    clipboard.setMimeData(data)
-    return True
-
-
-def full_row_count(view: QTableView) -> int:
-    model = view.model()
-    if model is None:
-        return 0
-    frame = getattr(model, "dataframe", None)
-    return len(frame()) if callable(frame) else model.rowCount()
 
 
 def tooltip_host(widget, global_pos):
@@ -466,7 +359,7 @@ class DataTableView(QTableView):
 
         # On the view, not its viewport, which scrolls its children along
         from . import theme
-        note = self._sort_note = QLabel("Putting the rows in order…", self)
+        note = self._sort_note = QLabel(self)
         theme.set_qss(note, f"background: {theme.dark_hex('NODE_HEADER')};"
                             f" color: {theme.dark_hex('NODE_TEXT')};"
                             f" border-radius: 9px; padding: 3px 9px;")
@@ -476,7 +369,7 @@ class DataTableView(QTableView):
         self._sort_note_timer = QTimer(self)
         self._sort_note_timer.setSingleShot(True)
         self._sort_note_timer.setInterval(SORT_SAID_AFTER_MS)
-        self._sort_note_timer.timeout.connect(self._say_it_sorts)
+        self._sort_note_timer.timeout.connect(self._show_note)
 
         # Click to filter. Off until a Show Table's card turns it on, so the
         # inspector's and every other data table keep a plain selection.
@@ -484,6 +377,7 @@ class DataTableView(QTableView):
         self._pick_by = "cell"             # or "row": a click takes the row
         self._picks_text = ""
         self._applying_picks = False       # our own select(), not a click
+        self._all_selected = False         # Select All is on show, not the pick
         self._header_pressed = False       # a plain header click: a sort
         self._last_gesture = "cell"        # what select one keeps
         self._pick_timer = QTimer(self)
@@ -496,6 +390,7 @@ class DataTableView(QTableView):
         # The font the theme gave this view, kept so that going back to
         # "Default" in Settings restores it rather than a guess at it.
         self._theme_font = QFont(self.font())
+        self._whole_columns: list = []     # selected as the model was reset
         self._wraps = False                # set from the model in setModel
         # Rows sized to what is in them (a `wrap`, a mark on a line of its
         # own, a tall spark) — and which of them have been measured. Only
@@ -579,19 +474,33 @@ class DataTableView(QTableView):
 
     def _sorting_changed(self) -> None:
         """The rows of a big table wait for their order, or have it now."""
-        is_sorting = getattr(self.model(), "is_sorting", None)
-        if is_sorting is not None and is_sorting():
-            if self._sort_note.isHidden() \
-                    and not self._sort_note_timer.isActive():
-                self._sort_note_timer.start()
-            return
-        self._sort_note_timer.stop()
-        self._sort_note.hide()
-        if self._fit_once_sorted:
+        self.say_what_goes_on()
+        if self._fit_once_sorted and not self._is_sorting():
             self._fit_once_sorted = False
             self.fit_columns_to_data()
 
-    def _say_it_sorts(self) -> None:
+    def _is_sorting(self) -> bool:
+        return getattr(self.model(), "is_sorting", bool)()
+
+    def _what_goes_on(self) -> str:
+        if self._is_sorting():
+            return "Putting the rows in order…"
+        copy = being_copied(self)
+        return "" if copy is None else copy.note
+
+    def say_what_goes_on(self) -> None:
+        """What the table is at work on elsewhere, in a note over its rows
+        once that has taken a moment."""
+        if not self._what_goes_on():
+            self._sort_note_timer.stop()
+            self._sort_note.hide()
+        elif not self._sort_note.isHidden():
+            self._show_note()
+        elif not self._sort_note_timer.isActive():
+            self._sort_note_timer.start()
+
+    def _show_note(self) -> None:
+        self._sort_note.setText(self._what_goes_on())
         self._sort_note.show()
         self._sort_note.raise_()
         self._place_sort_note()
@@ -626,8 +535,10 @@ class DataTableView(QTableView):
             # rows in that the pick has not highlighted yet
             self.selectionModel().selectionChanged.connect(
                 self._selection_changed)
-            model.modelReset.connect(self._show_picks)
-            model.rowsInserted.connect(self._show_picks)
+            model.modelAboutToBeReset.connect(self._note_whole_columns)
+            model.modelReset.connect(self._select_again)
+            model.rowsInserted.connect(self._show_picks_or_all)
+            model.rowsInserted.connect(self._keep_columns_whole)
             model.modelReset.connect(self._remeasure_rows)
             model.layoutChanged.connect(self._remeasure_rows)
             model.rowsInserted.connect(
@@ -637,7 +548,7 @@ class DataTableView(QTableView):
             model.columnsInserted.connect(
                 lambda _p, first, last: self.fit_columns_to_data(
                     range(first, last + 1)))
-            self._show_picks()
+            self._show_picks_or_all()
         sorting = getattr(model, "sortingChanged", None)
         if sorting is not None:
             sorting.connect(self._sorting_changed)
@@ -885,6 +796,18 @@ class DataTableView(QTableView):
         metrics = QFontMetrics(option.font)
         return text if metrics.horizontalAdvance(text) > area.width() else ""
 
+    def event(self, event) -> bool:
+        # Esc clears a pick. In a run it is the window's Stop as well, which
+        # would get it first.
+        if (event.type() == QEvent.ShortcutOverride
+                and event.key() == Qt.Key_Escape and self._can_clear_picks()):
+            event.accept()
+            return True
+        return super().event(event)
+
+    def _can_clear_picks(self) -> bool:
+        return self._pick_mode != "nothing" and bool(self._picks_text)
+
     def keyPressEvent(self, event) -> None:
         """Ctrl+C here rather than through a QShortcut.
 
@@ -894,6 +817,9 @@ class DataTableView(QTableView):
         against — so the shortcut silently never fires on exactly the table
         people reach for first. Key events do arrive, because the canvas
         view forwards them once a proxy widget has focus.
+
+        In the main window its own Edit commands take these keys first, and
+        hand them back through `edit_command`.
         """
         if event.matches(QKeySequence.Copy):
             self.copy_selection()
@@ -903,8 +829,7 @@ class DataTableView(QTableView):
             self.selectAll()
             event.accept()
             return
-        if (event.key() == Qt.Key_Escape and self._pick_mode != "nothing"
-                and self._picks_text):
+        if event.key() == Qt.Key_Escape and self._can_clear_picks():
             self.clear_picks()
             event.accept()
             return
@@ -978,6 +903,7 @@ class DataTableView(QTableView):
         cell holding a picked value — not just the one clicked, so the card
         shows what the filter will keep. Guarded, so it is not taken for a
         click."""
+        self._all_selected = False
         model = self.model()
         selection_model = self.selectionModel()
         if (self._pick_mode == "nothing" or model is None
@@ -1025,10 +951,35 @@ class DataTableView(QTableView):
         finally:
             self._applying_picks = False
 
+    def shows_picks(self) -> bool:
+        """Is what is selected there because a click to filter matched it?"""
+        return self._pick_mode != "nothing" and not self._all_selected
+
+    def selectAll(self) -> None:
+        """All of the table, on the way to a copy. A click to filter goes on
+        letting through what it did: its pick is on show again at the next
+        click, which adds to it or takes from it."""
+        if self._pick_timer.isActive():
+            self._commit_picks(force=True)      # a click just before it
+        self._all_selected = self._pick_mode != "nothing"
+        self._applying_picks = True
+        try:
+            super().selectAll()
+        finally:
+            self._applying_picks = False
+
+    def _show_picks_or_all(self, *_) -> None:
+        """Other rows are in the table: they are not selected yet."""
+        if self._all_selected:
+            self.selectAll()
+        else:
+            self._show_picks()
+
     def _selection_changed(self, *_) -> None:
         if (self._applying_picks or self._header_pressed
                 or self._pick_mode == "nothing"):
             return
+        self._all_selected = False
         self._pick_timer.start()
 
     def _commit_picks(self, force: bool = False) -> None:
@@ -1045,9 +996,12 @@ class DataTableView(QTableView):
 
     def _settle_pending(self) -> None:
         """A click is about to act on the pick: commit the one still waiting
-        on its timer first, or the click would act on the pick before it."""
+        on its timer first, or the click would act on the pick before it. The
+        pick, and not on all of the table that a Select All shows."""
         if self._pick_timer.isActive():
             self._commit_picks(force=True)
+        elif self._all_selected:
+            self._show_picks()
 
     def _picks_from_selection(self) -> Picks:
         """Read the selection as a pick. Columns only ever come from a
@@ -1065,8 +1019,8 @@ class DataTableView(QTableView):
         if self._pick_by == "row":
             picked = sorted({i.row() for i in selection_model.selectedIndexes()
                              if data_row(i.row())})
-            if len(picked) == rows:
-                return Picks()             # every row: Select All
+            if len(picked) == sum(map(data_row, range(rows))):
+                return Picks()             # every row
             return Picks(rows=[model.row_label(r) for r in picked])
         names = [model.column_name(c) for c in range(cols)]
         first_of: dict[str, int] = {}
@@ -1083,10 +1037,9 @@ class DataTableView(QTableView):
         columns = [names[c] for c in sorted(picked_cols)]
         full = sorted(r for r, cs in by_row.items()
                       if free > 1 and len(cs) >= free)
-        if full and len(full) == rows:
-            # Every row: Select All, or a Ctrl+A on the way to a copy. All
-            # of it filters nothing, and a pick of every label would be a
-            # very long way of saying so.
+        if full and len(full) == sum(map(data_row, range(rows))):
+            # Every row, which filters nothing, and a pick of every label
+            # would be a very long way of saying so.
             return Picks(columns=columns)
         full_set = set(full)
         per_column: dict[int, list] = {}
@@ -1278,40 +1231,88 @@ class DataTableView(QTableView):
 
     # ------------------------------------------------------------- copying
 
-    def _selection_spans_whole_columns(self) -> bool:
-        model = self.selectionModel()
-        if model is None or self.model() is None:
+    def edit_command(self, what: str) -> bool:
+        """Take one of the main window's Edit commands, and say whether it
+        was for this table: Undo, say, is for the flow."""
+        if what == "copy":
+            self.copy_selection()
+        elif what == "selectAll":
+            self.selectAll()
+        elif what == "cut":
+            say(self, "Nothing cut: this table shows a result. "
+                      "Ctrl+C copies the cells.")
+        elif what in ("paste", "duplicate", "rename"):
+            # the last two are for steps, and the one selected may be
+            # another than this table's, and out of sight
+            say(self, f"Nothing {DONE[what]}: this table shows a result.")
+        else:
             return False
-        rows = {i.row() for i in model.selectedIndexes()}
-        return len(rows) >= self.model().rowCount() > 0
+        return True
 
     def copy_selection(self) -> bool:
         """Ctrl+C: the selection, or the whole table when there is none."""
         model = self.selectionModel()
         if model is None or not model.hasSelection():
             return self.copy_all()
-        return put_on_clipboard(
-            selection_block(self, self._selection_spans_whole_columns()))
+        return copy_cells(self, selected_cells(self))
 
     def copy_selection_with_headers(self) -> bool:
         model = self.selectionModel()
         if model is None or not model.hasSelection():
             return self.copy_all()
-        return put_on_clipboard(selection_block(self, True))
+        return copy_cells(self, selected_cells(self, with_headings=True))
 
     def copy_all(self) -> bool:
-        rows = full_row_count(self)
-        if rows > CONFIRM_ROWS and not self._confirm_large(rows):
-            return False
-        return put_on_clipboard(whole_block(self, True))
+        """The table's own rows, those not loaded yet and those in folded
+        groups included."""
+        plan = getattr(self.model(), "plan", lambda: None)()
+        added = ("" if plan is None or not plan.per_column
+                 else "Subtotals and totals are" if plan.grouped
+                 else "The total is" if plan.has_total else "")
+        return copy_cells(self, whole_table(self), after=added and (
+            f" {added} left out: to have them, select all rows and copy."))
 
-    def _confirm_large(self, rows: int) -> bool:
-        answer = QMessageBox.question(
-            self, "Copy whole table",
-            f"This table has {rows:,} rows. Copying all of it may take a "
-            f"moment and use a lot of memory.\n\nCopy anyway?",
-            QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
-        return answer == QMessageBox.Yes
+    def _keep_columns_whole(self, _parent, first: int, last: int) -> None:
+        """A column selected from top to bottom stays so as the table loads
+        more rows, or Ctrl+A and a look at the end of the table would leave
+        some of it out of a copy."""
+        count = self.model().rowCount()
+        before = count - (last - first + 1)
+        if self._pick_mode != "nothing" or before < 2 \
+                or not self.selectionModel().hasSelection():
+            return
+        self._select_whole(
+            col for col, rows in selected_spans(self).items()
+            if joined([*rows, (first, last)]) == ((0, count - 1),))
+
+    def _select_whole(self, columns) -> None:
+        """Select these columns from top to bottom as well."""
+        model = self.model()
+        for left, right in joined((col, col) for col in columns):
+            self.selectionModel().select(
+                QItemSelection(model.index(0, left),
+                               model.index(model.rowCount() - 1, right)),
+                QItemSelectionModel.Select)
+
+    def _heading(self, col: int) -> str:
+        return str(self.model().headerData(col, Qt.Horizontal))
+
+    def _note_whole_columns(self) -> None:
+        """The model is about to be reset, by a sort for one, and nothing will
+        be selected then. A click on a heading selects its column and sorts by
+        it, so what is copied after that has to be the column still."""
+        spans = selected_spans(self)
+        if spans and self._pick_mode == "nothing" and set(spans.values()) == {
+                ((0, self.model().rowCount() - 1),)}:
+            self._whole_columns = [(col, self._heading(col)) for col in spans]
+
+    def _select_again(self) -> None:
+        self._show_picks_or_all()
+        columns, self._whole_columns = self._whole_columns, []
+        if columns and self.model().rowCount():
+            count = self.model().columnCount()
+            self._select_whole(col for col, name in columns if col < count
+                               and self._heading(col) == name)
 
     # ---------------------------------------------------------------- menu
 

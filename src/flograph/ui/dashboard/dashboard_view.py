@@ -28,7 +28,7 @@ import uuid
 from typing import Optional
 
 import shiboken6 as shiboken
-from PySide6.QtCore import QPointF, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QPointF, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QKeyEvent, QPalette
 from PySide6.QtWidgets import (QHBoxLayout, QLabel, QMenu, QToolButton,
                                QVBoxLayout, QWidget)
@@ -36,6 +36,7 @@ from PySide6.QtWidgets import (QHBoxLayout, QLabel, QMenu, QToolButton,
 from .. import theme
 from ..canvas.base_view import ZoomPanGraphicsView
 from ..canvas.stacking import add_layer_menu, layer_action_for
+from ..table_copy import COPY_TABLE_TIP
 from .dashboard_scene import DashboardScene
 from .tile_item import TileItem
 from .tile_shape import add_shape_menu, apply_choice
@@ -450,6 +451,16 @@ class DashboardView(ZoomPanGraphicsView):
             return
         super().mousePressEvent(event)
 
+    def event(self, event) -> bool:
+        # Esc gives the page back. In a run it is the window's Stop as well,
+        # which would get it first.
+        if (event.type() == QEvent.ShortcutOverride
+                and event.key() == Qt.Key_Escape
+                and self._fs_tile is not None):
+            event.accept()
+            return True
+        return super().event(event)
+
     def keyPressEvent(self, event: QKeyEvent) -> None:
         key = event.key()
         if self._fs_tile is not None:
@@ -524,7 +535,7 @@ class DashboardView(ZoomPanGraphicsView):
             return
         if self._view_mode:
             # A locked page has no layout to act on, so the only menu is
-            # Copy Image over a picture — the one thing someone looking at
+            # Copy Image or Copy Table — the one thing someone looking at
             # a finished dashboard may want to take away. Accepting either
             # way is the point: passed up, the event walks the parent chain
             # to the main window, which answers a bare right-click with its
@@ -532,11 +543,17 @@ class DashboardView(ZoomPanGraphicsView):
             # underneath" appearing over a finished dashboard.
             item = self._tile_at(event.pos())
             picture = item.copyable_picture() if item is not None else None
-            if picture is not None and self._fs_tile is None:
+            table = item.copyable_table() if item is not None else None
+            offer = ("Copy Image" if picture is not None
+                     else "Copy Table" if table is not None else "")
+            if offer and self._fs_tile is None:
                 menu = QMenu(self)
-                copy_image = menu.addAction("Copy Image")
-                if menu.exec(event.globalPos()) is copy_image:
-                    self._copy_picture(picture)
+                copy = menu.addAction(offer)
+                if menu.exec(event.globalPos()) is copy:
+                    if table is not None:
+                        table.copy_all()
+                    else:
+                        self._copy_picture(picture)
             event.accept()
             return
         item = self._tile_at(event.pos())
@@ -565,7 +582,10 @@ class DashboardView(ZoomPanGraphicsView):
             browser_action = menu.addAction("Open in Browser")
         menu.addSeparator()
         picture = item.copyable_picture()
-        copy_image_action = copy_base64_action = None
+        copy_image_action = copy_base64_action = copy_table_action = None
+        if item.copyable_table() is not None:
+            copy_table_action = menu.addAction("Copy Table")
+            copy_table_action.setToolTip(COPY_TABLE_TIP)
         if picture is not None:
             copy_image_action = menu.addAction("Copy Image")
             copy_image_action.setToolTip(
@@ -584,6 +604,8 @@ class DashboardView(ZoomPanGraphicsView):
         elif copy_base64_action is not None and chosen is copy_base64_action:
             from ..image_paste import copy_base64
             copy_base64(*picture)
+        elif copy_table_action is not None and chosen is copy_table_action:
+            item.copyable_table().copy_all()
         elif chosen is copy_action:
             self._copy_tiles(item)
         elif chosen is paste_action:

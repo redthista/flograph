@@ -14,6 +14,7 @@ from .node import NodeInstance, NodeSpec
 from .script import NodeScriptError, parse_spec
 
 if TYPE_CHECKING:
+    from .find_node import Finder, Match
     from .packs import Pack
 
 
@@ -23,6 +24,7 @@ class NodeRegistry:
         self.packs: dict = {}
         self.disabled_packs: set[str] = set()
         self._specs: dict[str, NodeSpec] = {}
+        self._finder: "Optional[Finder]" = None
 
     def register(self, spec: NodeSpec) -> None:
         self._specs[spec.type_id] = spec
@@ -159,21 +161,17 @@ class NodeRegistry:
         disabled = set(packs_mod.load_config(user_dir)["disabled"])
         return errors + self.reload_packs(found, disabled)
 
+    def find(self, query: str) -> "list[Match]":
+        """The node types for what somebody typed, best first, and how each
+        was found: by its name, or by what people call it (core.find_node)."""
+        if self._finder is None:
+            from .find_node import Finder
+            self._finder = Finder()
+        return self._finder.find(self.all(), query)
+
     def search(self, query: str) -> list[NodeSpec]:
-        """Fuzzy search over labels (and, weaker, categories) for the palette."""
-        specs = self.all()
-        if not query.strip():
-            return specs
-        scored = []
-        for spec in specs:
-            score = max(
-                fuzzy_score(query, spec.label),
-                fuzzy_score(query, spec.category) * 0.5,
-            )
-            if score > 0:
-                scored.append((score, spec))
-        scored.sort(key=lambda pair: (-pair[0], pair[1].label))
-        return [spec for _, spec in scored]
+        """`find`, for a caller that only wants the node types."""
+        return [match.spec for match in self.find(query)]
 
 
 def fuzzy_score(query: str, text: str) -> float:

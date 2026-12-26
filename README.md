@@ -178,8 +178,10 @@ inflated until something asks for it, and the archive is written to a sibling
 file intact. A save copies results that haven't changed since the last one
 straight across, so it costs what changed, not what the project holds. Unsaved
 changes are kept in a recovery copy and offered after a crash, and a damaged
-file still gives up its graph when that part is readable. Cache blobs are zlib-compressed (a setting turns that off), and
-the reader sniffs each blob rather than trusting the manifest, so bundles from
+file still gives up its graph when that part is readable. Cache blobs are
+zlib-compressed (a setting turns that off), large ones in pieces on several
+threads, and text is written so that it reads back with or without pyarrow.
+The reader sniffs each blob rather than trusting the manifest, so bundles from
 every era keep loading. A stale or corrupt entry just leaves that node dirty;
 it can never block a load. Saving shows its progress on the status line while
 the cache writes in the background, and both the monitor and the save dialog
@@ -203,6 +205,7 @@ JSON, no cached results, small and diffable — made to be committed to git.
 | Comment frame | `Ctrl+G` around the selection |
 | Move a frame | drag its **title bar** — its contents come with it |
 | Run all / selected / cancel | `F5` / `F6` / `Esc` |
+| Go to the next step that stopped | `F8` |
 | Run to this node | right-click a node |
 | Pan / zoom | middle-drag or `Space`+drag / wheel |
 | Frame view | `F` |
@@ -342,10 +345,13 @@ a chart tile can't do.
 
 ## Node library
 
-The library dock shows every node type in its category. Right-click any
-node to **Add to Favorites** (or `Ctrl+Shift+F` on a selected row) and it
-is pinned in a **★ Favorites** section at the top; the same star puts
-favorites first in the `Tab` search popup. The star button next to the
+The library dock shows every node type in its category. Its search, and the
+`Tab` search popup, know nodes by what people call them as well as by name:
+`vlookup` finds Join, `remove duplicates` finds Duplicate Row Filter.
+Right-click any node to **Add to Favorites** (or `Ctrl+Shift+F` on a selected
+row) and it is pinned in a **★ Favorites** section at the top; the same star
+puts favorites first in the `Tab` search popup, and among equally good
+matches once you type. The star button next to the
 search box narrows the whole tree to favorites only. Favorites persist
 per-machine in settings.
 
@@ -378,7 +384,8 @@ copy/paste, and an optional linked input that keeps its contents when you
 disconnect.
 
 **Transform** — Select Columns, Filter Rows, Apply Filters, Sort, Join, Group By,
-AsOf Join (match on the nearest timestamp), Expression, Concatenate,
+AsOf Join (match on the nearest timestamp), Expression (new columns by formula:
+sums, `if`, `round`, joining text), Concatenate,
 Missing Values, Duplicate Row Filter, Rename
 Columns, Pivot, Unpivot, Row Sampling, Convert Types, String Manipulation,
 Statistics, Data Profile, Numeric Binning (fixed-width, quantile or

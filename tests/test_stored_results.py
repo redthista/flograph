@@ -3,15 +3,19 @@ is busy or damaged (stage 1 of notes/ideas/save-and-cache-formats.md):
 unchanged results are copied rather than pickled again, a changed one never
 is, a reader does not cost a save, one bad result does not cost the rest, and
 a bundle that lost its end still gives its graph back."""
+import errno
+import json
 import threading
 import time
 import zipfile
 
+import numpy as np
 import pandas as pd
 import pytest
 
 from flograph.core import Graph, NodeRegistry, container, serialization
 from flograph.core.managed_folder import FILES_PARAM, ManagedFolder
+from flograph.engine import blobs
 from flograph.engine import cache_persistence as cp
 from flograph.engine.cache import OutputCache
 from flograph.engine.runstats import RunHistory
@@ -28,9 +32,9 @@ def registry():
 def pickled(monkeypatch):
     """How many results get pickled, as a list that grows by one each."""
     seen = []
-    real = cp._dump
-    monkeypatch.setattr(cp, "_dump",
-                        lambda obj, fh: (seen.append(1), real(obj, fh))[1])
+    real = cp._store
+    monkeypatch.setattr(cp, "_store",
+                        lambda *args: (seen.append(1), real(*args))[1])
     return seen
 
 
@@ -168,7 +172,6 @@ class TestUnchangedResults:
 
 
 def _strip_stamps(path):
-    import json
     with zipfile.ZipFile(path) as zin:
         members = [(info, zin.read(info.filename)) for info in zin.infolist()]
     with zipfile.ZipFile(path, "w") as zout:
@@ -210,6 +213,45 @@ class TestDamagedResult:
         assert skipped == [ids[1]]
         assert set(_values(path, registry)) == {ids[0], ids[2]}
 
+    def test_so_does_one_damaged_where_it_begins(self, tmp_path, registry):
+        """A bad sector read as zeros. It stopped every save, Save As too."""
+        graph, cache, ids = _flow(registry)
+        path = tmp_path / "p.flograph"
+        _save(graph, cache, path)
+        data = bytearray(path.read_bytes())
+        with zipfile.ZipFile(path) as archive:
+            at = archive.getinfo(container.blob_member(ids[1])).header_offset
+        data[at:at + 60] = bytes(60)
+        path.write_bytes(data)
+        graph, cache, _ = _open(path, registry)
+
+        for place in (tmp_path / "elsewhere.flograph", path):
+            skipped = []
+            plan = cp.plan_project_save(graph, cache)
+            assert cp.write_project(place, plan, skipped=skipped) == 2
+            assert skipped == [ids[1]]
+            assert set(_values(place, registry)) == {ids[0], ids[2]}
+
+    def test_one_that_can_still_be_read_is_kept(self, tmp_path, registry):
+        """A letter of its name is wrong in front of it, and Python's zip
+        reader will not have it. The window shows it, so a save keeps it."""
+        graph, cache, ids = _flow(registry)
+        path = tmp_path / "p.flograph"
+        _save(graph, cache, path)
+        before = _values(path, registry)
+        data = bytearray(path.read_bytes())
+        data[data.index(container.blob_member(ids[1]).encode()) + 3] ^= 1
+        path.write_bytes(data)
+        assert _values(path, registry) == before
+        graph, cache, _ = _open(path, registry)
+
+        skipped = []
+        assert _save(graph, cache, path, skipped=skipped) == 3
+        assert skipped == []
+        assert _values(path, registry) == before
+        with zipfile.ZipFile(path) as archive:
+            assert archive.testzip() is None
+
     def test_reading_it_back_raises_rather_than_returning_rubbish(
             self, tmp_path, registry):
         graph, cache, ids = _flow(registry)
@@ -219,6 +261,162 @@ class TestDamagedResult:
         with pytest.raises(container.DamagedBlob):
             cp.load_blob(path, ids[1])
         assert cp.load_blob(path, ids[0])
+
+
+def _large(first=0):
+    rows = 60_000
+    return pd.DataFrame({
+        "a": range(first, first + rows), "b": np.random.default_rng(0).random(rows),
+        "t": pd.Series([f"Row {i}" for i in range(rows)], dtype="str")})
+
+
+def _put(path, node_id, bytes_there):
+    """Other bytes for one stored result, in a zip with nothing wrong with it."""
+    with zipfile.ZipFile(path) as zin:
+        members = [(info, zin.read(info.filename)) for info in zin.infolist()]
+    with zipfile.ZipFile(path, "w") as zout:
+        for info, data in members:
+            if info.filename == container.blob_member(node_id):
+                data = bytes_there(data)
+            zout.writestr(info, data)
+
+
+def _bytes_of(path, node_id):
+    return container.read_blob(path, node_id)
+
+
+class TestLargeResults:
+    """Packed in pieces (engine.blobs), and in every other way like the rest."""
+
+    @pytest.fixture
+    def flow(self, registry, tmp_path):
+        graph, cache, ids = _flow(registry)
+        cache.set(ids[1], {"value": _large()}, 0.1)
+        for node_id in ids:
+            graph.mark_clean(node_id)
+        path = tmp_path / "p.flograph"
+        _save(graph, cache, path)
+        return graph, cache, ids, path
+
+    def test_only_a_large_one_is_packed_in_pieces(self, flow, registry):
+        graph, cache, ids, path = flow
+        assert [_bytes_of(path, i).startswith(blobs.MAGIC) for i in ids] == [
+            False, True, False]
+        pd.testing.assert_frame_equal(
+            cp.load_blob(path, ids[1])["value"], _large())
+        with zipfile.ZipFile(path) as archive:
+            meta = json.loads(archive.read(container.MANIFEST_MEMBER))["nodes"]
+        assert meta[ids[1]]["codec"] == meta[ids[0]]["codec"] == "zlib"
+        assert meta[ids[1]]["disk_bytes"] == len(_bytes_of(path, ids[1]))
+        assert meta[ids[1]]["raw_bytes"] > meta[ids[1]]["disk_bytes"]
+
+    def test_with_compression_off_it_is_a_plain_pickle(self, flow):
+        graph, cache, ids, path = flow
+        _save(graph, cache, path, path, compress=False)
+        assert _bytes_of(path, ids[1])[:1] == b"\x80"
+        pd.testing.assert_frame_equal(
+            cp.load_blob(path, ids[1])["value"], _large())
+
+    @pytest.mark.parametrize("loaded", [True, False])
+    def test_saved_again_it_is_copied(self, flow, registry, pickled, loaded):
+        graph, cache, ids, path = flow
+        before = _bytes_of(path, ids[1])
+        if not loaded:
+            graph, cache, _ = _open(path, registry)
+        _save(graph, cache, path, path)
+        assert pickled == []
+        assert _bytes_of(path, ids[1]) == before
+
+    def test_what_an_older_flograph_stored_is_not_rewritten(
+            self, flow, registry, pickled, monkeypatch, tmp_path):
+        graph, cache, ids, _ = flow
+        old = tmp_path / "old.flograph"
+        for node_id in ids:             # nothing of it is in a file yet
+            cache.set(node_id, cache.outputs_for(node_id), 0.1)
+        with monkeypatch.context() as patch:
+            patch.setattr(cp, "_store", _as_before)
+            _save(graph, cache, old)
+        before = _bytes_of(old, ids[1])
+        assert before[:1] == b"x"
+        graph, cache, _ = _open(old, registry)
+        pd.testing.assert_frame_equal(
+            cache.outputs_for(ids[1])["value"], _large())
+
+        _save(graph, cache, old, old)
+        assert pickled == []
+        assert _bytes_of(old, ids[1]) == before
+
+    def test_one_that_is_damaged_does_not_cost_the_others(self, flow, registry):
+        graph, cache, ids, path = flow
+        _spoil(path, ids[1])
+        with pytest.raises(container.DamagedBlob):
+            cp.load_blob(path, ids[1])
+        _, cache, _ = _open(path, registry)
+        assert cache.materialize(ids[0]) and not cache.materialize(ids[1])
+
+    @pytest.mark.parametrize("bytes_there", [
+        lambda data: data[:-20], lambda data: data[:len(data) // 2],
+        lambda data: b"FLOGBLB9" + data[8:], lambda data: b"",
+        lambda data: b"\0" * 100],
+        ids=["no end", "half", "a newer form", "empty", "zeros"])
+    def test_one_that_cannot_be_read_makes_its_step_run_again(
+            self, flow, registry, qtbot, bytes_there):
+        from flograph.engine.scheduler import ExecutionEngine
+        _, _, ids, path = flow
+        _put(path, ids[1], bytes_there)
+        graph = serialization.load(path, registry)
+        engine = ExecutionEngine(graph)
+        for node_id in cp.register_cache(graph, engine.cache, path):
+            graph.mark_clean(node_id)
+
+        assert engine.cache.outputs_for(ids[1]) == {}
+        qtbot.waitUntil(lambda: graph.node(ids[1]).dirty, timeout=5000)
+        assert not engine.cache.has(ids[1])
+        assert not graph.node(ids[0]).dirty
+        with qtbot.waitSignal(engine.run_finished, timeout=5000):
+            engine.run_all()
+        assert engine.cache.outputs_for(ids[1]) == {"value": "1"}
+
+    def test_a_disk_that_fills_up_part_way_keeps_the_last_save(
+            self, flow, monkeypatch):
+        graph, cache, ids, path = flow
+        before = path.read_bytes()
+        cache.set(ids[1], {"value": _large(1)}, 0.1)
+        real, written = blobs._Pieces._write_one, []
+
+        def write_one(pieces):
+            written.append(1)
+            if len(written) == 3:
+                raise OSError(errno.ENOSPC, "No space left on device")
+            real(pieces)
+        monkeypatch.setattr(blobs._Pieces, "_write_one", write_one)
+        with pytest.raises(OSError, match="No space left"):
+            _save(graph, cache, path, path)
+        assert len(written) == 3
+        assert path.read_bytes() == before
+        assert [p.name for p in path.parent.iterdir()] == [path.name]
+        assert not [t for t in threading.enumerate()
+                    if t.name.startswith("flograph-save")]
+
+    def test_a_damaged_one_is_reported_when_there_are_keys_to_look_for(
+            self, flow, registry):
+        """It is read through then, before it is copied."""
+        _, _, ids, path = flow
+        graph, cache, _ = _open(path, registry)
+        graph.env = {"MY_API_KEY": "made-up-key-0123456789"}
+        for name in (ids[0], ids[1]):
+            _spoil(path, name)
+        skipped = []
+        assert _save(graph, cache, path, path, skipped=skipped) == 1
+        assert skipped == [ids[0], ids[1]]
+
+
+def _as_before(outputs, fh, compress, large, watch=None):
+    """How flograph wrote every result before large ones went in pieces."""
+    sink = cp._ZlibSink(fh, watch)
+    cp._dump(outputs, sink)
+    fh.write(sink.finish())
+    return sink.raw_bytes, sink.out_bytes
 
 
 class TestStoredSize:
@@ -341,6 +539,51 @@ class TestDamagedProject:
         assert set(found.nodes) == set(ids)
         assert [found.nodes[i].params["value"] for i in ids] == ["0", "1", "2"]
         assert path.read_bytes() == before
+
+    @pytest.mark.parametrize("missing", [True, False])
+    def test_everything_seems_to_begin_too_early(self, tmp_path, registry,
+                                                 missing):
+        """Python looks in front of the file's start then. What the system
+        said to that was all the window had to show."""
+        graph, cache, ids = _flow(registry)
+        path = tmp_path / "p.flograph"
+        _save(graph, cache, path)
+        data = bytearray(path.read_bytes())
+        if missing:         # a few bytes of the first result
+            at = data.index(container.blob_member(ids[0]).encode()) + 80
+            del data[at:at + 10]
+        else:               # or the end says the list is further on
+            data[-4] = 1
+        path.write_bytes(data)
+        with pytest.raises(serialization.DamagedProject,
+                           match="some of its bytes are missing"):
+            serialization.load(path, registry)
+        assert set(serialization.salvage(path, registry).nodes) == set(ids)
+
+    # where in an entry of the zip's list: the version that is needed, whether
+    # it is locked, how it is packed, and the first letter of its name
+    @pytest.mark.parametrize("place", [6, 8, 10, 46])
+    def test_a_list_that_says_something_odd(self, tmp_path, registry, place):
+        graph, cache, ids = _flow(registry)
+        path = tmp_path / "p.flograph"
+        _save(graph, cache, path)
+        whole = path.read_bytes()
+        with zipfile.ZipFile(path) as archive:
+            start, names = archive.start_dir, archive.namelist()
+        assert len(names) == 6
+        for name in names:
+            data = bytearray(whole)
+            data[data.index(name.encode(), start) - 46 + place] ^= 0x41
+            path.write_bytes(data)
+            if name == container.PROJECT_MEMBER or place == 6:
+                with pytest.raises(serialization.DamagedProject):
+                    serialization.load(path, registry)
+                found = serialization.salvage(path, registry)
+                assert set(found.nodes) == set(ids)
+                continue
+            back, cache, registered = _open(path, registry)
+            cp.load_run_history(path)
+            assert _save(back, cache, path) >= len(registered) - 1
 
     def test_managed_files_come_back_too(self, tmp_path, registry):
         graph = Graph()

@@ -16,7 +16,8 @@ from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtGui import QFont, QTextCursor, QUndoStack
 from PySide6.QtWidgets import (
     QComboBox, QHBoxLayout, QLabel, QMenu, QPlainTextEdit, QPushButton,
-    QSplitter, QStackedWidget, QTabWidget, QToolButton, QVBoxLayout, QWidget,
+    QSplitter, QStackedWidget, QTabWidget, QTextEdit, QToolButton,
+    QVBoxLayout, QWidget,
 )
 
 from flograph.core import perf
@@ -300,6 +301,11 @@ class ReportPage(QWidget):
         self._problems_bar = ProblemsBar()
         self._problems_bar.jump.connect(self._jump_to)
         self._lint = {"markdown": [], "css": []}
+        #: what is marked in the source: the lint's finds, and a place that
+        #: Find went to, until the cursor is moved
+        self._underlined: list = []
+        self._marked: Optional[QTextCursor] = None
+        self.editor.cursorPositionChanged.connect(self._forget_place)
         self._lint_timer = QTimer(self)
         self._lint_timer.setSingleShot(True)
         self._lint_timer.setInterval(LINT_DELAY_MS)
@@ -1021,11 +1027,39 @@ class ReportPage(QWidget):
         # the CSS is the web page's; on Pages it does nothing to lint for
         css = lint_css(self.css_editor.toPlainText()) if web else []
         self._lint = {"markdown": markdown, "css": css}
-        self.editor.setExtraSelections(
-            underline_selections(self.editor.document(), markdown))
+        self._underlined = underline_selections(
+            self.editor.document(), markdown)
+        self._show_marks()
         self.css_editor.setExtraSelections(
             underline_selections(self.css_editor.document(), css))
         self._problems_bar.set_problems(self._all_problems())
+
+    def mark_place(self, place: QTextCursor) -> None:
+        """Bring what `place` selects into view and mark it. It isn't selected
+        in the editor, where the next key would replace it, and the keyboard
+        stays where it is."""
+        self._editor_tabs.setCurrentWidget(self.editor)
+        start = QTextCursor(place)
+        start.setPosition(place.selectionStart())
+        self.editor.setTextCursor(start)
+        self.editor.centerCursor()
+        self._marked = place
+        self._show_marks()
+
+    def _show_marks(self) -> None:
+        marks = list(self._underlined)
+        if self._marked is not None:
+            from ..editor.code_editor import CURRENT_MATCH_BG
+            mark = QTextEdit.ExtraSelection()
+            mark.format.setBackground(CURRENT_MATCH_BG)
+            mark.cursor = self._marked
+            marks.append(mark)
+        self.editor.setExtraSelections(marks)
+
+    def _forget_place(self) -> None:
+        if self._marked is not None:
+            self._marked = None
+            self._show_marks()
 
     def _all_problems(self) -> list:
         from .problems_bar import Problem

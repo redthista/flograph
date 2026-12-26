@@ -75,6 +75,29 @@ class TestRuleLines:
         rule = parse_rules("heading scale green")[0]
         assert (rule.mode, rule.columns) == ("color_scale", ["heading"])
 
+    @pytest.mark.parametrize("name", [
+        "Sales by bar code", "The label x", "Net width 100", "no => bg red",
+        "x spark from jan", "per scale green"])
+    def test_a_quoted_name_may_hold_any_word(self, name):
+        """`bar`, `label` and the rest are other rules' words, and were found
+        inside the quotes: the line drew bars in a column of no table."""
+        for line in (f'jan, feb heading "{name}" folded sum',
+                     f'"{name}", jan heading "Q1" keep "{name}"'):
+            assert parse_rules(line)[0].mode == "heading"
+        assert parse_rules(f'heading "{name}" sum')[0].label == name
+
+    @pytest.mark.parametrize("line, mode", [
+        ('jan label heading "x"', "header_label"),
+        ('jan tooltip "heading"', "tooltip"),
+        ("show heading, jan", "show"),
+        ('"heading" bar blue', "data_bar"),
+        ("heading > 5 => bg red", "highlight"),
+        ("trend spark from heading, jan", "sparkline"),
+        ('"heading" total sum', "total"),
+    ])
+    def test_other_rules_about_a_column_called_heading(self, line, mode):
+        assert parse_rules(line)[0].mode == mode
+
     def test_columns_with_no_heading_name_is_an_error_that_says_so(self):
         _rules, errors = parse_rules_lenient("a, b heading")
         assert errors and "name the heading" in errors[0]
@@ -386,3 +409,219 @@ class TestSparksOnTotals:
         body = html[html.index("<tbody>"):]
         rows = re.findall(r"<tr>.*?</tr>", body, re.S)
         assert all("<img" in row for row in rows)
+
+
+# ----------------------------------------------------------- Rules… page
+
+@pytest.fixture
+def builder(qtbot):
+    from flograph.ui.properties.table_rule_wizard import RuleBuilder
+
+    def make(rule=None, columns=("region", "jan", "feb", "mar", "q1_total")):
+        b = RuleBuilder(list(columns), rule=rule)
+        qtbot.addWidget(b)
+        return b
+    return make
+
+
+def _pick(b, *names):
+    b._col_list.clearSelection()
+    for i in range(b._col_list.count()):
+        if b._col_list.item(i).text() in names:
+            b._col_list.item(i).setSelected(True)
+
+
+def _choose(box, data):
+    box.setCurrentIndex(box.findData(data))
+
+
+#: Each word and shape `_parse_heading_line` reads, at least once.
+HEADING_LINES = (
+    [f'heading "Q1" {word}' for word in (*tb._START_WORDS, "Folded")]
+    + [f"headings {word}" for word in tb._START_WORDS]
+    + [f"heading Q1 {word}" for word in
+       (*tt.AGGREGATIONS, "avg", "stub", "none", "blank")]
+    + [f"headings {word}" for word in (*tt.AGGREGATIONS, "stub")]
+    + [f'jan, feb heading "Q1"{rest}' for rest in
+       ("", " open", " folded", " stub", " open stub", " sum folded",
+        " folded average")]
+    + [f'heading "Q1" folded keep {column}' for column in
+       ("q1_total", '"net sales"', '"a, b"', "heading", '"bar"', "bar",
+        """'size "in"'""", '"it\'s"', "keep", '"2024 · sum"')]
+    + [f"jan heading {name} sum" for name in
+       ("Q1", "'Q1'", """'The "big" one'""", '"it\'s"', '" Q1 "', '"#1 of 2"',
+        '"2024 › Q1 › M1"', '"2024 > Q1"', '">90 days"', '"folded"',
+        '"heading"', '"stub"', '"My bar chart"', '"The label x"')]
+    + [f'{columns} heading "Q1"' for columns in
+       ("mar, jan", "m*", "*", '"net sales", jan', '"a, b", jan',
+        """'size "in"', jan""", '"it\'s", jan', "nosuch, jan", '"heading"',
+        '"headings", jan', "total, group", "wrap", '"#1", jan',
+        '"bar", "keep"', '"a bar b", jan')]
+    + ["headings folded stub", "headings open sum", 'heading open "Q1" sum'])
+
+
+def _said(rule) -> dict:
+    """What a heading's line says; which column it names first is nothing."""
+    said = rule.to_dict()
+    said["columns"] = sorted(rule.columns)
+    said["label"] = tb.heading_path(rule.label)
+    return said
+
+
+class TestBuilderPage:
+    def test_columns_under_a_heading(self, builder):
+        from flograph.ui.properties.table_rule_wizard import K_HEADINGS
+        b = builder()
+        b._kind.setCurrentIndex(K_HEADINGS)
+        _pick(b, "jan", "feb", "mar")
+        b._head_name.setText("2024 › Q1")
+        _choose(b._head_fold, "sum")
+        _choose(b._head_start, "folded")
+        assert b.line() == 'jan, feb, mar heading "2024 › Q1" folded sum'
+        rule = parse_rules(b.line())[0]
+        assert (rule.mode, rule.label, rule.total_agg, rule.total_place) == (
+            "heading", "2024 › Q1", "sum", "closed")
+
+    def test_no_columns_or_no_name_is_no_line(self, builder):
+        from flograph.ui.properties.table_rule_wizard import K_HEADINGS
+        b = builder()
+        b._kind.setCurrentIndex(K_HEADINGS)
+        b._head_name.setText("Q1")
+        assert b.line() == ""
+        _pick(b, "jan")
+        b._head_name.setText("")
+        assert b.line() == ""
+
+    def test_keep_a_column(self, builder):
+        from flograph.ui.properties.table_rule_wizard import K_HEADINGS
+        b = builder()
+        b._kind.setCurrentIndex(K_HEADINGS)
+        _choose(b._head_what, "heading")
+        b._head_name.setText("Q1")
+        _choose(b._head_fold, "keep")
+        assert b._head_keep.isVisibleTo(b)
+        _choose(b._head_keep, "q1_total")
+        assert b.line() == 'heading "Q1" keep q1_total'
+
+    def test_a_line_writes_only_what_was_set(self, builder):
+        """"Set elsewhere" writes no word: `stub` or `open` would overrule
+        the line that does set it."""
+        from flograph.ui.properties.table_rule_wizard import K_HEADINGS
+        b = builder()
+        b._kind.setCurrentIndex(K_HEADINGS)
+        _choose(b._head_what, "heading")
+        b._head_name.setText("Q1")
+        assert b.line() == ""               # nothing set, nothing to write
+        _choose(b._head_fold, "stub")
+        assert b.line() == 'heading "Q1" stub'
+        _choose(b._head_fold, "")
+        _choose(b._head_start, "open")
+        assert b.line() == 'heading "Q1" open'
+        _choose(b._head_what, "all")
+        assert b.line() == "headings open"
+
+    def test_every_heading(self, builder):
+        from flograph.ui.properties.table_rule_wizard import K_HEADINGS
+        b = builder()
+        b._kind.setCurrentIndex(K_HEADINGS)
+        _choose(b._head_what, "all")
+        assert not b._col_list.isEnabled()
+        assert not b._head_name.isVisibleTo(b)
+        assert b.line() == ""
+        _choose(b._head_start, "folded")
+        _choose(b._head_fold, "average")
+        assert b.line() == "headings folded average"
+
+    @pytest.mark.parametrize("line", HEADING_LINES)
+    def test_a_line_opens_and_comes_back_the_same(self, builder, line):
+        """What the page itself writes, without the line it was read from
+        to fall back on (RuleManager has that, below)."""
+        rule = parse_rules(line)[0]
+        for known in (("region", "jan", "feb", "mar", "q1_total"), ()):
+            b = builder(rule=rule, columns=known)
+            assert _said(parse_rules(b.line())[0]) == _said(rule)
+
+    def test_one_thing_changed_leaves_the_rest(self, builder):
+        b = builder(rule=parse_rules('heading "Q1" folded')[0])
+        b._head_name.setText("Q2")
+        assert b.line() == 'heading "Q2" folded'
+        b = builder(rule=parse_rules('jan heading "Q1" open sum')[0])
+        _choose(b._head_fold, "")
+        assert b.line() == 'jan heading "Q1" open'
+
+    @pytest.mark.parametrize("name, written", [
+        ('The "big" one', """'The "big" one'"""),
+        ("it's", '"it\'s"'),
+        ("no => bg red", '"no => bg red"'),
+        ("Sales by bar code", '"Sales by bar code"'),
+    ])
+    def test_any_name(self, builder, name, written):
+        b = builder(rule=parse_rules('jan heading "Q1" sum')[0])
+        b._head_name.setText(name)
+        assert b.line() == f"jan heading {written} sum"
+        assert parse_rules(b.line())[0].label == name
+
+    def test_a_name_no_line_can_say_is_not_written_wrong(self, builder):
+        from PySide6.QtWidgets import QDialogButtonBox
+        b = builder(rule=parse_rules('jan heading "Q1" sum')[0])
+        for name, said in (("The \"big\" one's", True), (" › ", False)):
+            b._head_name.setText(name)
+            assert b.line() == ""
+            assert not b._buttons.button(QDialogButtonBox.Ok).isEnabled()
+            assert ("not both" in b._head_hint.text()) is said
+        b._head_name.setText("The big one's")
+        assert b.line() and "not both" not in b._head_hint.text()
+
+    def test_ok_on_a_line_only_looked_at_leaves_it_letter_for_letter(
+            self, qtbot, monkeypatch):
+        """It blanked the totals of a folded heading: `heading "Q1" folded`
+        came back with a `stub` that overruled the `sum` above it."""
+        from PySide6.QtWidgets import QDialog
+
+        from flograph.ui.properties import table_rule_wizard as w
+        text = "\n".join(HEADING_LINES + [
+            'heading "Q1"', "mar, jan heading 'Q1'  # a note",
+            '  jan   heading Q1   closed'])
+        m = w.RuleManager(text, ["region", "jan", "feb", "mar"])
+        qtbot.addWidget(m)
+        monkeypatch.setattr(w.RuleBuilder, "exec",
+                            lambda self: QDialog.Accepted)
+        for row in range(len(m._entries)):
+            m._list.setCurrentRow(row)
+            m._edit()
+        assert m.result_text() == text
+
+    def test_a_hidden_kept_column_survives_editing(self, builder):
+        line = 'heading "2024" keep "2024 · average"'
+        b = builder(rule=parse_rules(line)[0])
+        assert parse_rules(b.line())[0].source == "2024 · average"
+
+    def test_the_manager_edits_a_heading_line(self, qtbot, monkeypatch):
+        from PySide6.QtWidgets import QDialog
+
+        from flograph.ui.properties import table_rule_wizard as w
+        m = w.RuleManager('jan, feb heading "Q1"', ["jan", "feb"])
+        qtbot.addWidget(m)
+        opened = []
+        monkeypatch.setattr(w.RuleBuilder, "exec", lambda self: (
+            opened.append(self._kind.currentIndex()), QDialog.Rejected)[1])
+        m._list.setCurrentRow(0)
+        m._edit()
+        assert opened == [w.K_HEADINGS]
+
+
+class TestSparkDrawOn:
+    def test_the_spark_page_writes_the_word(self, builder):
+        from flograph.ui.properties.table_rule_wizard import K_SPARK
+        b = builder()
+        b._kind.setCurrentIndex(K_SPARK)
+        b._col_edit.setText("trend")
+        _choose(b._spark_read, "pattern")
+        b._spark_pattern.setText("m*")
+        _choose(b._spark_on, "subtotals")
+        rule = parse_rules(b.line())[0]
+        assert rule.rows_on == ["data", "group", "subtotal"]
+
+    def test_it_reads_back(self, builder):
+        b = builder(rule=parse_rules("trend spark from jan..mar totals")[0])
+        assert b._spark_on.currentData() == "totals"

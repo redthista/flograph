@@ -142,7 +142,7 @@ class TestOnTheGrid:
             "Average: £3.67   Count: 3   Sum: £11.00")
         _select(bench.view, 0, 0, 0, 0)          # one cell: nothing
         qtbot.waitUntil(lambda: not bar.summary.isVisible())
-        bench.view.setRowHidden(0, True)         # out of sight: left out
+        bench.view.model().hide_rows([0])        # out of sight: left out
         _select(bench.view, 0, 2, 2, 2)
         qtbot.waitUntil(lambda: "Sum: 4" in bar.summary.text())
 

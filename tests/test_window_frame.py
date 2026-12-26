@@ -432,7 +432,7 @@ def test_save_button_spins_while_saving(frame_window):
     assert tb._save_btn.icon().cacheKey() != before
 
     # the background writer lands with nothing edited since the snapshot
-    frame_window._save_clean_index = frame_window.undo_stack.index()
+    frame_window._edited_since_snapshot = False
     frame_window._on_cache_save_finished("")
     assert not tb._spin_timer.isActive()
     assert tb._save_btn.text() == "Save Changes"

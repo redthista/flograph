@@ -3,6 +3,7 @@ canvas draws one shape."""
 import pytest
 from PySide6.QtCore import QEvent, QPoint, QPointF, QRectF, QSettings, Qt
 from PySide6.QtGui import QMouseEvent
+from PySide6.QtTest import QTest
 
 from flograph.core import NodeRegistry
 from flograph.ui import mainwindow as mod
@@ -71,6 +72,20 @@ def test_escape_disarms_without_drawing(window):
                                         Qt.NoModifier))
     assert window.view._shape_draw_kind is None
     assert not window.graph.shapes
+
+
+def test_escape_disarms_during_a_run_and_the_run_goes_on(window, qtbot):
+    """Esc is the window's Stop then, for whoever has nothing to give up."""
+    window.show()
+    qtbot.waitUntil(window.isActiveWindow)
+    stopped = []
+    window.action_cancel.triggered.connect(lambda: stopped.append(1))
+    window.action_cancel.setEnabled(True)
+    window.view._arm_shape_draw("rect")
+    QTest.keyClick(window.view, Qt.Key_Escape)
+    assert window.view._shape_draw_kind is None and not stopped
+    QTest.keyClick(window.view, Qt.Key_Escape)
+    assert stopped
 
 
 def test_a_click_without_a_drag_still_makes_a_shape(window):

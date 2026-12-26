@@ -1108,12 +1108,12 @@ def _say_unread(ctx, column, codes, texts, unread, kind):
         f"so they don't pass"))
 
 
-def _say(ctx, about, words) -> None:
+def _say(ctx, about, words, how="log") -> None:
     said = set() if ctx is None else vars(ctx).setdefault("_said_unread",
                                                           set())
     if ctx is not None and words and about not in said:
         said.add(about)
-        ctx.log(words)
+        getattr(ctx, how)(words)
 
 
 # ---------------------------------------------------------- ticks and clicks
@@ -1205,8 +1205,8 @@ def _picked_moment(text):
 # ----------------------------------------------------------- pandas formulas
 
 def evaluate(table, formula: str, ctx=None):
-    """A formula in pandas' own language, worked out on a table: Expression,
-    and Filter Rows' query.
+    """A formula worked out on a table: Expression, and Filter Rows' query. It
+    is pandas' own language, with the functions and spellings of `formulas`.
 
     Its columns are found by how their headings read. A quoted date beside a
     column of dates is read as a condition reads it (`mask`), and two columns
@@ -1215,27 +1215,31 @@ def evaluate(table, formula: str, ctx=None):
     a heading that two columns have, dates held as text beside `today`, and
     numbers held as text that are multiplied, added up, ranked or compared.
     """
+    from decimal import InvalidOperation
+
     import pandas as pd
     from pandas.api.types import infer_dtype
 
+    from . import formulas
     from .amounts import NotNumbers
     from .column_refs import quote_bare_columns, segments
     from .dates import DateOrderError, NotDates
-    from .headings import find, reads, twins
+    from .headings import _Labels, find, reads
 
-    columns, text = {}, ""
-    for chunk, quoted in segments(quote_bare_columns(formula, table.columns)):
+    columns, text, labels = {}, "", _Labels(table)
+    for chunk, quoted in segments(quote_bare_columns(
+            formulas.one_quote(formula), table.columns)):
         if quoted and chunk.startswith("`"):
             label = find(table, chunk.strip("`"))
             chunk = f"_column_{len(columns)}"   # pandas can't take them all
             columns[chunk] = label
         elif not quoted:
-            for name in re.findall(r"(?<![\w.@])[^\W\d]\w*", chunk):
-                twins(table, [name])
-                try:
-                    columns[name] = find(table, name)
-                except ValueError:              # a function, or `and`
-                    pass
+            # What stands before a ( is a function, also beside a column
+            # called left. A name that is no column may be `and`.
+            for name in re.findall(r"(?<![\w.@])[^\W\d]\w*(?!\w|\s*\()",
+                                   chunk):
+                if labels.match(name):
+                    columns[name] = labels.picked(name, False)[0]
             numbers = set(re.findall(r"(?<![\w.])\d+(?![\w.])", chunk))
             for name in numbers & set(map(reads, table.columns)):
                 if ctx is not None:
@@ -1244,28 +1248,82 @@ def evaluate(table, formula: str, ctx=None):
         text += chunk
     used = pd.DataFrame({name: table[label] for name, label
                          in columns.items()}, index=table.index, copy=False)
+    if re.search(r"\.(array|_)", text):
+        used = used.copy()          # price.array can be written into
+
+    plan = None
+
+    def by_pandas(text, ctx):
+        text, made = _checked(used, columns, text, ctx,
+                              plan is not None and plan.fresh)
+        try:
+            return _worked_out(used, text, made)
+        except TypeError as why:    # the largest of texts held as objects,
+            texts = {name: cells.astype("str") for name, cells in used.items()
+                     if cells.dtype == object   # one of them missing
+                     and infer_dtype(cells, skipna=True) == "string"}
+            if not texts:
+                raise _mixed(why) from None
+            try:
+                return _worked_out(used.assign(**texts), text, made)
+            except TypeError as why:
+                raise _mixed(why) from None
+        except (AttributeError, InvalidOperation) as why:
+            raise _mixed(why) from None
+
     try:
-        text, made = _checked(used, columns, text, ctx)
+        plan = formulas.read(text, columns)
+        answer = by_pandas(text, ctx) if plan is None else \
+            formulas.work_out(plan, used, columns, ctx, by_pandas)
     except (NotNumbers, NotDates, DateOrderError) as why:
         if not isinstance(why.column, _Made):
             raise
         raise _about_the_chain(why) from None
-    try:
-        return used.eval(text, resolvers=[made])
-    except TypeError:       # the largest of texts held as objects, one missing
-        texts = {name: cells.astype("str") for name, cells in used.items()
-                 if cells.dtype == object
-                 and infer_dtype(cells, skipna=True) == "string"}
-        if not texts:
+    except Exception as why:
+        said = formulas.reason(why, text, columns, lambda name: str(
+            labels.missing([name])))
+        if not said:
             raise
-        return used.assign(**texts).eval(text, resolvers=[made])
+        raise formulas.FormulaError(said) from None
+    if isinstance(answer, (list, tuple)) and len(answer) != len(table) \
+            and text.lstrip()[:1] != "[":
+        raise formulas.FormulaError(
+            "This makes several values where a row takes one. A number is "
+            "written without a comma, as in 1000.5")
+    return answer
+
+
+def _worked_out(used, text, made):
+    """What pandas makes of a piece of a formula. It hands out the cells of the
+    table itself, and `inplace=True` in a formula would write into those. The
+    columns that are named here copy themselves before anything does."""
+    return used.eval(text, resolvers=[made, dict(used.items())])
+
+
+def _mixed(why):
+    """pandas' error for numbers that it can't work out together, such as an
+    Int64 with one of Arrow's, or objects with a gap among them, in plain
+    words. It can trip over its own message for that. Any other error stays."""
+    from decimal import InvalidOperation
+
+    if isinstance(why, InvalidOperation) or re.match(
+            r"unsupported operand type|operation '.*' not supported"
+            r"|'..?' not supported between|Invalid comparison between"
+            r"|'\w+' object has no attribute 'type'"
+            r"|boolean value of NA is ambiguous", str(why)):
+        return TypeError("These columns can't be worked out together. Either "
+                         "one holds no numbers, or they hold them in "
+                         "different ways. Convert Types can make them all "
+                         "float")
+    return why
 
 
 class _Made(str):
-    """The heading of a column, for the cells that a chain of calls makes of
-    it. `words` is that chain as it was typed, and `cells` what it makes. With
-    `dates` the column itself holds them. `source` is the column that one text
-    is taken out of, as in paid.iloc[0]: its cells and heading."""
+    """The heading of a column, for the cells that a chain of calls or a
+    function makes of it. `words` is that as it was typed, and `cells` what it
+    makes. With `dates` the column itself holds them. `source` is the column
+    that one text is taken out of, as in paid.iloc[0]: its cells and
+    heading."""
 
     def __new__(cls, label, words, cells, dates, source=None):
         made = super().__new__(cls, label)
@@ -1323,15 +1381,18 @@ def _about_the_chain(why):
     return why.reword(change)
 
 
-def _checked(used, columns, text, ctx):
+def _checked(used, columns, text, ctx, fresh=False):
     """(The formula for pandas to work out, the columns made here for it):
-    `_made_0 == True` stands in it for `due == '2026-04-03'`."""
+    `_made_0 == True` stands in it for `due == '2026-04-03'`. `fresh`: it has
+    something in it that pandas hasn't got, so no old flow relies on it."""
     import ast
     import operator
+    from decimal import Decimal
     from functools import reduce
 
     import pandas as pd
 
+    from . import formulas
     from .amounts import amounts, look
     from .column_refs import segments
 
@@ -1360,7 +1421,8 @@ def _checked(used, columns, text, ctx):
         words = ast.get_source_segment(plain, part) or ast.unparse(part)
         words = words.replace("  and  ", " & ").replace("  or  ", " | ")
         return re.sub(r"\b_column_\d+\b", lambda at: (
-            f"`{columns[at[0]]}`" if at[0] in columns else at[0]), words)
+            getattr(columns[at[0]], "words", None) or f"`{columns[at[0]]}`"
+            if at[0] in columns else at[0]), words)
 
     def column(part, beside_text=False):
         """(the cells, the heading) of a column, or of what a chain of calls
@@ -1375,7 +1437,7 @@ def _checked(used, columns, text, ctx):
         words = ast.unparse(part)
         if words not in chains:
             try:
-                cells = used.eval(words, resolvers=[made])
+                cells = _worked_out(used, words, made)
             except Exception:                   # pandas will say
                 cells = None
             source, inner = None, part
@@ -1398,32 +1460,96 @@ def _checked(used, columns, text, ctx):
         for part, sign, value in ((left, op, right),
                                   (right, _TURNED.get(op, op), left)):
             texts, numbers = quoted(value), _numbers_in(value)
+            truth = [one.value for one in getattr(value, "elts", [value])
+                     if isinstance(one, ast.Constant)
+                     and isinstance(one.value, bool)]
+            if truth and (found := column(part)):
+                _check_truth(*found, sign, truth[0], fresh, ctx)
+            if (texts or numbers) and quoted(part) \
+                    and isinstance(part, ast.Constant):
+                return _two_constants(part.value, sign, texts or numbers,
+                                      part is left, used.index, ctx)
             found = column(part) if texts or numbers else None
             if found and texts:
-                return _against_quoted(*found, sign, texts, ctx)
+                hits = _against_quoted(*found, sign, texts, ctx)
+                return _one_text(found[0], sign, texts) \
+                    if hits is None and _is_picked(found[1]) else hits
             if found:
                 _check_number(*found, sign, numbers)
         one, two = column(left), column(right)
+        if one and two and _is_picked(one[1]) and _is_picked(two[1]):
+            hits = _against_column(one, two, op, ctx)
+            return _one_text(one[0], op, [two[0].iloc[0]]) if hits is None \
+                else hits
         if one and not two and _sort_of(one[0])[0] == "text":
             two = column(right, beside_text=True)
         elif two and not one and _sort_of(two[0])[0] == "text":
             one = column(left, beside_text=True)
         return _against_column(one, two, op, ctx) if one and two else None
 
-    def settle(pairs):
+    def settle(pairs, apart=False):
         """A column that says which rows pass all of these comparisons. None
-        where pandas has the same."""
+        where pandas has the same, unless they have to be worked out `apart`."""
         hits = [answer(*pair) for pair in pairs]
-        if all(one is None for one in hits):
+        if all(one is None for one in hits) and not apart:
             return None
         for at, (left, op, right) in enumerate(pairs):
             if hits[at] is None:
-                hits[at] = used.eval(
-                    f"({ast.unparse(left)}) {op} ({ast.unparse(right)})",
-                    resolvers=[made])
+                hits[at] = _worked_out(
+                    used, f"({ast.unparse(left)}) {op} ({ast.unparse(right)})",
+                    made)
         name = f"_made_{len(made)}"
         made[name] = reduce(operator.and_, hits)
         return ast.Name(name)
+
+    def kinds(side) -> tuple:
+        """Whether a column has Decimals in it, and whether it, or what was
+        typed, has floats."""
+        cells = used.get(getattr(side, "id", None))
+        if cells is None:
+            held = _numbers_in(side)
+        elif cells.dtype.kind == "O" and _sort_of(cells)[0] == "numbers":
+            held = cells.dropna()
+        else:
+            return False, cells.dtype.kind == "f"
+        types = set(map(type, held))
+        return Decimal in types, any(issubclass(one, float) for one in types)
+
+    def as_floats(sides) -> None:
+        """Puts floats in place of a column of Decimals, as a database gives
+        them, that is compared with some. 9.99 is held as a little more than
+        that, so to Python no Decimal is equal to it, or reaches it."""
+        exact, close = zip(*map(kinds, sides))
+        if not (exact[0] and close[1] or exact[1] and close[0]):
+            return
+        both = [used.get(getattr(side, "id", None)) for side in sides]
+        # Beside one of Arrow's, an old p != q lets a blank among both kinds
+        # pass, as it always did, but none among floats.
+        if not fresh and any(map(operator.and_, exact, close)) and any(
+                isinstance(getattr(cells, "dtype", None), pd.ArrowDtype)
+                for cells in both):
+            return
+        loose = all(cells is not None and (cells.dtype == object or fresh
+                                           and cells.dtype.kind == "O")
+                    for cells in both)
+        for at, cells in enumerate(both):
+            if loose:
+                # Both can hold ids of 17 digits as well, as after coalesce(),
+                # and those are no floats. So 1.4 becomes a Decimal.
+                cells = pd.Series([
+                    Decimal(str(one)) if isinstance(one, float) and one == one
+                    else one for one in cells], cells.index, dtype=object)
+            elif exact[at]:
+                # By way of objects: to Arrow itself 1.40 is above 1.4. Its
+                # blanks stay blank in the answer.
+                arrow = isinstance(cells.dtype, pd.ArrowDtype)
+                cells = pd.to_numeric(cells.astype(object)).astype(
+                    "float64").astype("double[pyarrow]" if arrow else "float64")
+            else:
+                continue
+            name = f"_made_{len(made)}"
+            made[name] = cells
+            sides[at] = ast.Name(name)
 
     def check(step, how, args):
         """Looks at paid.max(), of a chain and per group too."""
@@ -1438,8 +1564,8 @@ def _checked(used, columns, text, ctx):
             holder.value = ast.Name("_cells")
             words = ast.unparse(ast.Call(step.func, args, step.keywords))
             holder.value = part
-            _check_worked_out(*found, how, lambda cells: pd.Series(used.eval(
-                words, resolvers=[made, {"_cells": cells}])), ctx)
+            _check_worked_out(*found, how, lambda cells: pd.Series(_worked_out(
+                used, words, made | {"_cells": cells})), ctx)
             return
         while name and not found:       # paid.to_frame() is no column
             part = part.func if isinstance(part, ast.Call) else part.value
@@ -1453,13 +1579,23 @@ def _checked(used, columns, text, ctx):
     # What is inside comes first: the largest before what is compared with it.
     for step in reversed(list(ast.walk(tree))):
         if isinstance(step, ast.Compare):
-            sides = [step.left, *step.comparators]
-            name = settle([(left, _SIGNS.get(type(op).__name__, "=="), right)
-                           for left, op, right in zip(sides, step.ops,
-                                                      sides[1:])])
+            pairs, given = [], [step.left, *step.comparators]
+            for left, op, right in zip(given, step.ops, given[1:]):
+                sides = [left, right]
+                as_floats(sides)
+                pairs.append((sides[0], _SIGNS.get(type(op).__name__, "=="),
+                              sides[1]))
+            step.left = pairs[0][0]
+            step.comparators = [right for _left, _op, right in pairs]
+            # Decimals are floats in `cost <= 2.5`, and not in `id < cost`.
+            name = settle(pairs, any(one[2] is not two[0] for one, two
+                                     in zip(pairs, pairs[1:])))
             if name:
                 step.left, step.ops = name, [ast.Eq()]
                 step.comparators = [ast.Constant(True)]
+        elif isinstance(step, ast.Call) and isinstance(step.func, ast.Name):
+            if wrong := formulas.wrong_count(step.func.id, step.args, typed):
+                raise formulas.FormulaError(wrong)
         elif isinstance(step, ast.Call) and isinstance(step.func,
                                                        ast.Attribute):
             cells, asked, pairs = step.func.value, step.func.attr, []
@@ -1479,6 +1615,15 @@ def _checked(used, columns, text, ctx):
             else:
                 check(step, asked, step.args)
         elif isinstance(step, ast.BinOp):
+            for day, other in ((step.left, step.right),
+                               (step.right, step.left)):
+                if isinstance(day, ast.Name) and base(day) and (
+                        quoted(other) or _numbers_in(other)
+                        or isinstance(other, ast.Name) and base(other)
+                        and _sort_of(used[other.id])[0] == "numbers") \
+                        and _sort_of(used[day.id])[0] == "dates":
+                    raise formulas.FormulaError(formulas.no_dates_sum(
+                        typed(step), typed(day)))
             held = [found for found in map(column, (step.left, step.right))
                     if found and look(found[0].dropna().iloc[:1000]).kind
                     in _HOLDS]
@@ -1670,6 +1815,24 @@ def _check_number(cells, column, op, numbers) -> None:
                          f"compared with {numbers[0]}")
 
 
+def _check_truth(cells, column, op, value, fresh, ctx) -> None:
+    """Stops where a column of text is compared with TRUE or FALSE: to pandas
+    no text is equal to one. An old formula goes on, and says so."""
+    from .formulas import FormulaError, typed
+
+    kinds = [kind for kind in distinct(cells)[1] if str(kind).strip()]
+    if not kinds or not all(isinstance(kind, str) for kind in kinds):
+        return
+    name, word = typed(column), str(value).upper()
+    like = [kind for kind in kinds if kind.strip().upper() == word]
+    why = (f"{name} holds text, so none of it is equal to {word}. Write "
+           f"{name} {'<>' if op == '!=' else '='} "
+           + (f'"{like[0]}"' if like else '"Yes", or another text it holds'))
+    if fresh:
+        raise FormulaError(why)
+    _say(ctx, (column, "truth"), why, "lost")
+
+
 def _against_column(one, two, op, ctx):
     """The rows where one column passes against another, each as (its cells,
     its heading): by time where both hold dates or times. None where pandas
@@ -1853,6 +2016,59 @@ def _against_quoted(cells, column, op, texts, ctx):
     if isinstance(cells.dtype, pd.ArrowDtype):      # its blanks stay blank
         hits = hits.astype("bool[pyarrow]").mask(cells.isna())
     return hits
+
+
+def _is_picked(column) -> bool:
+    """Whether this is one text out of a column, as in paid.iloc[0]."""
+    return bool(getattr(column, "source", None))
+
+
+def _one_text(cells, op, texts):
+    """The rows that pass where one text fills them all, by the letters.
+    pandas finds no text equal to another unless one of them is a column."""
+    import operator
+
+    if op in _ORDER:
+        return getattr(operator, _ORDER[op])(cells.astype(object), texts[0])
+    return cells.isin(texts) ^ (op in ("!=", "not in"))
+
+
+def _two_constants(text, op, others, first, index, ctx):
+    """The rows that pass, all or none, where a text in quotes is compared
+    with constants: 'All' == '${region}'. As a column that holds it would be,
+    but there is none to convert, so what stops says how to write it."""
+    import pandas as pd
+
+    from .formulas import FormulaError
+
+    cells, words = pd.Series(text, index, dtype=object), repr(text)
+    if not isinstance(others[0], str):
+        why = (f"{words} is text, as it stands in quotes, and is compared "
+               f"with the number {others[0]}. Leave out the quotes")
+        if op in _ORDER or first and typed_number(text) is not None:
+            raise FormulaError(why)
+        if typed_number(text) is not None:
+            _say(ctx, (words, "quoted"), why)
+        return _one_text(cells, op, others)
+    if any(map(_moving, (text, *others))) and all(map(_span, others)) \
+            and (day := _span(text)):
+        # Beside 'today' the other one is a date as well. A day lies in 'this
+        # year' whichever is written first, so the longer one is what is asked.
+        other = _span(others[0])
+        if len(others) == 1 and (day[1] or day[0]) - day[0] \
+                > (other[1] or other[0]) - other[0]:
+            others, day, op = [text], other, _TURNED.get(op, op)
+        cells = pd.Series(day[0], index)
+        if day[2]:
+            clock.note(day[2])
+    try:
+        hits = _against_quoted(cells, text, op, others, ctx)
+    except ValueError:
+        raise FormulaError(
+            f"{words} and {others[0]!r} are both text, as they stand in "
+            f"quotes, and the alphabet has these dates in another order. "
+            f"Write both as in '2026-04-03'") from None
+    return _one_text(cells, op, others) if hits is None else hits
 
 
 def _found(cells, column, texts, ctx):

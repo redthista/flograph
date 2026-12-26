@@ -132,6 +132,8 @@ class ParamSpec:
     # otherwise show all five sets of options at once; this lets it show the
     # ones that apply. Purely presentational — run() still receives every
     # param, visible or not, so a hidden value is never silently dropped.
+    # {"results": ""} means "visible while the box is empty", and a box with
+    # nothing but spaces or empty lines in it is.
     visible_when: dict[str, list[str]] = field(default_factory=dict)
     # Presentation-only: changing it cannot change what run() produces, so
     # the node is NOT marked dirty and its cached output survives. For
@@ -149,7 +151,8 @@ class ParamSpec:
     rule_wizard: bool = False
     # text only: which builder the box offers beside it — "table" is the
     # conditional-formatting rules manager (what rule_wizard says), "chart"
-    # the chart-rules one. Blank is a plain box.
+    # the chart-rules one, "results" the one for Group By's results. Blank is
+    # a plain box.
     wizard: str = ""
     # Properties-panel grouping: rows sharing a section sit under one
     # heading that folds. Rows with none stay at the top level, so a node
@@ -246,7 +249,8 @@ class ParamSpec:
         for controller, allowed in self.visible_when.items():
             if controller not in values:
                 continue
-            if str(values[controller]) not in allowed:
+            value = str(values[controller])
+            if value not in allowed and (value.strip() or "" not in allowed):
                 return False
         return True
 

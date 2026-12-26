@@ -12,6 +12,8 @@ from PySide6.QtWidgets import (
     QPushButton, QTableWidget, QTableWidgetItem, QDialogButtonBox, QMessageBox, QCheckBox, QMenu, QInputDialog, QStyledItemDelegate, QStyleOptionViewItem, QStyle, QApplication,
 )
 
+from .table_copy import copy_on_ctrl_c
+
 
 class CsvTextDelegate(QStyledItemDelegate):
     """Measure and draw with one wrapping policy, including unbroken tokens."""
@@ -92,6 +94,7 @@ class ManagedCsvEditor(QDialog):
         self.message.setWordWrap(True)
         layout.addWidget(self.message)
         self.grid = QTableWidget(self)
+        copy_on_ctrl_c(self.grid)
         layout.addWidget(self.grid)
         self.grid.setWordWrap(False)
         self.grid.setItemDelegate(CsvTextDelegate(self.grid))

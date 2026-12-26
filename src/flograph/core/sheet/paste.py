@@ -89,23 +89,32 @@ def combine(op: str, target_source: str, target_value, copied: str
     return to_text(result)
 
 
-def special_block(*, values: list[list[str]], at: tuple[int, int],
+def special_block(*, values: list[list[str]],
                   target: Callable[[int, int], tuple[str, object]],
+                  at: tuple[int, int] = (0, 0),
                   sources: Optional[list[list[str]]] = None,
                   origin: Optional[tuple[int, int]] = None,
                   what: str = "all", op: str = "none",
                   skip_blanks: bool = False, transpose: bool = False,
-                  fill_to: Optional[tuple[int, int]] = None
+                  fill_to: Optional[tuple[int, int]] = None,
+                  places: Optional[tuple[list[int], list[int]]] = None,
+                  came_from: Optional[tuple[list[int], list[int]]] = None
                   ) -> list[list[Optional[str]]]:
     """The block to write at `at`. `target(row, col)` gives a target
     cell's (source, computed value). `fill_to` is the (rows, cols) of the
-    selection: a single copied cell fills it, as plain Paste does."""
+    selection: a single copied cell fills it, as plain Paste does. In place
+    of `at`, `fill_to` and `origin`, `places` and `came_from` name every row
+    and column the block goes to and was copied from, as some in between may
+    be passed over."""
     if not values:
         return []
-    if sources is None or origin is None:
-        sources, origin = None, None
     rows = len(values)
     cols = max(len(row) for row in values)
+    if came_from is None and origin is not None:
+        came_from = (range(origin[0], origin[0] + rows),
+                     range(origin[1], origin[1] + cols))
+    if came_from is None:
+        sources = None
 
     def copied(r, c):
         row = values[r]
@@ -122,12 +131,13 @@ def special_block(*, values: list[list[str]], at: tuple[int, int],
     single = rows == 1 and cols == 1
     if single and fill_to is not None:
         out_rows, out_cols = max(1, fill_to[0]), max(1, fill_to[1])
+    to_rows, to_cols = places or (range(at[0], at[0] + out_rows),
+                                  range(at[1], at[1] + out_cols))
 
-    row0, col0 = at
     block = []
-    for i in range(out_rows):
+    for i, row in enumerate(to_rows):
         line = []
-        for j in range(out_cols):
+        for j, col in enumerate(to_cols):
             if single:
                 r, c = 0, 0
             elif transpose:
@@ -140,12 +150,11 @@ def special_block(*, values: list[list[str]], at: tuple[int, int],
                 line.append(None)
                 continue
             if op != "none":
-                line.append(combine(op, *target(row0 + i, col0 + j), value))
+                line.append(combine(op, *target(row, col), value))
                 continue
             if what == "all" and sources is not None:
-                drow = row0 + i - (origin[0] + r)
-                dcol = col0 + j - (origin[1] + c)
-                line.append(translate(source, drow, dcol))
+                line.append(translate(source, row - came_from[0][r],
+                                      col - came_from[1][c]))
             else:
                 line.append(value)
         block.append(line)

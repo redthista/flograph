@@ -379,3 +379,30 @@ def test_a_process_that_completed_something_can_exit():
                           capture_output=True, text=True, timeout=60)
     assert done.returncode == 0, done.stderr
     assert "read_csv" in done.stdout
+
+
+def test_two_editors_asking_at_once_let_flograph_end():
+    """Each started a helper of its own then, and on Windows each helper held
+    the other's pipes open: flograph never ended once its window was closed."""
+    import subprocess
+    import sys
+
+    code = (
+        "import threading\n"
+        "from flograph.ui.editor.completion import JediWorker\n"
+        "from PySide6.QtCore import Qt\n"
+        "got, start = [], threading.Barrier(2)\n"
+        "def ask():\n"
+        "    worker = JediWorker()\n"
+        "    worker.completions_ready.connect(\n"
+        "        lambda _id, found: got.append(found), Qt.DirectConnection)\n"
+        "    start.wait()\n"
+        "    worker.complete(1, 'import os\\nos.getc', 2, 7)\n"
+        "both = [threading.Thread(target=ask) for _ in range(2)]\n"
+        "[one.start() for one in both]\n"
+        "[one.join() for one in both]\n"
+        "assert ['getcwd' in dict(found) for found in got] == [True] * 2, got\n"
+    )
+    done = subprocess.run([sys.executable, "-c", code], capture_output=True,
+                          text=True, timeout=120)
+    assert done.returncode == 0, done.stderr

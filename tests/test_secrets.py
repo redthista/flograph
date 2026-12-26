@@ -23,6 +23,8 @@ from flograph.secrets import (
 SQL = "flograph.connect.sql_query"
 HTTP = "flograph.connect.http_request"
 PDF = "flograph.io.read_pdf"
+TEXT = "flograph.input.text"
+FORM = "flograph.input.user_form"
 CONFIG = "flograph.ai.llm_config"
 KEY = "ANTHROPIC_API_KEY"
 
@@ -292,6 +294,40 @@ class TestValues:
         graph.set_param(names.id, "assignments", "tok = FAKEtyped3\nregion = North")
         assert secrets.values(graph) == frozenset()
         assert secrets.typed(graph) == {"FAKEtyped1", "FAKEtyped2", "FAKEtyped3"}
+
+    @pytest.mark.parametrize("value, found", [
+        ("Tr0ub4dor&3xQ9", True), (" two or three words ", True),
+        # as in a password box: looked for nowhere else, or it would hide
+        # half of what the flow is about
+        ("invoices", False), ("North", False), ("a", False), ("4711", False),
+        ("", False), (None, False), ("${env:PIN}", False)])
+    def test_what_a_card_shows_as_dots(self, registry, value, found):
+        graph = Graph()
+        text = graph.add_node(registry.instantiate(TEXT))
+        text.params["value"] = value
+        assert secrets.typed(graph) == frozenset()
+        text.params["mask"] = True
+        assert secrets.typed(graph) == ({value.strip()} if found else set())
+        # what a save looks for: the results of these steps stay in the file
+        assert secrets.values(graph) == frozenset()
+
+    @pytest.mark.parametrize("line, submitted, found", [
+        ("pin|password|Pin|FAKEtyped1", None, {"FAKEtyped1"}),
+        ('pin|"Password"*|"Pin | code"|"FAKE | ""1"""|',
+         "FAKEtyped2", {'FAKE | "1"', "FAKEtyped2"}),
+        ("pin|password|Pin", "FAKEtyped2", {"FAKEtyped2"}),
+        ("pin|password|Pin|${env:PIN}", "north", set()),
+        ("pin|text|Pin|FAKEtyped1", "FAKEtyped2", set())])
+    def test_and_a_form(self, registry, line, submitted, found):
+        graph = Graph()
+        form = graph.add_node(registry.instantiate(FORM))
+        form.params["fields"] = f"town|text|Town|Ambleside24\nbad|?\n{line}"
+        for value in (json.dumps({"town": "Kendal2024", "pin": submitted}),
+                      '["pin"]', "{", None):
+            form.params["value"] = value
+            assert secrets.typed(graph) == (
+                found if value and "town" in value else found - {submitted})
+        assert secrets.values(graph) == frozenset()
 
     @pytest.mark.parametrize("type_id, setting, value", [
         (SQL, "url", "postgresql://bob:${login}@db/x"),

@@ -89,6 +89,8 @@ messages, notes, report text, table cells and what you type in the chat,
 for:
 
 - password settings, whatever is in them, and a variable used in one;
+- what a card shows as dots: a **Text** step with **Hide what is typed** on,
+  and the password fields of a **User Form**;
 - the password in an address, as in `postgresql://user:password@host/db`;
 - the key in an `Authorization` line, whatever kind it is, the value of a
   `Cookie` line, and of a header or field named like a password or key:
@@ -141,7 +143,8 @@ when Flo:
 Type the password in yourself then. Flo can add a part beside a password,
 change the database, driver or a timeout, turn `postgres://` into
 `postgresql://`, and often split a long call over several lines. Now and then
-a harmless change is refused too.
+a harmless change is refused too. Turning off **Hide what is typed** is left
+to you while there is text in the box.
 
 **This catches mistakes. It is no lock, so read what Flo changed in a
 connection.** Not checked are:

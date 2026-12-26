@@ -279,28 +279,10 @@ class FillHandle(QObject):
 
     def _preview(self, target: tuple) -> Optional[str]:
         """What the last cell of the fill will hold — Excel's tooltip."""
-        from flograph.core.sheet.fill import fill_values
-        model = self._view.sheet_model()
-        r0, c0, r1, c1 = self._source
-        t0, tc0, t1, tc1 = target
         series = bool(QApplication.keyboardModifiers() & Qt.ControlModifier)
-        if t1 > r1 or t0 < r0:
-            down = t1 > r1
-            seed = [model.fill_source(r, c0) for r in range(r0, r1 + 1)]
-            count = (t1 - r1) if down else (r0 - t0)
-            if not down:
-                seed.reverse()
-            values = fill_values(seed, count, along="row",
-                                 backwards=not down, series=series)
-        else:
-            right = tc1 > c1
-            seed = [model.fill_source(r0, c) for c in range(c0, c1 + 1)]
-            count = (tc1 - c1) if right else (c0 - tc0)
-            if not right:
-                seed.reverse()
-            values = fill_values(seed, count, along="col",
-                                 backwards=not right, series=series)
-        return values[-1] if values else None
+        first = next(self._view.sheet_model().fill_lines(
+            self._source, target, series, self._view.on_show), None)
+        return first[-1][1] if first else None
 
     def _check_scroll(self, grid_pos: QPoint) -> None:
         viewport = self._view.viewport()
@@ -343,7 +325,8 @@ class FillHandle(QObject):
         self._release_cursor()
         if target is not None and source is not None:
             model = view.sheet_model()
-            model.fill_range(source, target, series=series)
+            model.fill_range(source, target, series=series,
+                             on_show=view.on_show)
             view._select_block(*target)
             view.scrollTo(model.index(target[2], target[3]))
         self.refresh()
@@ -399,8 +382,8 @@ class HeaderMove(QObject):
     def _selected(self) -> list[int]:
         view = self._view
         if self._kind == "row":
-            return view.selected_rows() if view.whole_rows_selected() else []
-        return (view.selected_columns() if view.whole_columns_selected()
+            return view.target_rows() if view.whole_rows_selected() else []
+        return (view.target_columns() if view.whole_columns_selected()
                 else [])
 
     def _pos(self, event) -> QPoint:

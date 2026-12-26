@@ -185,7 +185,8 @@ class PlotlyView(QWidget):
         layout.setSpacing(0)
         self._layout = layout
 
-        placeholder = QLabel(RUN_PROMPT)
+        self.prompt = RUN_PROMPT    # while there is nothing to show
+        placeholder = QLabel(self.prompt)
         placeholder.setAlignment(Qt.AlignCenter)
         placeholder.setWordWrap(True)
         _theme.set_qss(placeholder, "color: palette(mid);")
@@ -259,6 +260,12 @@ class PlotlyView(QWidget):
         if isinstance(self._content, (list, tuple)) and self._content:
             self.set_content(self._content)
 
+    def set_prompt(self, text: str) -> None:
+        """What to say in the place of the view until there is one."""
+        if self.placeholder.text() == self.prompt:
+            self.placeholder.setText(text)
+        self.prompt = text
+
     def set_content(self, content) -> None:
         """Render freshly computed content (or None) into the embedded webview
         — a raw HTML string, or any object with to_html()/_repr_html_(). Call
@@ -276,7 +283,7 @@ class PlotlyView(QWidget):
                 # next content arrives.
                 self._drop_view()
             self._path = None
-            self.placeholder.setText(RUN_PROMPT)
+            self.placeholder.setText(self.prompt)
             self.placeholder.show()
             return
         view = self._ensure_view()

@@ -109,6 +109,20 @@ class TestText:
         _engine, failures = run_once(qtbot, graph)
         assert "Digits only, please" in failures[node.id]
 
+    @pytest.mark.parametrize("mask", [True, False])
+    def test_a_mismatch_names_the_pattern_and_not_the_text(
+            self, qtbot, registry, mask):
+        graph = Graph()
+        node = control(graph, registry, "text", value="tulipmeadow",
+                       pattern="[A-Z]{3}", mask=mask)
+        engine = ExecutionEngine(graph)
+        with qtbot.waitSignal(engine.node_failed, timeout=8000) as failed:
+            engine.run_all()
+        error = failed.args[1]
+        on_the_card = widget_for(qtbot, node).problem()
+        for said in (error.message, error.formatted_tb, on_the_card):
+            assert "[A-Z]{3}" in said and "tulip" not in said
+
     def test_mask_and_clear_button(self, qtbot, registry):
         from PySide6.QtWidgets import QLineEdit
         graph = Graph()

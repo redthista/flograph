@@ -14,12 +14,13 @@ import pytest
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QUndoStack
 
-from flograph.core import Graph, NodeRegistry
+from flograph.core import Frame, Graph, NodeRegistry
 from flograph.core.serialization import graph_to_dict, graph_from_dict
 from flograph.engine.scheduler import build_plan
 from flograph.ui.canvas import NodeGraphScene
 from flograph.ui.canvas.node_item import DEACTIVATED_OPACITY
-from flograph.ui.commands import SetActiveCommand, SetLockedCommand
+from flograph.ui.commands import (RemoveSelectionCommand, SetActiveCommand,
+                                  SetLockedCommand)
 
 from .conftest import make_node
 
@@ -147,6 +148,28 @@ class TestOnTheCanvas:
         graph.set_locked(node.id, False)
         item.setPos(500.0, 500.0)
         assert (item.pos().x(), item.pos().y()) == (500.0, 500.0)
+
+    def test_a_locked_node_is_drawn_where_the_flow_says(self, registry):
+        """At the corner of the canvas it was outside its frame, and ran
+        although the frame was switched off."""
+        graph, stack = Graph(), QUndoStack()
+        node = graph.add_node(make_node(pos=(640.0, 420.0)))
+        graph.set_locked(node.id, True)
+        graph.add_frame(Frame(id="off", title="Off", active=False,
+                              rect=(500.0, 300.0, 600.0, 400.0)))
+        scene = NodeGraphScene(graph, stack, registry=registry)
+
+        def drawn():
+            pos = scene.node_items[node.id].pos()
+            return pos.x(), pos.y()
+        assert drawn() == (640.0, 420.0)
+        assert scene.flagged_frame_members() == {"off": [node.id]}
+        stack.push(RemoveSelectionCommand(graph, [node.id]))
+        stack.undo()
+        assert drawn() == (640.0, 420.0)
+        assert scene.flagged_frame_members() == {"off": [node.id]}
+        scene.node_items[node.id].setPos(0.0, 0.0)      # a drag
+        assert drawn() == (640.0, 420.0)
 
     def test_the_padlock_actually_paints_something(self, scene):
         """Guards the bug this badge was born from: a QGraphicsSimpleTextItem

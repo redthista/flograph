@@ -186,12 +186,23 @@ class TestResolveWikiDir:
         assert resolve_wiki_dir("") == docs_dir()
         assert resolve_wiki_dir("   ") == docs_dir()
 
-    def test_a_missing_folder_falls_back(self, tmp_path):
-        assert resolve_wiki_dir(str(tmp_path / "nope")) == docs_dir()
+    def test_a_missing_folder_is_not_swapped_for_the_handbook(self, tmp_path):
+        assert resolve_wiki_dir(str(tmp_path / "nope")) == tmp_path / "nope"
+        assert docpages.catalog(tmp_path / "nope") == {}
+        assert sidebar(tmp_path / "nope") == []
 
     def test_a_real_folder_is_used_as_given(self, tmp_path):
         assert resolve_wiki_dir(str(tmp_path)) == tmp_path
         assert resolve_wiki_dir(f"  {tmp_path}  ") == tmp_path
+
+    def test_what_is_in_the_way_of_a_folder(self, tmp_path):
+        page = tmp_path / "notes" / "Home.md"
+        assert docpages.folder_state(page.parent) == "missing"
+        page.parent.mkdir()
+        assert docpages.folder_state(page.parent) == "empty"
+        page.write_text("# Home", encoding="utf-8")
+        assert docpages.folder_state(page.parent) == ""
+        assert docpages.folder_state(page) == "file"
 
 
 class TestPageEditing:

@@ -4,7 +4,7 @@ import pytest
 
 from flograph.core import Frame, Graph, GraphError, NodeStatus, Page, Tile
 from flograph.core.serialization import (
-    SCHEMA_VERSION, graph_from_dict, graph_to_dict, load, save,
+    SCHEMA_VERSION, _layout_mark, graph_from_dict, graph_to_dict, load, save,
 )
 
 
@@ -94,6 +94,14 @@ def test_bad_json_rejected(registry, tmp_path):
     path = tmp_path / "broken.flograph"
     path.write_text("{not json")
     with pytest.raises(GraphError, match="invalid JSON"):
+        load(path, registry)
+
+
+def test_neither_a_bundle_nor_text(registry, tmp_path):
+    """A bundle whose first bytes are gone is one, or somebody's picture."""
+    path = tmp_path / "hole.flograph"
+    path.write_bytes(b"\0" * 80 + b"\xff\xfe\x99")
+    with pytest.raises(GraphError, match="or its beginning is damaged"):
         load(path, registry)
 
 
@@ -361,3 +369,79 @@ class TestWhatAFrameHoldsBack:
         graph.frame_holds["empty"] = []
         restored = graph_from_dict(graph_to_dict(graph), registry)
         assert restored.frame_holds == {"empty": []}
+
+
+class TestALockedStepInAFileFromTheReleaseBefore:
+    """That one drew a locked step in the corner of the canvas once the file
+    had been opened, and saved what the frames hold with it standing there."""
+
+    @staticmethod
+    def _held(registry, node, frame, others, seen):
+        """What a file says the frame `off` holds. `seen` ends the mark of a
+        file from a release that draws a locked step in its place."""
+        graph = {
+            "nodes": [{"id": "send", "type": "flograph.util.constant",
+                       "pos": [900, 300], "locked": True, **node}],
+            "frames": [{"id": "off", "rect": [400, 150, 900, 500],
+                        "active": False, **frame}, *others]}
+        graph["frames"][0]["holds_layout"] = _layout_mark(graph) + seen
+        return graph_from_dict({"schema": 1, "graph": graph},
+                               registry).frame_holds.get("off")
+
+    @pytest.mark.parametrize("node, frame, others, right", [
+        ({}, {"holds": []}, [], False),
+        ({"pos": [2000, 300]}, {"holds": ["send"]}, [], False),
+        ({"canvas": "tab"}, {"holds": [], "canvas": "tab"}, [], False),
+        ({}, {"holds": []}, [{"id": "lid", "rect": [0, 0, 60, 60],
+                              "collapsed": True, "members": ["send"],
+                              "member_frames": ["off"]}], False),
+        # and these are as good as they ever were
+        ({}, {"holds": ["send"]}, [], True),
+        ({"pos": [2000, 300]}, {"holds": []}, [], True),
+        # its middle is what counts: 30 right of its place, 25 below
+        ({"pos": [390, 140]}, {"holds": ["send"]}, [], True),
+        ({"pos": [1290, 300]}, {"holds": []}, [], True),
+        ({"locked": False}, {"holds": []}, [], True),
+        ({"canvas": "tab"}, {"holds": []}, [], True),
+        ({}, {"holds": [], "collapsed": True}, [], True),
+        ({"canvas": "tab"}, {"holds": ["send"], "own_canvas": "tab"}, [],
+         True),
+        ({}, {"holds": []}, [{"id": "lid", "rect": [0, 0, 60, 60],
+                              "collapsed": True, "members": ["send"]}], True),
+        ({}, {"holds": []}, [{"id": "lid", "rect": [0, 0, 60, 60],
+                              "collapsed": True, "member_frames": ["off"]}],
+         True),
+    ], ids=["lost", "taken in", "on a tab", "folded away with its frame",
+            "held", "elsewhere", "over the near edge", "over the far edge",
+            "not locked", "on another canvas", "folded", "a box",
+            "folded away elsewhere", "frame folded away without it"])
+    def test_it_is_believed_unless_it_cant_be_right(
+            self, registry, node, frame, others, right):
+        held = self._held(registry, node, frame, others, "")
+        assert held == (frame["holds"] if right else None)
+        # this release saw it where it stands, so there is nothing to doubt
+        assert self._held(registry, node, frame, others,
+                          "+locked") == frame["holds"]
+
+    def test_the_mark_is_the_one_that_release_writes(self):
+        assert _layout_mark({
+            "nodes": [{"id": "send", "pos": [900, 300]}],
+            "frames": [{"id": "off", "rect": [400, 150, 900, 500]}]}) == (
+                "909b1d857b85fa04")
+
+    def test_what_the_canvas_says_now_is_kept_as_it_is(self, registry):
+        """A card over the edge of the frame, by its place in it and by its
+        middle outside: only the canvas can tell."""
+        graph = Graph()
+        node = graph.add_node(
+            registry.instantiate("flograph.util.constant", pos=(100, 100)))
+        graph.add_frame(Frame(id="off", title="Off", active=False,
+                              rect=(0, 0, 300, 200)))
+        graph.frame_holds["off"] = []
+        plain = graph_to_dict(graph)["graph"]
+        assert plain["frames"][0]["holds_layout"] == _layout_mark(plain)
+        graph.set_locked(node.id, True)
+        for _ in range(2):      # and by a script that has no canvas to ask
+            data = json.loads(json.dumps(graph_to_dict(graph)))
+            graph = graph_from_dict(data, registry)
+            assert graph.frame_holds == {"off": []}

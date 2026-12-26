@@ -7,9 +7,9 @@ from dataclasses import dataclass
 from typing import Optional
 
 from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, QRectF, Qt, QTimer, Signal
-from PySide6.QtGui import (QColor, QFont, QFontMetricsF, QKeyEvent,
-                           QMouseEvent, QPainter, QPainterPath, QPen,
-                           QTransform)
+from PySide6.QtGui import (QColor, QFocusEvent, QFont, QFontMetricsF,
+                           QKeyEvent, QMouseEvent, QPainter, QPainterPath,
+                           QPen, QTransform)
 from PySide6.QtWidgets import (QApplication, QGraphicsView, QRubberBand,
                                QToolTip)
 
@@ -129,7 +129,7 @@ class NodeGraphView(ZoomPanGraphicsView):
 
         from .node_search import NodeSearchBar
         self.search_bar = NodeSearchBar(self)
-        self.search_bar.reveal_requested.connect(self.go_to_node)
+        self.search_bar.go_requested.connect(self.go_to_hit)
 
         # Edge-scroll while anything is being dragged (G3): hold a wire, a
         # node or a frame against a viewport border and the canvas glides
@@ -571,9 +571,19 @@ class NodeGraphView(ZoomPanGraphicsView):
 
     # -------------------------------------------------------------- find/goto
 
-    def open_search(self) -> None:
-        """Ctrl+F, or Edit > Find Node…"""
-        self.search_bar.open_bar()
+    def open_search(self, came_from: Optional[str] = None) -> None:
+        """Ctrl+F, or Edit > Find Node…, `came_from` a page that isn't a
+        canvas."""
+        self.search_bar.open_bar(came_from)
+
+    def go_to_hit(self, hit, _keep: bool = False) -> None:
+        """Bring the view to something Find found, for a view without a
+        window. The window takes this over: see ui/find_jump."""
+        kind, item_id = hit.place
+        go = {"node": self.go_to_node, "frame": self.go_to_frame,
+              "shape": self.go_to_shape}.get(kind)
+        if go is not None:
+            go(item_id)
 
     def go_to_node(self, node_id: str) -> bool:
         """Select one node and bring the view to it.
@@ -598,6 +608,7 @@ class NodeGraphView(ZoomPanGraphicsView):
             if frame_item is not None:
                 item = frame_item
         self._escape_fence_for(item)
+        self._let_go_of_card()
         scene.clearSelection()
         item.setSelected(True)
         if self.zoom < MIN_REVEAL_ZOOM:
@@ -607,13 +618,16 @@ class NodeGraphView(ZoomPanGraphicsView):
 
     def go_to_frame(self, frame_id: str) -> bool:
         """Select one frame and bring the view to it — the Navigator's jump
-        for a frame row, and for a node that is folded away inside one."""
+        for a frame row, and for a node that is folded away inside one. One
+        folded away itself is shown by the box it is in, as a node is."""
         from .node_search import MIN_REVEAL_ZOOM, REVEAL_ZOOM
         scene: NodeGraphScene = self.scene()
-        item = scene.frame_items.get(frame_id)
+        item = scene.frame_items.get(
+            scene.box_over("frame", frame_id) or frame_id)
         if item is None:
             return False
         self._escape_fence_for(item)
+        self._let_go_of_card()
         scene.clearSelection()
         item.setSelected(True)
         if self.zoom < MIN_REVEAL_ZOOM:
@@ -630,6 +644,7 @@ class NodeGraphView(ZoomPanGraphicsView):
         item = scene.shape_items.get(shape_id)
         if item is None:
             return False
+        self._let_go_of_card()
         scene.clearSelection()
         if not item.isVisible():
             return True
@@ -640,9 +655,44 @@ class NodeGraphView(ZoomPanGraphicsView):
         self.center_on_scene(item)
         return True
 
+    def _let_go_of_card(self) -> None:
+        """The table or box on a card that was clicked last is no longer the
+        one in use: Ctrl+C is for what is gone to now."""
+        scene = self.scene()
+        scene.setFocusItem(None)
+        if not scene.hasFocus():
+            # The search bar or a panel has the keyboard, and the scene would
+            # hand it back to the card afterwards. It notes which one as it
+            # loses the keyboard, so it is told that once more.
+            QApplication.sendEvent(scene, QFocusEvent(QEvent.FocusOut))
+
     # ------------------------------------------------------------ keyboard
 
+    def event(self, event) -> bool:
+        # With a shape to draw, Esc is for giving that up (keyPressEvent). In
+        # a run it is the window's Stop as well, which would get it first.
+        if (event.type() == QEvent.ShortcutOverride
+                and event.key() == Qt.Key_Escape
+                and self._shape_draw_kind is not None):
+            event.accept()
+            return True
+        # Tab on the canvas opens the search for a step (keyPressEvent). Qt
+        # would use it up to go into the first card, or without one to the
+        # next button of the window. In a card it does what it always did,
+        # and Shift+Tab is a way out.
+        if (event.type() == QEvent.KeyPress and event.key() == Qt.Key_Tab
+                and not event.modifiers()
+                and not self._proxy_widget_has_focus()):
+            self.keyPressEvent(event)
+            return True
+        return super().event(event)
+
     def keyPressEvent(self, event: QKeyEvent) -> None:
+        if (event.key() == Qt.Key_Escape
+                and self._shape_draw_kind is not None):
+            self._arm_shape_draw(None)
+            event.accept()
+            return
         if self._proxy_widget_has_focus():
             # A note editor or table cell is focused inside an embedded
             # widget — let it handle keys (backspace, arrows, letters)
@@ -650,10 +700,6 @@ class NodeGraphView(ZoomPanGraphicsView):
             super().keyPressEvent(event)
             return
         key = event.key()
-        if key == Qt.Key_Escape and self._shape_draw_kind is not None:
-            self._arm_shape_draw(None)
-            event.accept()
-            return
         # Before everything else, and only on a bare press: holding it with a
         # modifier down is somebody reaching for a different shortcut.
         # isAutoRepeat is mandatory — X11 and Wayland synthesise release/press

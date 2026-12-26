@@ -211,7 +211,7 @@ class TestGrid:
     def test_hidden_columns_are_left_out(self, qtbot, registry):
         bench, _graph = self._bench(qtbot, registry)
         view = bench.view
-        view.setColumnHidden(1, True)
+        view.model().hide_columns([1])
         _select_columns(view, [0, 1, 2])
         assert [c[0] for c in view.chart_columns()] == ["Region", "Cost"]
 

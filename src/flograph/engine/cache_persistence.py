@@ -20,12 +20,12 @@ and removes it.
 
 Blobs written since CACHE_SCHEMA 3 are zlib-compressed (level 1, from
 measurement — see flograph issue #26), and say so in a per-entry
-"codec" field. Reading never trusts the manifest on this point: the first
-byte of a pickle at protocol 2+ is always 0x80 and a zlib stream's never
-is, so `load_blob` sniffs and decompresses only when it must. That is what
-keeps every era of side-car readable forever — raw pickles from before
-compression existed, compressed blobs from after, and the mixed directory
-a project gets when the setting was off for a while and is on again.
+"codec" field. A large one is packed in pieces, on several threads (see
+`engine.blobs`). Reading never trusts the manifest on this point: the first
+bytes of a blob say which form it is in. That is what keeps every era of
+side-car readable forever — raw pickles from before compression existed,
+compressed blobs from after, and the mixed directory a project gets when the
+setting was off for a while and is on again.
 
 Loading is never fatal: a missing manifest, a schema mismatch, a stale
 fingerprint, or a corrupt/unpicklable blob just means that node is left
@@ -43,11 +43,11 @@ import copy
 import errno
 import functools
 import hashlib
-import io
 import json
 import os
 import pickle
 import shutil
+import sys
 import uuid
 import zipfile
 import zlib
@@ -67,7 +67,7 @@ from flograph.core.ports import is_flow
 from flograph.core.serialization import FLOGRAPH_VERSION, graph_to_dict
 from flograph.core.varlinks import uses_env
 
-from . import check_steps
+from . import blobs, check_steps
 from .cache import CacheEntry, OutputCache, Stored
 from .frames import normalize_strings
 from .runstats import RunHistory, RunRecord
@@ -85,7 +85,7 @@ CACHE_SCHEMA = 3
 # additive, its absence is handled, and a bump would have made every older
 # flograph throw away the whole cache of a project this one had saved.
 # "blob_id" (see cache.Stored.stamp) joined it later on the same terms, and
-# so did "searched" (see KeepOut), "made" (see plan_made) and, beside "nodes",
+# so did "looked_for" (see KeepOut), "made" (see plan_made) and, beside "nodes",
 # "reads" (plan_reads), "lost" (plan_lost) and a "made" for the nodes that
 # have no entry.
 SUPPORTED_SCHEMAS = (1, 2, 3)
@@ -96,6 +96,10 @@ SUPPORTED_SCHEMAS = (1, 2, 3)
 # level 9 occasional seconds for nothing, and lzma's ratio edge is paid for
 # with a 4x slower read on every project open. See flograph issue #26.
 CACHE_COMPRESS_LEVEL = 1
+
+#: From this size in memory a result is packed in pieces when compression is
+#: on. Below it there is no time to be won, and an older flograph can read it.
+LARGE_BYTES = 1_000_000
 
 
 def _with_post_script(reduced: tuple, script: str) -> Any:
@@ -142,6 +146,24 @@ class _OutputsPickler(pickle.Pickler):
         return (*reduced, state)
 
 
+class _StoredPickler(_OutputsPickler):
+    """_OutputsPickler for what goes into a project file. The file may be
+    opened where there is no pyarrow, so text that pyarrow holds is written in
+    a way that doesn't need it (see `engine.blobs`)."""
+
+    def __init__(self, fh: Any, large: bool, buffer_callback: Any = None) -> None:
+        super().__init__(fh, protocol=5, buffer_callback=buffer_callback)
+        # A step on another thread may be in the middle of importing pandas.
+        arrays = getattr(sys.modules.get("pandas"), "arrays", None)
+        self._held_text = getattr(arrays, "ArrowStringArray", ())
+        self._write_text = blobs.text_apart if large else blobs.text_plain
+
+    def reducer_override(self, obj: Any) -> Any:
+        if isinstance(obj, self._held_text) and blobs.is_sound(obj):
+            return self._write_text(obj)
+        return super().reducer_override(obj)
+
+
 def _figure(cls: Any, props: dict) -> Any:
     """A Plotly figure from what one was saved as, maybe by another Plotly.
 
@@ -163,17 +185,22 @@ def _figure(cls: Any, props: dict) -> Any:
 
 
 class _OutputsUnpickler(pickle.Unpickler):
-    """pickle.Unpickler that reads charts another Plotly saved (`_figure`)."""
+    """pickle.Unpickler that reads charts another Plotly saved (`_figure`),
+    and gives text back to pyarrow where that is installed."""
 
     def find_class(self, module: str, name: str) -> Any:
         found = super().find_class(module, name)
         if name in ("Figure", "FigureWidget") and module.startswith("plotly."):
             return functools.partial(_figure, found)
+        if name == "array" and module.startswith("pandas"):
+            return blobs.text_again
         return found
 
 
 def _dump(obj: Any, fh: Any) -> None:
-    """pickle.dump, keeping what flograph hangs on a figure (_OutputsPickler)."""
+    """pickle.dump, keeping what flograph hangs on a figure (_OutputsPickler).
+    For handing a value to another process or comparing it; what goes into a
+    project file goes through `_store`."""
     _OutputsPickler(fh, protocol=pickle.HIGHEST_PROTOCOL).dump(obj)
 
 
@@ -258,6 +285,26 @@ class _CountingSink:
 
     def flush(self) -> None:
         pass
+
+
+def _store(outputs: Any, fh: Any, compress: bool, large: bool,
+           watch: "secrets.Watch | None" = None) -> tuple[int, int]:
+    """Write one result to `fh` the way a project file holds it. Returns
+    `(raw_bytes, stored_bytes)`."""
+    if compress and large:
+        return blobs.dump(outputs, fh,
+                          functools.partial(_StoredPickler, large=True),
+                          CACHE_COMPRESS_LEVEL, watch)
+    if compress:
+        sink = _ZlibSink(fh, watch)
+        try:
+            _StoredPickler(sink, large).dump(outputs)
+        finally:
+            fh.write(sink.finish())
+        return sink.raw_bytes, sink.out_bytes
+    counter = _CountingSink(fh, watch)
+    _StoredPickler(counter, large).dump(outputs)
+    return counter.raw_bytes, counter.raw_bytes
 
 
 def save_failure_text(what: str, exc: BaseException) -> str:
@@ -1084,19 +1131,10 @@ def write_cache_plan(project_path: str | Path,
             # Streamed, not pickle.dumps() then write_bytes(): building the
             # whole blob in memory first doubles the cost of the largest
             # thing in the project at the moment it is least affordable.
-            # Compressed goes through _ZlibSink so streaming survives —
-            # and tallies both sizes as a side effect of going by.
             with open(tmp_path, "wb") as fh:
-                if compress:
-                    sink = _ZlibSink(fh)
-                    try:
-                        _dump(entry.outputs, sink)
-                    finally:
-                        fh.write(sink.finish())
-                    raw_bytes, disk_bytes = sink.raw_bytes, sink.out_bytes
-                else:
-                    _dump(entry.outputs, fh)
-                    raw_bytes = disk_bytes = fh.tell()
+                raw_bytes, disk_bytes = _store(
+                    entry.outputs, fh, compress,
+                    entry.memory_bytes >= LARGE_BYTES)
         except OSError:
             tmp_path.unlink(missing_ok=True)
             raise
@@ -1603,16 +1641,13 @@ def load_blob(project_path: str | Path, node_id: str) -> Any:
     off the GUI thread, one node at a time. Raises on any failure; the
     caller decides whether to skip or surface it.
 
-    The first byte says how the blob is stored, so every era reads forever:
-    a pickle at protocol 2+ always starts with 0x80 and a zlib stream never
-    does. Old side-cars written raw before compression existed, compressed
-    blobs since schema 3, and the mixed directory a project accumulates when
-    the setting was toggled — all one code path, and no trust placed in a
-    manifest that may be older or newer than its blobs."""
-    data = _stored_bytes(project_path, node_id)
-    if data[:1] != b"\x80":
-        data = zlib.decompress(data)
-    return _load(io.BytesIO(data))
+    The first bytes say how the blob is stored, so every era reads forever.
+    Old side-cars written raw before compression existed, compressed blobs
+    since schema 3, large ones in pieces, and the mixed directory a project
+    accumulates when the setting was toggled — all one code path
+    (`blobs.load`), and no trust placed in a manifest that may be older or
+    newer than its blobs."""
+    return blobs.load(_stored_bytes(project_path, node_id), _OutputsUnpickler)
 
 
 _stamps_read: dict[str, tuple] = {}
@@ -2171,8 +2206,12 @@ class KeepOut:
         known what they were, and a frozen one is searched again the first
         time: its name may have a new value by now, and nothing else would
         make that step run again.
+
+        Builds from before results were stored in pieces said this under
+        "searched", and said it as well of one in pieces, which they can't
+        read. So that word counts for nothing.
         """
-        names, blob_id = stored.get("searched"), stored.get("blob_id")
+        names, blob_id = stored.get("looked_for"), stored.get("blob_id")
         if not isinstance(blob_id, str) or not isinstance(names, list) \
                 or any(name not in names for name in self.names):
             return False
@@ -2185,7 +2224,7 @@ class KeepOut:
         if len(_SEARCHED_FOR) > 20_000:
             _SEARCHED_FOR.clear()
         _SEARCHED_FOR[blob_id] = self.values
-        return {"searched": list(self.names)} if self.names else {}
+        return {"looked_for": list(self.names)} if self.names else {}
 
     def clean(self, node_id: str, outputs: Any) -> Any:
         node = self.configs.get(node_id)
@@ -2204,37 +2243,42 @@ class KeepOut:
     def passes(self, prev: "Any", node_id: str) -> bool:
         """Whether a blob from a file nobody searched may be copied on.
 
-        Costs a read of the blob, once: the copy is marked as searched. A
-        damaged one passes, for the copy itself to find out and deal with.
+        Costs a read of the blob, once: the copy is marked as searched. One
+        that the file has damaged passes, for the copy itself to find out and
+        deal with. One that arrived whole and still can't be read does not:
+        nobody can say what is in it.
         """
         if node_id not in self.configs and not self.values:
             return True
+        watch = secrets.Watch(self.needles)
         try:
-            if node_id in self.configs:
-                data = prev.blob_bytes(node_id)
-                if data[:1] != b"\x80":
-                    data = zlib.decompress(data)
-                outputs = _load(io.BytesIO(data))
-                if self.clean(node_id, outputs) is not outputs:
-                    return False
-            watch = secrets.Watch(self.needles)
             with prev.blob_open(node_id) as src:
-                chunk = src.read(1 << 20)
-                unpack = (None if chunk[:1] == b"\x80"
-                          else zlib.decompressobj())
-                while chunk and not watch.found:
-                    watch.feed(chunk if unpack is None
-                               else unpack.decompress(chunk))
-                    chunk = src.read(1 << 20)
-            return not watch.found
+                try:
+                    for chunk in blobs.chunks(src):
+                        watch.feed(chunk)
+                        if watch.found:
+                            return False
+                except blobs.Unreadable:
+                    while src.read(1 << 20):
+                        pass        # raises at the end if the file is damaged
+                    return False
         except (OSError, zipfile.BadZipFile, zlib.error, EOFError):
             return True
         except Exception:
+            return False
+        if watch.found:
+            return False
+        if node_id not in self.configs:
+            return True
+        try:
+            outputs = blobs.load(prev.blob_bytes(node_id), _OutputsUnpickler)
+        except Exception:
             return False        # an LLM Config that won't load: it is free to re-run
+        return self.clean(node_id, outputs) is outputs
 
 
 def _pickle_blob(writer: "container.BundleWriter", node_id: str,
-                 outputs: Any, compress: bool,
+                 outputs: Any, compress: bool, large: bool,
                  watch: "secrets.Watch | None" = None) -> tuple[int, int]:
     """Stream one entry's outputs into a bundle member. Returns
     `(raw_bytes, stored_bytes)`. Raises `OSError` on a full disk (the
@@ -2242,16 +2286,7 @@ def _pickle_blob(writer: "container.BundleWriter", node_id: str,
     (the caller skips that entry). `watch` sees the bytes before they are
     compressed."""
     with writer.open_blob(node_id) as dst:
-        if compress:
-            sink = _ZlibSink(dst, watch)
-            try:
-                _dump(outputs, sink)
-            finally:
-                dst.write(sink.finish())
-            return sink.raw_bytes, sink.out_bytes
-        counter = _CountingSink(dst, watch)
-        _dump(outputs, counter)
-        return counter.raw_bytes, counter.raw_bytes
+        return _store(outputs, dst, compress, large, watch)
 
 
 def _copy_stored(writer: "container.BundleWriter", prev: "Any",
@@ -2262,7 +2297,7 @@ def _copy_stored(writer: "container.BundleWriter", prev: "Any",
     propagates."""
     try:
         src = prev.blob_open(node_id)
-    except OSError:
+    except (OSError, zipfile.BadZipFile):       # damaged where it begins
         return -1
     with src:
         return writer.copy_blob(src, node_id)
@@ -2282,10 +2317,8 @@ def _stored_entries(source: "Any") -> dict[str, dict]:
 def _read_back(source: "Any", where: Stored) -> "dict | None":
     """One result out of a saved file, or None if it won't load."""
     try:
-        data = source.blob_bytes(where.node_id)
-        if data[:1] != b"\x80":
-            data = zlib.decompress(data)
-        outputs = where.pick(normalize_strings(_load(io.BytesIO(data))))
+        outputs = where.pick(normalize_strings(blobs.load(
+            source.blob_bytes(where.node_id), _OutputsUnpickler)))
     except Exception:
         return None
     return outputs if isinstance(outputs, dict) else None
@@ -2365,7 +2398,7 @@ def _write_planned_blobs(writer: "container.BundleWriter",
                 **{key: stored[key] for key in ("codec", "raw_bytes")
                    if key in stored},
                 "disk_bytes": size, "blob_id": blob_id,
-                **({"searched": stored["searched"]} if searched
+                **({"looked_for": stored["looked_for"]} if searched
                    else keep_out.searched(blob_id))}
             tick()
             continue
@@ -2387,7 +2420,7 @@ def _write_planned_blobs(writer: "container.BundleWriter",
         try:
             raw_bytes, disk_bytes = _pickle_blob(
                 writer, node_id, keep_out.clean(node_id, outputs),
-                compress, watch)
+                compress, entry.memory_bytes >= LARGE_BYTES, watch)
         except OSError:
             raise
         except Exception:

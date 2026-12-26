@@ -691,6 +691,51 @@ class TestFrames:
         assert outcome.code == 2 and outcome.made == {}
         assert 'The frame "Not yet" is switched off' in outcome.err
 
+    @pytest.mark.parametrize("flags, state", [
+        ({"active": False}, "is switched off"),
+        ({"manual": True}, "runs only when asked")])
+    def test_a_locked_step_the_release_before_lost(
+            self, qtbot, registry, flow, monkeypatch, tmp_path, flags, state):
+        """Once it had opened and saved the file, that said the frame holds
+        nothing, and the step ran."""
+        from flograph.ui import mainwindow
+
+        def as_the_release_before(graph):
+            for frame in graph["frames"]:
+                mark, _, seen = frame["holds_layout"].partition("+")
+                assert seen
+                frame["holds_layout"] = mark
+        inside = flow.add("inside")
+        flow.graph.move_node(inside.id, (900, 300))
+        flow.graph.set_locked(inside.id, True)
+        flow.add("outside")
+        flow.frame("Not yet", inside, rect=(400, 150, 900, 500), **flags)
+        flow.engine = ExecutionEngine(flow.graph)
+        flow.save()
+        edit(flow.path, as_the_release_before)
+        assert flow.headless().made == {"outside": 1}       # saved just once
+
+        edit(flow.path, lambda graph: graph["frames"][0].update(holds=[]))
+        outcome = flow.headless()
+        assert outcome.code == 2 and outcome.made == {}
+        assert f'The frame "Not yet" {state}' in outcome.err
+        assert "in flograph and save it once" in outcome.err
+
+        monkeypatch.setattr(
+            mainwindow, "QSettings",
+            lambda *a, **k: QSettings(str(tmp_path / "s.ini"),
+                                      QSettings.IniFormat))
+        window = mainwindow.MainWindow(registry)
+        window.confirm_close = False
+        qtbot.addWidget(window)
+        assert window.open_path(str(flow.path), confirm=False)
+        assert window.undo_stack.isClean() and not window.isWindowModified()
+        assert window._save()
+        qtbot.waitUntil(lambda: window._cache_save_signals is None,
+                        timeout=20000)
+        outcome = flow.headless()
+        assert outcome.code == 0 and outcome.made == {"outside": 1}
+
     def test_a_folded_one_already_says(self, flow):
         outer, inner, outside = map(flow.add, ("outer", "inner", "outside"))
         flow.frame("Outer", active=False, collapsed=True, members=[outer.id],

@@ -82,7 +82,9 @@ class SignInDialog(QDialog):
         super().__init__(parent)
         self.setWindowTitle("Sign In to Package Index")
         #: said before a password is typed, not after it has gone
-        self.risk_label = QLabel("⚠ " + risk if risk else "")
+        # a child at once: it is shown before the dialog has a layout, and
+        # without a parent that is a window of its own
+        self.risk_label = QLabel("⚠ " + risk if risk else "", self)
         self.risk_label.setObjectName("sign_in_risk")
         self.risk_label.setTextFormat(Qt.PlainText)
         self.risk_label.setWordWrap(True)

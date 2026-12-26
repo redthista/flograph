@@ -1,9 +1,12 @@
 """Editing pages and navigation in the Markdown Wiki card."""
 
+import threading
+
 import pytest
 from PySide6.QtCore import QUrl
 from PySide6.QtWidgets import QMessageBox
 
+from flograph.core.docpages import WikiFolder
 from flograph.ui.wiki.view import WikiView, _NavEditor, _SLUG_ROLE
 
 
@@ -164,6 +167,113 @@ class TestWikiEditing:
 
         assert view._edit.isHidden()
         assert view._readonly_reason.text() == "The bundled handbook is read-only"
+
+    def test_a_missing_folder_is_named_and_the_handbook_stays_away(
+            self, qtbot, tmp_path):
+        """flograph issue #191: a flow opened on a PC without the card's
+        folder showed flograph's own handbook as if it were the notes."""
+        folder = tmp_path / "Sales guide"
+        view = WikiView(folder=str(folder), editable=True)
+        qtbot.addWidget(view)
+        moved = []
+        view.page_changed.connect(moved.append)
+        view.show_page("setup")         # the page the card was left on
+
+        said = view.browser.toPlainText()
+        assert "not on this PC" in said and str(folder) in said
+        assert "Notes folder" in said
+        assert view.nav.topLevelItemCount() == 0
+        assert view._readonly_reason.isHidden() and view._edit.isHidden()
+        assert moved == []              # or the flow would forget the page
+
+        folder.mkdir()                  # the folder is sent after all
+        (folder / "Setup.md").write_text("# Setup\nHow to", encoding="utf-8")
+        view.set_folder(str(folder))
+        view.show_page("setup")
+        assert "How to" in view.browser.toPlainText()
+        assert not view._edit.isHidden()
+
+    def test_a_file_in_place_of_a_folder_is_called_one(self, qtbot, tmp_path):
+        """flograph issue #191: it was "not on this PC"."""
+        page = tmp_path / "Home.md"
+        page.write_text("# Home", encoding="utf-8")
+        view = WikiView(folder=str(page), editable=True)
+        qtbot.addWidget(view)
+
+        said = view.browser.toPlainText()
+        assert "is a file" in said and str(page) in said
+        assert "not on this PC" not in said
+        assert view._edit.isHidden() and view._manage_pages.isHidden()
+
+    def test_a_folder_that_comes_or_goes_is_seen_at_the_next_look(
+            self, qtbot, tmp_path):
+        folder = tmp_path / "Sales guide"
+        view = WikiView(folder=str(folder), page="setup", editable=True)
+        qtbot.addWidget(view)
+        moved = []
+        view.page_changed.connect(moved.append)
+
+        folder.mkdir()                  # pages are still being copied in
+        view.look_again()
+        qtbot.waitUntil(
+            lambda: "Nothing here" in view.browser.toPlainText())
+
+        (folder / "Home.md").write_text("# Home", encoding="utf-8")
+        (folder / "Setup.md").write_text("# Setup\nHow to", encoding="utf-8")
+        view.look_again()
+        qtbot.waitUntil(lambda: "How to" in view.browser.toPlainText())
+        assert set(view._slug_items) == {"home", "setup"}
+
+        folder.rename(tmp_path / "Elsewhere")
+        view.browser.show_page("home")          # no error, and no old text
+        assert "Page not found" in view.browser.toPlainText()
+        view.look_again()
+        qtbot.waitUntil(
+            lambda: "not on this PC" in view.browser.toPlainText())
+        assert moved == []              # the reader turned none of these
+
+    def test_a_look_is_not_made_by_the_window(self, qtbot, tmp_path,
+                                              monkeypatch):
+        """A drive that is switched off takes half a minute to say so."""
+        (tmp_path / "Home.md").write_text("# Home", encoding="utf-8")
+        view = WikiView(folder=str(tmp_path))
+        qtbot.addWidget(view)
+        asked, answer = [], threading.Event()
+
+        def slow(_folder):
+            asked.append(threading.current_thread())
+            answer.wait(20)
+            # it went after the first look at it
+            return "" if len(asked) == 1 else "missing"
+
+        monkeypatch.setattr("flograph.ui.wiki.view.folder_state", slow)
+        for _ in range(4):
+            view.look_again()           # Run, and Run, and the mouse
+        assert "Home" in view.browser.toPlainText()
+        answer.set()
+        qtbot.waitUntil(
+            lambda: "not on this PC" in view.browser.toPlainText())
+        assert len(asked) == 2
+        assert threading.main_thread() not in asked
+
+    def test_a_look_leaves_an_open_editor_alone(self, wiki, tmp_path,
+                                                monkeypatch):
+        monkeypatch.setattr(QMessageBox, "exec", lambda *a: pytest.fail(
+            "a question nobody asked for"))
+        other = tmp_path / "other"
+        other.mkdir()
+        (other / "Home.md").write_text("# Another", encoding="utf-8")
+        wiki._edit.click()
+        wiki.editor.setPlainText("half a sentence")
+
+        wiki._ask = lambda: WikiFolder(str(other))
+        wiki.look_again()
+        assert wiki._editing
+        assert wiki.editor.toPlainText() == "half a sentence"
+
+        wiki._leave_editor(discard=True)
+        wiki.look_again()
+        assert "Another" in wiki.browser.toPlainText()
 
     def test_help_view_stays_read_only_without_an_explanation_label(self, qtbot):
         view = WikiView()

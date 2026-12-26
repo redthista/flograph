@@ -250,6 +250,48 @@ class TestUpdateToast:
         assert opened == [True]
 
 
+def _a_notice(host):
+    update_check.NoticeToast(host, "Results changed", "Click to see which",
+                             name="notice").show_in_corner()
+
+
+def _a_rule(host):
+    from flograph.ui.properties.table_rule_wizard import RuleBuilder
+    RuleBuilder(["jan", "feb"], host)
+
+
+def _a_sign_in(host):
+    from flograph.ui.packages_dialog import SignInDialog
+    SignInDialog("jfrog.example.com", risk="Not encrypted", parent=host)
+
+
+@pytest.mark.parametrize("make", [_a_notice, _a_rule, _a_sign_in])
+def test_no_part_of_it_is_a_window_of_its_own(qtbot, make):
+    """A part that was shown before it was put in its place flashed as a
+    little window, and took the keyboard from the one being typed in."""
+    from PySide6.QtCore import QEvent, QObject
+    from PySide6.QtWidgets import QApplication, QMainWindow, QWidget
+
+    class Watch(QObject):
+        windows = []
+
+        def eventFilter(self, obj, event):
+            if (event.type() == QEvent.Show and isinstance(obj, QWidget)
+                    and obj.isWindow()):
+                self.windows.append(type(obj).__name__)
+            return False
+
+    host = QMainWindow()
+    qtbot.addWidget(host)
+    watch = Watch()
+    QApplication.instance().installEventFilter(watch)
+    try:
+        make(host)
+    finally:
+        QApplication.instance().removeEventFilter(watch)
+    assert watch.windows == []
+
+
 # ----------------------------------------------------- settings surface
 
 @pytest.fixture(scope="module")

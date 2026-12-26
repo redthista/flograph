@@ -6,6 +6,8 @@ two-thirds more memory for identical data. Converting it is worth doing on the
 way back off disk — but only as a change of *storage*. The tests that matter
 here are the ones pinning what must NOT change.
 """
+import collections
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -93,6 +95,18 @@ class TestMeaningDoesNotChange:
         out = normalize_strings(df)
         assert out["n"].dtype == np.int64
         assert out["f"].dtype == np.float64
+
+    def test_a_container_that_is_more_than_a_plain_one_stays_itself(self):
+        """A step below asked for what a plain dict or tuple can't do, and
+        stopped once the project had been opened again."""
+        class Names(list):
+            pass
+        point = collections.namedtuple("Point", "x y")(1, 2)
+        for value in (collections.Counter("aab"), point, Names("ab"),
+                      collections.defaultdict(int, a=1),
+                      collections.OrderedDict(a=1)):
+            back = normalize_strings({"value": value})["value"]
+            assert type(back) is type(value) and back == value
 
 
 class TestNeverRaises:

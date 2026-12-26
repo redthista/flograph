@@ -13,7 +13,6 @@ from typing import Optional
 
 from PySide6.QtCore import QRectF, Signal
 from PySide6.QtGui import QUndoStack
-from PySide6.QtWidgets import QGraphicsScene
 
 from flograph.core import Graph, Tile
 
@@ -21,11 +20,11 @@ from .. import catch_up
 from ..commands import (
     MoveResizeTileCommand, RemoveTileCommand, SetPageMaximizedTileCommand,
 )
-from ..canvas.scene import ContentFittedSceneRect
+from ..canvas.scene import CanvasScene, ContentFittedSceneRect
 from .tile_item import TileItem
 
 
-class DashboardScene(QGraphicsScene, ContentFittedSceneRect):
+class DashboardScene(CanvasScene, ContentFittedSceneRect):
     button_fired = Signal(str)  # node_id — an Action Button tile was clicked
     page_link_clicked = Signal(str)  # page_id from a Page Links tile, or a
                                      # Note tile's `page:` link text
@@ -149,7 +148,7 @@ class DashboardScene(QGraphicsScene, ContentFittedSceneRect):
             # worker thread segfaults deleting a widget. Later rather than
             # now, because a removal can start inside the tile's own event
             # handling. See visual_preview.tile_pixmap.
-            item.deleteLater()
+            self.destroy(item)
             self.queue_view_fit()
 
     def set_animations_playing(self, playing: bool) -> None:
@@ -276,8 +275,16 @@ class DashboardScene(QGraphicsScene, ContentFittedSceneRect):
 
     def _on_node_presence_changed(self, node_or_id) -> None:
         node_id = getattr(node_or_id, "id", node_or_id)
+        node = self.graph.nodes.get(node_id)
         for item in self._tiles_for(node_id):
-            item.refresh_content()
+            if node is None or node is item.made_for:
+                item.refresh_content()
+                continue
+            # An update of a component put another step under this id, or
+            # undo took it away again. What a tile holds is built for one
+            # step, so this one gets a tile of its own.
+            self._on_tile_removed(self.page_id, item.tile.id)
+            self._on_tile_added(self.page_id, item.tile)
 
     def _on_dirty_changed(self, node_id: str, dirty: bool) -> None:
         for item in self._tiles_for(node_id):

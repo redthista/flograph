@@ -38,6 +38,7 @@ from flograph.engine.runstats import (NodePair, NodeRun, RunComparison,
 
 from . import theme
 from .resource_monitor import format_bytes, format_seconds
+from .table_copy import copy_on_ctrl_c
 from flograph.ui import theme as _theme  # noqa: E402
 
 REFRESH_MS = 1000
@@ -395,6 +396,7 @@ class RunTab(QWidget):
 
         self.table = QTableWidget(0, len(self.COLUMNS))
         self.table.setHorizontalHeaderLabels(self.COLUMNS)
+        copy_on_ctrl_c(self.table)
         self.table.setSortingEnabled(True)
         self.table.setAlternatingRowColors(True)
         self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
@@ -720,6 +722,7 @@ class GraphTab(QWidget):
 
         self.table = QTableWidget(0, len(self.COLUMNS))
         self.table.setHorizontalHeaderLabels(self.COLUMNS)
+        copy_on_ctrl_c(self.table)
         self.table.setSortingEnabled(True)
         self.table.setAlternatingRowColors(True)
         self.table.setSelectionBehavior(QAbstractItemView.SelectRows)

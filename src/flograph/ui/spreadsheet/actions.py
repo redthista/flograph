@@ -1018,6 +1018,13 @@ class SheetActions(QObject):
 
     def refresh(self) -> None:
         """Re-read which commands apply right now."""
+        self._view._answers = {}        # see view._once_a_refresh
+        try:
+            self._read_again()
+        finally:
+            self._view._answers = None
+
+    def _read_again(self) -> None:
         self._watch_stack()
         for name, rule in self._rules.items():
             try:

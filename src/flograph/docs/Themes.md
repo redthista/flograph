@@ -82,9 +82,11 @@ What a theme can say about states today, and where it comes from:
 
 A broken node also carries a ⚠ in its title; a wire being dragged to an
 incompatible port is dashed as well as red; a node's state shows in a light
-*and* in its position in the run. Status lights by themselves are still colour
-only (red/green): if that matters to you, the Preview and the contrast checks
-help you pick a pair that differs in lightness as well as hue.
+*and* in its position in the run. The light of a step that stopped has a cross
+on it, one that is out of date is hollow, and one that left something out is a
+triangle. The others are told apart by colour only, and so is a stopped step on
+the minimap: if that matters to you, the Preview and the contrast checks help
+you pick colours that differ in lightness as well as hue.
 
 ## The redesign's palette
 

@@ -44,7 +44,7 @@ from flograph.core.report import (IMAGE_TOKEN, IMAGE_TOKEN_URL,
                                   nodes_labelled, replace_columns,
                                   replace_embeds, unrun_embed)
 from flograph.ui.emoji_font import with_emoji
-from flograph.ui.stopped import WHERE, stopped_step
+from flograph.ui.stopped import STOPPED, WHERE, matter, stopped_step
 
 # Default rendered width of an embedded figure, in points: the printable
 # width of A4 portrait at the margins export.py uses (210mm - 2x15mm).
@@ -752,11 +752,13 @@ def _no_result(graph, node, ref: str) -> str:
     step = stopped_step(graph, node)
     if step is None:
         return unrun_embed(ref)
+    why = matter(graph, step)
+    where = f" {WHERE}" * (why == STOPPED)
     if step is node:
-        return (f"> **⚠ “{ref}” stopped**, so there is nothing to show "
-                f"here. {WHERE}")
+        return (f"> **⚠ “{ref}” {why}**, so there is nothing to show "
+                f"here.{where}")
     return (f"> **⚠ “{ref}” has nothing to show** — it waits for "
-            f"“{escape_markdown(step.label)}”, which stopped. {WHERE}")
+            f"“{escape_markdown(step.label)}”, which {why}.{where}")
 
 
 def by_label(graph, cache):

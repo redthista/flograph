@@ -43,11 +43,7 @@ class PasteSpecialDialog(QDialog):
         super().__init__(parent)
         self._view = view
         self._model = model = view.sheet_model()
-        self._values, self._sources, self._origin = view.clipboard_cells()
-        rect = view._selection_rect()
-        self._at = (rect[0], rect[1]) if rect else (0, 0)
-        self._fill_to = ((rect[2] - rect[0] + 1, rect[3] - rect[1] + 1)
-                         if rect else None)
+        self._values, self._sources, self._came_from = view.clipboard_cells()
         self.setWindowTitle("Paste Special")
 
         layout = QVBoxLayout(self)
@@ -168,19 +164,17 @@ class PasteSpecialDialog(QDialog):
     def block(self) -> list:
         model = self._model
         choice = self.chosen()
+        self._rows, self._cols = self._view.special_places(
+            self._values, choice["transpose"])
         if choice["what"] == "formats":
             # only the look changes: every value stays as it is
-            shape = special_block(
-                values=self._values, at=self._at, fill_to=self._fill_to,
-                target=lambda r, c: ("", None),
-                transpose=choice["transpose"])
-            return [[None] * len(row) for row in shape]
+            return [[None] * len(self._cols) for _ in self._rows]
         return special_block(
-            values=self._values, sources=self._sources, origin=self._origin,
-            at=self._at, fill_to=self._fill_to,
+            values=self._values, sources=self._sources,
+            came_from=self._came_from, places=(self._rows, self._cols),
             target=lambda r, c: (model.cell_source(r, c),
                                  model.computed_value(r, c)),
-            **self.chosen())
+            **choice)
 
     def _refresh(self, *_args) -> None:
         choice = self.chosen()
@@ -196,14 +190,14 @@ class PasteSpecialDialog(QDialog):
             choice["what"], choice["op"], choice["skip_blanks"],
             choice["transpose"], self._sources is not None))
         block = self.block()
-        rows = len(block)
-        cols = max((len(r) for r in block), default=0)
-        row0, col0 = self._at
+        rows, cols = self._rows, self._cols
+        grows = (rows[-1] >= self._model.rowCount()
+                 or cols[-1] >= self._model.columnCount())
         self.where.setText(
-            f"Pasting {_count(rows, 'row')} × {_count(cols, 'column')} "
-            f"starting at {self._column_name(col0)}, row {row0 + 1}"
-            + (" — the table grows to fit." if self._grows(rows, cols)
-               else "."))
+            f"Pasting {_count(len(rows), 'row')} × "
+            f"{_count(len(cols), 'column')} starting at "
+            f"{self._column_name(cols[0])}, row {rows[0] + 1}"
+            + (" — the table grows to fit." if grows else "."))
         self._fill_preview(block)
         QTimer.singleShot(0, self, self._fit)
 
@@ -211,13 +205,9 @@ class PasteSpecialDialog(QDialog):
         columns = self._model.sheet.columns
         return columns[col].name if col < len(columns) else "a new column"
 
-    def _grows(self, rows: int, cols: int) -> bool:
-        return (self._at[0] + rows > self._model.rowCount()
-                or self._at[1] + cols > self._model.columnCount())
-
     def _fill_preview(self, block) -> None:
         model = self._model
-        row0, col0 = self._at
+        rows, cols = self._rows, self._cols
         shown_rows = min(len(block), _PREVIEW_ROWS)
         shown_cols = min(max((len(r) for r in block), default=0),
                          _PREVIEW_COLS)
@@ -226,16 +216,16 @@ class PasteSpecialDialog(QDialog):
         table.setRowCount(shown_rows)
         table.setColumnCount(shown_cols)
         table.setHorizontalHeaderLabels(
-            [self._column_name(col0 + j) for j in range(shown_cols)])
+            [self._column_name(c) for c in cols[:shown_cols]])
         table.setVerticalHeaderLabels(
-            [str(row0 + i + 1) for i in range(shown_rows)])
+            [str(r + 1) for r in rows[:shown_rows]])
         bold = QFont(table.font())
         bold.setBold(True)
         changed = 0
         for i in range(shown_rows):
             for j in range(shown_cols):
                 new = block[i][j] if j < len(block[i]) else None
-                old = model.cell_source(row0 + i, col0 + j)
+                old = model.cell_source(rows[i], cols[j])
                 item = QTableWidgetItem(old if new is None else new)
                 if new is None or new == old:
                     item.setForeground(QColor("#8b909c"))
@@ -279,7 +269,8 @@ def _count(n: int, noun: str) -> str:
 
 def paste_special(view) -> None:
     model = view.sheet_model()
-    if model is None or model.read_only or view.clipboard_cells() is None:
+    if (model is None or model.read_only or view.clipboard_cells() is None
+            or view.paste_places(1, 1) is None):
         return
     dialog = PasteSpecialDialog(view, real_window(view))
     if dialog.exec():

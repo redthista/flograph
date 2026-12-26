@@ -2548,11 +2548,72 @@ def named(graph) -> dict[str, str]:
     return {v: name for v, name in out.items() if len(v) >= SHORTEST}
 
 
+# In a User Form's fields, "name|password|label|default", the default: the
+# form shows it as dots. A column in quotes may have a | in it.
+_FORM_COLUMN = r'(?:"(?:[^"\n]|"")*"[^|\n]*|[^|\n]*)'
+_DOTTED = re.compile(
+    rf'^({_FORM_COLUMN}\|[ \t]*"?password[ \t]*\*?"?[ \t]*\|{_FORM_COLUMN}\|)'
+    rf'({_FORM_COLUMN})', re.IGNORECASE | re.MULTILINE)
+
+
+def _shows_dots(node, spec) -> bool:
+    """Whether the box on a control's card shows dots instead of the value, as
+    a Text step's does with "Hide what is typed" on. Whoever ticked that
+    doesn't want to see it anywhere else either."""
+    if spec.name != "value" or node.spec.card != "control":
+        return False
+    masked = node.spec.param("mask")
+    return masked is not None and bool(node.params.get("mask", masked.default))
+
+
+def without_dotted(node, spec, value):
+    """A step's setting with a mark for what its card shows as dots: all of
+    it, or the defaults of the password fields in a User Form's. A
+    `${env:NAME}` stays, which is where the password is and not what it is."""
+    def cover(text: str) -> str:
+        return text if not text.strip() or only_refers(text) else mark(text)
+
+    if not isinstance(value, str):
+        return value
+    if _shows_dots(node, spec):
+        return cover(value)
+    if node.spec.card == "form" and spec.name == "fields":
+        return _DOTTED.sub(lambda found: found[1] + cover(found[2]), value)
+    return value
+
+
+def in_dots(node) -> Iterable[str]:
+    """What was typed into a step and is shown as dots on its card: see
+    `without_dotted`. For a User Form also what was submitted last."""
+    for spec in node.spec.params:
+        if _shows_dots(node, spec):
+            yield str(node.params.get(spec.name, spec.default) or "")
+    if node.spec.card != "form":
+        return
+    from .core.form import parse_form_schema
+    try:
+        entry = json.loads(node.params.get("value") or "{}")
+    except (TypeError, ValueError):
+        entry = {}
+    # a line at a time: one with a mistake in it says nothing of the others
+    for line in str(node.params.get("fields") or "").splitlines():
+        try:
+            fields = parse_form_schema(line)
+        except ValueError:
+            continue
+        for field in fields:
+            if field.kind == "password":
+                yield field.default
+                if isinstance(entry, dict):
+                    yield str(entry.get(field.name) or "")
+
+
 def typed(graph) -> frozenset[str]:
-    """The secrets typed into the flow: in password boxes, in addresses,
-    headers and code, and in the variables used in any of those. Not one that
-    is an ordinary word, number or name: that is masked where it was typed,
-    and would hide a column if it were looked for elsewhere."""
+    """The secrets typed into the flow: in password boxes and others that show
+    dots, in addresses, headers and code, and in the variables used in any of
+    those. Not one that is an ordinary word, number or name: that is masked
+    where it was typed, and would hide a column if it were looked for
+    elsewhere."""
     out: set[str] = set()
     for node in graph.nodes.values():
         for spec, value in _texts(node):
@@ -2560,6 +2621,7 @@ def typed(graph) -> frozenset[str]:
                 out |= found_in(value, strict=about_headers(spec.name))
             elif "${" not in value:
                 out.add(value.strip())
+        out.update(text.strip() for text in in_dots(node) if "${" not in text)
         if node.forked or not node.type_id.startswith("flograph."):
             out |= found_in(node.source or "", code=True)
     _names, said = _referred(graph)

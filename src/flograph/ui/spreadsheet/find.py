@@ -118,11 +118,8 @@ class FindDialog(QDialog):
             return
         cells = None
         if self.in_selection.isChecked():
-            rect = view._selection_rect()
-            if rect is not None:
-                r0, c0, r1, c1 = rect
-                cells = [(r, c) for r in range(r0, r1 + 1)
-                         for c in range(c0, c1 + 1)]
+            rows, cols = view.selected_block() or ((), ())
+            cells = [(r, c) for r in rows for c in cols]
         count = model.replace_all(text, self.replace_edit.text(),
                                   cells=cells, **self._options())
         self.status.setText(

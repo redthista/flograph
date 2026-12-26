@@ -8,6 +8,7 @@ pickers populated from whatever DataFrames actually feed a node.
 from __future__ import annotations
 
 import sys
+from pathlib import PurePath
 from typing import TYPE_CHECKING
 
 from flograph.core import Graph, dates
@@ -15,6 +16,7 @@ from flograph.core import Graph, dates
 from .cache import OutputCache
 
 if TYPE_CHECKING:  # the slicer's option model — imported lazily at runtime
+    from flograph.core.docpages import WikiFolder
     from flograph.core.slicer import SlicerOptions
 
 
@@ -147,6 +149,63 @@ def control_upstream(graph: Graph, cache: OutputCache,
     # an elementwise comparison, whose truth is an error
     return {k: v for k, v in resolved.items()
             if v is not None and not (isinstance(v, str) and v == "")}
+
+
+def wiki_folder(graph: "Graph | None", cache: "OutputCache | None",
+                node) -> "WikiFolder":
+    """The folder a Markdown Wiki step shows: what is wired in, or else its
+    own setting with every `${name}` filled in.
+
+    One answer for the card and the tile, and one that owns up: until the
+    folder is known it says what it waits for. The handbook in its place
+    would pass for the notes, and "not on this PC" would be untrue."""
+    from flograph.core.docpages import WikiFolder
+    from flograph.core.varlinks import (PATTERN, VariableError,
+                                        provided_values, providers,
+                                        substitute, var_problem)
+
+    def waits_for(what: str, source) -> "WikiFolder":
+        return WikiFolder(why=f"{what} the step **{source.label}**, " + (
+            "whose result is not kept. Turn **Drop Output** off for it."
+            if source.released else
+            "which has to run first. Press **Run**."))
+
+    def outputs(source) -> dict:
+        entry = cache.get(source.id) if cache is not None else None
+        return entry.outputs if entry is not None else {}
+
+    conn = (graph.input_connection(node.id, "folder")
+            if graph is not None else None)
+    if conn is not None:
+        source = graph.nodes[conn.src_node]
+        given = outputs(source)
+        if conn.src_port not in given:
+            return waits_for("The folder comes from", source)
+        wired = given[conn.src_port]
+        if isinstance(wired, (str, PurePath)) and str(wired).strip():
+            return WikiFolder(str(wired), giver=source.label)
+    folder = str(node.params.get("folder", "") or "")
+    if graph is None or not PATTERN.search(folder):
+        return WikiFolder(folder)
+    # Not graph.var_sources: that is brought up to date after the card has
+    # heard that its setting changed.
+    values: dict = {}
+    by_name = providers(graph)
+    for from_env, name in PATTERN.findall(folder):
+        givers = by_name.get(name, ())
+        if from_env or len(givers) != 1:
+            continue
+        source = graph.nodes[givers[0]]
+        values.update(provided_values(source, outputs(source)))
+        if name not in values:
+            return waits_for("The folder is written with a value from",
+                             source)
+    try:
+        return WikiFolder(substitute(folder, values, graph.env))
+    except VariableError as exc:
+        problem = var_problem(graph, node.id) or str(exc)
+    return WikiFolder(why=f"**Notes folder** is `{folder}`: "
+                          f"{problem.removeprefix('not configured: ')}.")
 
 
 def form_upstream(graph: Graph, cache: OutputCache, node_id: str) -> dict:

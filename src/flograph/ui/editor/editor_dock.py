@@ -3,11 +3,12 @@ reset-to-library, and error markers fed by the engine."""
 from __future__ import annotations
 
 import re
-from typing import Optional
+from typing import Callable, Optional
 
 from PySide6.QtCore import QSize, Qt, QTimer, Signal
 from PySide6.QtGui import (
-    QFontMetrics, QKeySequence, QPalette, QShortcut, QUndoStack,
+    QFontMetrics, QKeySequence, QPalette, QShortcut, QTextCursor,
+    QTextDocument, QUndoStack,
 )
 from PySide6.QtWidgets import (
     QApplication, QFrame, QHBoxLayout, QInputDialog, QLabel, QPushButton,
@@ -40,6 +41,12 @@ _TITLE_FALLBACK_WIDTH = 220
 MESSAGE_MAX_LINES = 6
 
 
+def _same_code(shown: str, source: str) -> bool:
+    """Whether an editor shows just this code. It gives a few characters back
+    as others, a hard space as a space for one, and that is no edit."""
+    return shown == source or shown == QTextDocument(source).toPlainText()
+
+
 class _ClickableLabel(QLabel):
     """A QLabel that reports clicks — the error line under the editor, so a
     traceback can be lifted out with one click instead of being retyped."""
@@ -70,6 +77,9 @@ class EditorPanel(QWidget):
         # node id -> who wrote the code waiting in _temp_edits ("Flo"), so
         # coming back to the node still says it is someone else's to review
         self._suggested: dict[str, str] = {}
+        # Why a node stopped, the line of its code and the whole of it to
+        # copy, or None if it didn't. The window's to say.
+        self.failure_of: Callable[[str], Optional[tuple]] = lambda _id: None
 
         self._full_title = "No node selected"
         self._title = QLabel(self._full_title)
@@ -240,13 +250,16 @@ class EditorPanel(QWidget):
         prev_node = self._graph.nodes.get(self._node_id)
         if prev_node is not None and self.editor.toPlainText():
             current = self.editor.toPlainText()
-            graph_source = prev_node.source
-            if current != graph_source:
+            if _same_code(current, prev_node.source or ""):
+                # nothing to keep, and it would look like an edit once the
+                # step's code is changed from somewhere else
+                self._temp_edits.pop(self._node_id, None)
+            else:
                 # Node has temp edits — mark it for canvas indicator.
                 prev_node._temp_edit = True
                 self._graph.events.temp_edit_changed.emit(
                     self._node_id, True)
-            self._temp_edits[self._node_id] = current
+                self._temp_edits[self._node_id] = current
 
         self._node_id = node_id
         self.editor.set_error_line(None)
@@ -294,6 +307,8 @@ class EditorPanel(QWidget):
                 self._graph.events.temp_edit_changed.emit(node_id, False)
         if node_id in self._suggested and source_to_load != self._graph.node(node_id).source:
             self._show_message(self._review_note(node_id))
+        else:
+            self.show_failure()
         self._refresh_header(node_id)
 
     def _refresh_header(self, node_id: str) -> None:
@@ -310,6 +325,36 @@ class EditorPanel(QWidget):
         self._save_user_btn.setVisible(not node.spec.broken)
         self._ask_ai_btn.setVisible(True)
         self._popout_btn.setVisible(True)
+
+    # ------------------------------------------------------------- unapplied
+
+    def unapplied(self) -> dict[str, str]:
+        """The code typed here and not applied, by step. It is no part of the
+        flow yet, so no file has it."""
+        waiting = dict(self._temp_edits)
+        if self._node_id is not None:
+            waiting[self._node_id] = self.editor.toPlainText()
+        nodes = self._graph.nodes
+        return {node_id: code for node_id, code in waiting.items()
+                if node_id in nodes
+                and not _same_code(code, nodes[node_id].source or "")}
+
+    def take_over(self, node_id: str, code: str) -> None:
+        """Go on holding code that was typed in the step's own window, which
+        is closing, and not applied there."""
+        self._temp_edits[node_id] = code
+        self._suggested.pop(node_id, None)
+        if node_id == self._node_id:
+            self.editor.setPlainText(code)
+            self._unsaved_indicator.show()
+        self._graph.nodes[node_id]._temp_edit = True
+        self._graph.events.temp_edit_changed.emit(node_id, True)
+
+    def forget_unapplied(self) -> None:
+        """The flow it was typed for has gone. Opened again, that flow has the
+        same ids, and its steps would show code that was let go."""
+        self._temp_edits.clear()
+        self._suggested.clear()
 
     # --------------------------------------------------------------- apply
 
@@ -503,11 +548,29 @@ class EditorPanel(QWidget):
             self.set_node(None)
 
     def on_node_failed(self, node_id: str, error: NodeError) -> None:
-        if node_id != self._node_id:
-            return
-        self.editor.set_error_line(error.script_line)
-        self._show_message(error.message, error=True,
-                           copy_text=error.formatted_tb or error.message)
+        if node_id == self._node_id:
+            self._show_failure(error.message, error.script_line,
+                               error.formatted_tb)
+
+    def show_failure(self) -> None:
+        """Say why the node shown stopped, if it did: it may have been
+        selected long after."""
+        if self._node_id and (failure := self.failure_of(self._node_id)):
+            self._show_failure(*failure)
+
+    def _show_failure(self, why: str, line: Optional[int], whole: str) -> None:
+        # with edits that aren't applied, that line may be another one here
+        if self.editor.toPlainText() == self._graph.node(self._node_id).source:
+            self.editor.set_error_line(line)
+        self._show_message(why, error=True, copy_text=whole or why)
+
+    def go_to_error(self) -> None:
+        """Bring the marked line into view, if there is one."""
+        if self.editor.error_line:
+            self.editor.setTextCursor(QTextCursor(
+                self.editor.document().findBlockByNumber(
+                    self.editor.error_line - 1)))
+            self.editor.centerCursor()
 
     def on_node_succeeded(self, node_id: str) -> None:
         if node_id == self._node_id:

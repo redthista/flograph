@@ -220,7 +220,7 @@ def test_note_single_click_opens_link_double_click_edits(env, registry,
 
     deferred = []
     monkeypatch.setattr("flograph.ui.canvas.node_item.QTimer.singleShot",
-                        lambda _ms, cb: deferred.append(cb))
+                        lambda _ms, _item, cb: deferred.append(cb))
     opened = []
     monkeypatch.setattr(
         "flograph.ui.canvas.node_item.QDesktopServices.openUrl",
