@@ -1,7 +1,7 @@
 [project]
 name = "flograph"
 version = "0.1.32"
-description = "Visual node-based Python programming environment (flow-based dataflow, Blueprint-style canvas)"
+description = "Build data flows on a canvas with real Python underneath, then turn them into dashboards and web reports."
 readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT"
@@ -9,7 +9,8 @@ license-files = ["LICENSE"]
 authors = [{ name = "redthista" }]
 keywords = [
     "dataflow", "visual-programming", "node-editor", "etl", "pandas",
-    "gui", "pyside6", "qt", "low-code",
+    "gui", "pyside6", "qt", "low-code", "data-analysis", "dashboard",
+    "reporting", "plotly",
 ]
 classifiers = [
     "Development Status :: 3 - Alpha",
@@ -36,6 +37,8 @@ dependencies = [
 [project.urls]
 Homepage = "https://github.com/redthista/flograph"
 Repository = "https://github.com/redthista/flograph"
+Documentation = "https://github.com/redthista/flograph/blob/master/docs/Reference.md"
+Changelog = "https://github.com/redthista/flograph/blob/master/CHANGELOG.md"
 Issues = "https://github.com/redthista/flograph/issues"
 
 [project.optional-dependencies]

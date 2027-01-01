@@ -139,6 +139,8 @@
 | Fix | **Thousands of PDFs can be read in one go** | On Windows flograph closed without a word at about the 4,000th PDF it opened, in one folder or over weeks. |
 | Fix | **Two steps can read their first PDFs at once on Linux** | flograph sometimes closed without a word as they did. |
 | Fix | **Code completion no longer holds up what flograph starts** | On Windows an installation or another flow that started at the same moment as code completion could seem never to end. |
+| Feature | **Paste lands at the mouse** | Ctrl+V puts copied steps where the mouse is on the canvas, and **Paste** in the right-click menu puts them where you opened it. Paste again on the same spot and each copy steps a little to the side, so none hides another. |
+| Fix | **Tabs stand out from what they hold** | The tabs of a panel, such as **Properties**, **Code** and **Log**, were the colour of the panel itself. They now sit on a strip of their own in every theme. A Table card's formula bar follows a change from a light theme to a dark one. |
 
 ## 0.1.31
 
