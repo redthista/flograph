@@ -340,7 +340,12 @@ class TestAppearance:
         image = pixmap.toImage()
         # bottom-left: below the caption, left of any editor — plain backdrop
         corner = image.pixelColor(3, image.height() - 4)
-        assert corner == theme.NODE_BODY, f"{kind}: {corner.name()}"
+        # once, on Linux, it was the desktop's grey: say what Qt knew of it
+        assert corner == theme.NODE_BODY, (
+            f"{kind}: {corner.name()}, its own palette says "
+            f"{widget.palette().window().color().name()}, the application's "
+            f"{widget.style().standardPalette().window().color().name()}, "
+            f"theme {theme.ACTIVE.name}, sheet {widget.styleSheet()[:60]!r}")
 
     def test_the_caption_does_not_paint_its_own_slab(self, qtbot):
         from PySide6.QtGui import QPixmap
