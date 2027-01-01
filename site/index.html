@@ -1,0 +1,138 @@
+<!doctype html>
+<html lang="en-GB">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>flograph: data work on a canvas, with Python behind every step</title>
+<meta name="description" content="A free desktop app for Windows and Linux. Read files, clean and join them, and turn them into a dashboard and a web report. No account and no server.">
+<link rel="canonical" href="https://flograph.org/">
+<meta property="og:type" content="website">
+<meta property="og:title" content="flograph">
+<meta property="og:description" content="Data work on a canvas, with Python behind every step.">
+<meta property="og:url" content="https://flograph.org/">
+<meta property="og:image" content="https://flograph.org/images/canvas.png">
+<link rel="icon" href="logo.svg">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<a class="skip" href="#main">Skip to the page</a>
+<header class="bar">
+  <a class="name" href="./"><img src="logo.svg" alt="" width="30" height="30">flograph</a>
+  <nav aria-label="Main">
+    <a href="sample-report.html">Sample report</a>
+    <a href="https://github.com/redthista/flograph">GitHub</a>
+  </nav>
+</header>
+
+<main id="main">
+<section class="hero">
+  <div class="pitch">
+    <div>
+      <h1>Data work on a canvas, with Python behind every step</h1>
+      <p>Read files, clean and join them, and turn them into a dashboard and a web report. flograph is a free desktop app: no account and no server.</p>
+    </div>
+    <div class="start" id="start">
+      <h2>Get started</h2>
+      <p>You need <a href="https://www.python.org/downloads/">Python 3.11 or later</a>, on Windows or Linux. Install flograph, then start it:</p>
+      <div class="command"><pre id="install">pip install "flograph[plotly,excel,parquet]"
+flograph</pre><button type="button" id="copy">Copy</button></div>
+      <p class="note">Then choose <b>File ▸ Open Example</b> for more than 40 finished flows to take apart. <b>F1</b> opens the handbook.</p>
+    </div>
+  </div>
+
+  <div class="canvas" id="canvas">
+    <svg class="wires" aria-hidden="true"></svg>
+
+    <div class="node small read" data-step="orders">
+      <button type="button"><span class="title">Orders</span><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 3h8l4 4v14H6zM9 11h6M9 14h6M9 17h6"/></svg></button><i class="lamp"></i>
+    </div>
+
+    <div class="node card" data-step="shops">
+      <button type="button"><span class="title">Shops</span><i class="lamp"></i></button>
+      <div class="inside ticks">
+        %TICKS%
+      </div>
+    </div>
+
+    <div class="node small change" data-step="month">
+      <button type="button"><span class="title">By month</span><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9h15l-4-4M20 15H5l4 4"/></svg></button><i class="lamp"></i>
+    </div>
+
+    <div class="node card" data-step="total">
+      <button type="button"><span class="title">Revenue</span><i class="lamp"></i></button>
+      <div class="inside figure"><output id="total">£%TOTAL%</output></div>
+    </div>
+
+    <div class="node card" data-step="chart">
+      <button type="button"><span class="title">Revenue by month</span><i class="lamp"></i></button>
+      <div class="inside"><svg id="chart" viewBox="0 0 560 222" role="img"></svg></div>
+    </div>
+  </div>
+
+  <div class="under">
+    <div class="says">
+      <p id="status" aria-live="polite">Untick a shop, or click a step to read its Python.</p>
+      <p class="note">A drawing of flograph in your browser, with made-up figures. The five scripts are real steps that run in the app.</p>
+    </div>
+    <div class="code" id="code">
+      %CODE%
+    </div>
+  </div>
+</section>
+
+<section class="part">
+  <div class="words">
+    <h2>Build it by wiring steps together</h2>
+    <p>Pick a step from the library and wire it to the one before. Each step shows what it made, so you can check the figures as you go.</p>
+    <p>Change a setting or swap in next month’s file, and only the steps after it run again.</p>
+  </div>
+  <picture><source media="(prefers-reduced-motion: reduce)" srcset="images/canvas.png"><img src="images/build.gif" width="%W:build.gif%" height="%H:build.gif%" loading="lazy" alt="A flow being built: a file is read, its rows are added up by month, and a chart is drawn"></picture>
+</section>
+
+<section class="part wide report">
+  <div class="words">
+    <h2>Send the report as a web page</h2>
+    <p>Write the text, name the charts and tables you want in it, and pick a theme. flograph saves one file that opens in any browser, where readers can sort the tables and point at the charts.</p>
+    <p><a class="button" href="sample-report.html">Open the sample report</a> <span class="size">5 MB, saved by flograph</span></p>
+  </div>
+  <picture><source media="(prefers-reduced-motion: reduce)" srcset="images/report-studio.png"><img src="images/report.gif" width="%W:report.gif%" height="%H:report.gif%" loading="lazy" alt="A web report being read: a chart shows its values, a table is sorted and a section is opened"></picture>
+</section>
+
+<section class="part">
+  <div class="words">
+    <h2>Change the Python in any step</h2>
+    <p>The steps that come with flograph are ordinary scripts. Open one, edit it, and your version stays in that flow.</p>
+    <p>Or write your own step with any Python package you have.</p>
+  </div>
+  <img src="images/code.png" width="%W:code.png%" height="%H:code.png%" loading="lazy" alt="A step's Python open for editing beside the canvas">
+</section>
+
+<section class="part">
+  <div class="words">
+    <h2>Put the answers on a dashboard</h2>
+    <p>Place charts, figures, tables and tick boxes on a page, and leave the wiring behind it. Tick a box and the page follows.</p>
+  </div>
+  <img src="images/dashboard.png" width="%W:dashboard.png%" height="%H:dashboard.png%" loading="lazy" alt="A dashboard with tick boxes, two figures, charts and a table">
+</section>
+
+<section class="fit">
+  <h2>Is it for you?</h2>
+  <dl>
+    <div><dt>If you use Excel</dt><dd>flograph keeps each step where you can see it, and runs them all again on next month’s file.</dd></div>
+    <div><dt>If you use Power BI</dt><dd>It has dashboards and slicers too, with Python inside each step. It has no website to publish to: you send a web page, a PDF or the flow itself.</dd></div>
+    <div><dt>If you use KNIME</dt><dd>It’s also a canvas of steps, and every one of its own steps is a Python script you can change.</dd></div>
+    <div><dt>If you use Jupyter</dt><dd>Code runs in the order of its wires, and only what changed runs again. People who don’t read code get a page of their own.</dd></div>
+  </dl>
+  <p class="limits"><b>What it can’t do.</b> flograph runs on one PC for one person at a time. Most steps hold their table in memory, so your data has to fit there. It isn’t tested on macOS.</p>
+  <p class="again"><a class="button" href="#start">Get started</a></p>
+</section>
+</main>
+
+<footer>
+  <p>flograph is open source under the <a href="https://github.com/redthista/flograph/blob/master/LICENSE">MIT licence</a>, free to use at home or at work. <a href="https://github.com/redthista/flograph/issues">Report a problem</a>, read <a href="https://github.com/redthista/flograph/blob/master/CHANGELOG.md">what’s new</a> or look up a step in the <a href="https://github.com/redthista/flograph/blob/master/docs/Reference.md">reference</a>.</p>
+  <p class="note">Excel, Power BI, KNIME and Jupyter belong to their owners, who have nothing to do with flograph. This site sets no cookies and counts no visits.</p>
+</footer>
+<script type="application/json" id="figures">%FIGURES%</script>
+<script src="site.js"></script>
+</body>
+</html>

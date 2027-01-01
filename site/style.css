@@ -1,0 +1,123 @@
+/* The colours are flograph's own, from its Light theme (ui/themes/studio.toml).
+   The type is what the reader's system has: nothing is fetched from elsewhere. */
+:root {
+  --frame: #241d38; --frame-deep: #1a1429; --on-frame: #e6e1f4; --dim: #b3abc9;
+  --canvas: #d0cfd8; --page: #ebeaf0; --paper: #fbfbfd; --ink: #1b1726; --soft: #4f4962;
+  --violet: #5a3fd0; --edge: #514c63; --wire: #55808a; --amber: #cf9020; --lamp: #1f8f4e;
+  --read: #b9d2fb; --change: #d9c8ff;
+  --sign: Bahnschrift, "DIN Alternate", "DIN 2014", Barlow, Roboto, "Noto Sans", system-ui, sans-serif;
+  --text: "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, "Noto Sans", sans-serif;
+  --mono: "Cascadia Code", "Cascadia Mono", Consolas, ui-monospace, Menlo, "DejaVu Sans Mono", monospace;
+  --side: clamp(1.1rem, 4vw, 3.5rem); --wide: 76rem;
+}
+* { box-sizing: border-box; }
+html { scroll-behavior: smooth; -webkit-text-size-adjust: 100%; }
+body { margin: 0; background: var(--page); color: var(--ink); font: 1.0625rem/1.6 var(--text); }
+img, svg { max-width: 100%; }
+img { height: auto; display: block; }
+a { color: var(--violet); text-underline-offset: .18em; }
+:focus-visible { outline: 3px solid var(--violet); outline-offset: 3px; border-radius: 3px; }
+h1, h2 { font-family: var(--sign); font-weight: 600; line-height: 1.08; margin: 0; text-wrap: balance; }
+h1 { font-size: clamp(2.1rem, 4.3vw, 3.4rem); letter-spacing: -.015em; }
+h2 { font-size: clamp(1.7rem, 3vw, 2.4rem); letter-spacing: -.005em; }
+p { margin: .9rem 0 0; max-width: 62ch; }
+.note, .size { font-size: .9rem; color: var(--soft); }
+.skip { position: absolute; left: -99rem; }
+.skip:focus { left: 1rem; top: 1rem; z-index: 9; background: #fff; padding: .5rem 1rem; }
+
+.button { display: inline-block; background: var(--violet); color: #fff; text-decoration: none; font: 600 1.05rem/1 var(--sign); padding: .85rem 1.3rem .8rem; border-radius: 5px; }
+.button:hover { background: #4a31b8; }
+
+.bar { background: var(--frame); color: var(--on-frame); display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .3rem 2rem; padding: .7rem var(--side); }
+.bar a { color: inherit; text-decoration: none; }
+.bar :focus-visible, .under :focus-visible, .command :focus-visible { outline-color: #b9a4ff; }
+.name { display: flex; align-items: center; gap: .6rem; font: 600 1.3rem/1 var(--sign); }
+.bar nav { display: flex; flex-wrap: wrap; gap: .3rem 1.6rem; font-size: 1rem; }
+.bar nav a:hover { text-decoration: underline; }
+
+/* The canvas */
+.hero { background: var(--canvas); }
+.pitch { max-width: calc(var(--wide) + 2 * var(--side)); margin: auto; padding: clamp(1.8rem, 3.2vw, 2.8rem) var(--side) 1.2rem; display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 2rem 4rem; align-items: start; }
+.pitch h1 + p { font-size: 1.15rem; margin-top: 1.1rem; }
+.canvas { position: relative; max-width: calc(var(--wide) + 2 * var(--side)); margin: auto; padding: 1.2rem var(--side) 2rem; display: grid; grid-template-columns: 72px 176px 72px minmax(0, 560px); justify-content: space-between; gap: 1.1rem 2rem; align-items: center; }
+.wires { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+.wires path { fill: none; stroke: var(--wire); stroke-width: 2; }
+.wires .pulse { stroke: var(--violet); stroke-width: 4; stroke-linecap: round; opacity: 0; }
+.wires circle { fill: #16515e; stroke: var(--canvas); stroke-width: 2; }
+.node { position: relative; }
+.node button { font: inherit; color: inherit; cursor: pointer; border: 0; margin: 0; }
+.title { font: 600 1rem/1.2 var(--sign); }
+.lamp { width: 11px; height: 11px; border-radius: 3px; background: var(--lamp); box-shadow: 0 0 0 1px #0004; transition: background .12s; flex: none; }
+.waiting .lamp { background: #f5b52a; }
+.small { display: grid; justify-items: center; gap: .55rem; }
+.small button { background: none; padding: 0; display: grid; justify-items: center; gap: .4rem; white-space: nowrap; }
+.icon { width: 64px; height: 64px; padding: 16px; border: 1.5px solid var(--edge); border-radius: 6px; stroke: var(--ink); fill: none; stroke-width: 1.7; stroke-linejoin: round; stroke-linecap: round; }
+.read .icon { background: var(--read); } .change .icon { background: var(--change); }
+.card { background: var(--paper); border: 1.5px solid var(--edge); border-radius: 5px; }
+.card > button { width: 100%; display: flex; justify-content: space-between; align-items: center; background: var(--amber); padding: .38rem .6rem .32rem; text-align: left; border-radius: 3px 3px 0 0; }
+.inside { padding: .7rem .8rem; }
+.chosen.card, .chosen .icon { outline: 3px solid var(--violet); outline-offset: 1px; }
+[data-step=orders], [data-step=shops] { grid-row: 1 / 3; }
+[data-step=orders] { grid-column: 1; } [data-step=shops] { grid-column: 2; }
+[data-step=total] { grid-area: 1 / 4; justify-self: start; width: 230px; }
+[data-step=month] { grid-area: 2 / 3; } [data-step=chart] { grid-area: 2 / 4; }
+.ticks { display: grid; gap: .1rem; }
+.ticks label { display: flex; align-items: center; gap: .55rem; padding: .22rem 0; cursor: pointer; }
+.ticks input { width: 1.15rem; height: 1.15rem; margin: 0; accent-color: var(--violet); }
+.ticks i { width: 1rem; height: 4px; border-radius: 2px; margin-left: auto; }
+.figure output { font: 600 2.3rem/1.1 var(--sign); font-variant-numeric: tabular-nums; }
+#chart { display: block; width: 100%; font: 13px var(--text); }
+#chart .line { fill: none; stroke-width: 2.6; stroke-linejoin: round; transition: opacity .2s; }
+#chart .grid { stroke: #dcdae4; } #chart .axis { fill: var(--soft); } #chart .tag { font-weight: 600; paint-order: stroke; stroke: var(--paper); stroke-width: 4px; }
+
+/* The step's Python, where the app has its Inspector */
+.under { background: var(--frame); color: var(--on-frame); display: grid; grid-template-columns: minmax(0, 4fr) minmax(0, 7fr); gap: 1.4rem 4rem; padding: 1.8rem max(var(--side), calc((100% - var(--wide)) / 2)) 2rem; }
+.says #status { margin: 0; font: 600 1.35rem/1.3 var(--sign); min-height: 3.9em; }
+.says .note { color: var(--dim); }
+.code { display: grid; background: var(--frame-deep); border-radius: 5px; }
+.code pre { grid-area: 1 / 1; margin: 0; padding: 1rem 1.2rem; font: .93rem/1.55 var(--mono); overflow-x: auto; visibility: hidden; }
+.code pre.shown { visibility: visible; }
+.code .k { color: #c3b1ff; } .code .s { color: #93d8a6; } .code .n { color: #ffc97a; } .code .c { color: #a39bbd; }
+
+/* What it gives you */
+.part { max-width: calc(var(--wide) + 2 * var(--side)); margin: auto; padding: 0 var(--side); display: grid; grid-template-columns: minmax(0, 4fr) minmax(0, 7fr); gap: 0 4rem; align-items: start; }
+/* Between two parts runs a wire, as on the canvas */
+.part::before, .fit::before { content: ""; display: block; grid-column: 1 / -1; height: 13px; margin: clamp(2.4rem, 4.6vw, 3.8rem) 0; background: radial-gradient(circle at 6.5px 50%, var(--wire) 5px, transparent 6px), radial-gradient(circle at calc(100% - 6.5px) 50%, var(--wire) 5px, transparent 6px), linear-gradient(var(--wire), var(--wire)) 0 50% / 100% 2px no-repeat; }
+.hero + .part { padding-top: clamp(2.4rem, 4.6vw, 3.8rem); } .hero + .part::before { display: none; }
+.part img { border: 1.5px solid var(--edge); border-radius: 5px; width: 100%; }
+.wide { grid-template-columns: minmax(0, 1fr); } .wide .words { margin-bottom: 1.6rem; }
+.words h2 { margin-top: -.16em; }        /* its capitals level with the picture's top */
+.words p + p { margin-top: 1.1rem; }
+.size { margin-left: .8rem; white-space: nowrap; }
+
+/* How to get it, beside the headline */
+.start h2 { font-size: 1.7rem; padding-top: .45rem; }
+.start p { margin-top: .6rem; }
+.command { margin-top: .9rem; background: var(--frame-deep); color: var(--on-frame); border-radius: 5px; display: flex; align-items: start; }
+.command pre { flex: 1; min-width: 0; margin: 0; padding: .9rem 0 .9rem 1.1rem; overflow-x: auto; font: .95rem/1.6 var(--mono); }
+.command button { margin: .8rem; padding: .55rem .9rem .5rem; border: 0; border-radius: 4px; background: var(--on-frame); color: var(--frame); font: 600 1rem/1 var(--sign); cursor: pointer; min-width: 5.2rem; }
+
+.fit { max-width: calc(var(--wide) + 2 * var(--side)); margin: auto; padding: 0 var(--side) clamp(2.4rem, 4.6vw, 3.8rem); }
+.fit dl { margin: 1.6rem 0 0; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1.6rem 4rem; }
+.fit dt { font: 600 1.2rem/1.3 var(--sign); } .fit dd { margin: .25rem 0 0; max-width: 56ch; }
+.limits { margin-top: 2.2rem; } .again { margin-top: 2rem; }
+footer { border-top: 1.5px solid var(--canvas); padding: 1.2rem max(var(--side), calc((100% - var(--wide)) / 2)) 2.4rem; }
+footer p { max-width: 76ch; }
+
+@media (max-width: 1180px) {
+  .command { display: block; } .command pre { padding-right: 1.1rem; font-size: clamp(.68rem, 1.45vw, .95rem); } .command button { margin: 0 1.1rem 1rem; }
+}
+@media (max-width: 860px) {
+  .pitch, .under, .part { grid-template-columns: minmax(0, 1fr); }
+  .part .words { margin-bottom: 1.4rem; }
+  .canvas { grid-template-columns: 1fr 1fr; gap: 2.6rem 1.4rem; padding-bottom: 2rem; }
+  [data-step=orders] { grid-area: 1 / 1; } [data-step=shops] { grid-area: 1 / 2; }
+  [data-step=month] { grid-area: 2 / 1; } [data-step=total] { grid-area: 2 / 2; width: 100%; }
+  [data-step=chart] { grid-area: 3 / 1 / 4 / 3; }
+  #chart { font-size: 19px; } .figure output { font-size: 1.8rem; }
+  .says #status { min-height: 0; } .code pre { font-size: .82rem; }
+  .fit dl { grid-template-columns: minmax(0, 1fr); }
+  .command pre { padding: 1rem .9rem .4rem; font-size: clamp(.68rem, 3.15vw, .95rem); } .command button { margin: .4rem .9rem 1rem; }
+  .size { display: block; margin: .6rem 0 0; }
+}
+@media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto; } * { transition: none !important; } }
