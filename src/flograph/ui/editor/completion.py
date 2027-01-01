@@ -57,6 +57,29 @@ def _wait_for_retiring() -> None:
 
 
 @lru_cache(maxsize=1)
+def _jedi():
+    """jedi, whose helper process takes only its own pipes.
+
+    On Windows jedi hands its helper everything that can be handed on. When
+    flograph started another program at that moment, an installation say, the
+    helper held on to that program's pipes too, and flograph waited for the
+    end of its output for as long as the helper lived.
+    """
+    import jedi
+    if sys.platform == "win32":
+        import subprocess
+        from jedi.inference.compiled import subprocess as theirs
+
+        def start(*args, **kwargs):
+            kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
+            return subprocess.Popen(*args, **kwargs)
+
+        if hasattr(theirs, "_GeneralizedPopen"):    # jedi 0.19 and 0.20
+            theirs._GeneralizedPopen = start
+    return jedi
+
+
+@lru_cache(maxsize=1)
 def _environment():
     """The interpreter jedi's helper process runs, or None for its default.
 
@@ -69,9 +92,8 @@ def _environment():
     base = getattr(sys, "_base_executable", None)
     if sys.platform != "win32" or not base or base == sys.executable:
         return None
-    import jedi
     try:
-        return jedi.create_environment(base, safe=False, env_vars={
+        return _jedi().create_environment(base, safe=False, env_vars={
             **os.environ, "__PYVENV_LAUNCHER__": sys.executable})
     except Exception:
         return None         # completion is optional; jedi picks for itself
@@ -107,8 +129,7 @@ class JediWorker(QObject):
             if request_id < self.latest:
                 return              # overtaken while another editor asked
             def ask():
-                import jedi
-                found = jedi.Script(
+                found = _jedi().Script(
                     source, environment=_environment()).complete(line, col)
                 return [(c.name, c.complete or "") for c in
                         found[:MAX_COMPLETIONS]]
@@ -126,8 +147,7 @@ class JediWorker(QObject):
             if request_id < self.latest:
                 return
             def ask():
-                import jedi
-                found = jedi.Script(
+                found = _jedi().Script(
                     source, environment=_environment()
                 ).get_signatures(line, col)
                 return found[0].to_string() if found else ""

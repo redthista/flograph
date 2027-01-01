@@ -408,6 +408,40 @@ def test_two_editors_asking_at_once_let_flograph_end():
     assert done.returncode == 0, done.stderr
 
 
+#: another program's pipe, on its way to that program as jedi starts its helper
+ANOTHER_PIPE = """
+import os, sys, threading
+from flograph.ui.editor.completion import JediWorker
+from PySide6.QtCore import Qt
+read, write = os.pipe()
+os.set_inheritable(write, True)
+if sys.platform == "win32":
+    import msvcrt
+    os.set_handle_inheritable(msvcrt.get_osfhandle(write), True)
+worker, got = JediWorker(), []
+worker.completions_ready.connect(lambda _id, found: got.extend(found),
+                                 Qt.DirectConnection)
+worker.complete(0, "import os\\nos.getc", 2, 7)
+os.close(write)
+ended = threading.Event()
+threading.Thread(target=lambda: (os.read(read, 1), ended.set()),
+                 daemon=True).start()
+print("getcwd" in dict(got), "the pipe ended:", ended.wait(10), flush=True)
+os._exit(0)
+"""
+
+
+def test_the_helper_keeps_no_pipe_of_another_program():
+    """What flograph had started at that moment never seemed to end
+    (flograph issue #279)."""
+    import subprocess
+    import sys
+
+    done = subprocess.run([sys.executable, "-c", ANOTHER_PIPE],
+                          capture_output=True, text=True, timeout=120)
+    assert "True the pipe ended: True" in done.stdout, done.stdout + done.stderr
+
+
 def test_completion_asks_again_when_its_helper_failed_once(monkeypatch):
     import jedi
 
