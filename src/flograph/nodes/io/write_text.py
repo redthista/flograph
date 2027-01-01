@@ -45,6 +45,7 @@ def run(ctx, text):
     if not path:
         raise ValueError(
             "no output file set — choose one in the node's properties")
+    path = os.path.expanduser(path)
     if text is None:
         raise ValueError("nothing to write — the text input is empty")
     if not isinstance(text, str):

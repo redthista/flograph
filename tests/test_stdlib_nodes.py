@@ -1599,6 +1599,28 @@ class TestIONodes:
                          "table": "sales"})
         assert len(back) == len(table)
 
+    @pytest.mark.parametrize("writer", ["write_text", "write_sqlite"])
+    def test_write_under_home(self, registry, table, tmp_path, monkeypatch,
+                              writer):
+        home = tmp_path / "home"
+        home.mkdir()
+        for name in ("HOME", "USERPROFILE"):
+            monkeypatch.setenv(name, str(home))
+        monkeypatch.chdir(tmp_path)
+
+        if writer == "write_text":
+            run_node(registry, "flograph.io.write_text",
+                     {"path": "~/out/notes.txt", "create_dirs": True}, text="hi")
+            assert (home / "out" / "notes.txt").read_text() == "hi"
+        else:
+            run_node(registry, "flograph.io.write_sqlite",
+                     {"path": "~/sales.db", "table_name": "sales"}, table=table)
+            back = run_node(registry, "flograph.io.read_sqlite",
+                            {"path": str(home / "sales.db"), "source": "table",
+                             "table": "sales"})
+            assert len(back) == len(table)
+        assert not (tmp_path / "~").exists()
+
     def test_write_text_writes_and_passes_through(self, registry, tmp_path):
         path = tmp_path / "page.html"
         out = run_node(registry, "flograph.io.write_text",
