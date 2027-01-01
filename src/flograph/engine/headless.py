@@ -59,7 +59,7 @@ from contextlib import contextmanager
 from datetime import datetime
 from typing import Any, Callable, Iterable, Optional
 
-from PySide6.QtCore import QCoreApplication
+from PySide6.QtCore import QCoreApplication, QEventLoop
 
 from flograph import secrets, sources
 from flograph.core import (
@@ -1074,10 +1074,14 @@ def _run(argv: list[str] | None, tell: _Telling) -> int:
     engine.node_succeeded.connect(check_variables)
 
     result: dict[str, bool] = {}
+    # A loop of this run's own. The application may be that of the program that
+    # called us, and to quit it is to tell that program to end. It also closes
+    # the web engine, and on Linux a process that quit twice died there.
+    loop = QEventLoop()
 
     def on_finished(ok: bool) -> None:
         result["ok"] = ok
-        app.quit()
+        loop.quit()
 
     engine.run_finished.connect(on_finished)
     engine.nothing_to_run.connect(lambda _info: on_finished(True))
@@ -1088,7 +1092,7 @@ def _run(argv: list[str] | None, tell: _Telling) -> int:
             if not engine.active:
                 result["ok"] = True
             else:
-                app.exec()
+                loop.exec()
     if not_as_asked:
         see_steps_out()         # those that ran beside it are not wanted
         tell.say("\n".join([*not_as_asked, "Nothing below it was run."]))

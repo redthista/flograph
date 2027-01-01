@@ -212,3 +212,36 @@ class TestLibraryRun:
              "sorted(m for m in sys.modules if m.startswith('PySide6'))"],
             capture_output=True, text=True, timeout=60)
         assert proc.returncode == 0, proc.stderr
+
+
+
+#: a program of somebody's own, whose loop is running when it runs a flow
+HOST = """
+import sys
+import flograph
+from PySide6.QtCore import QCoreApplication, QTimer
+app = QCoreApplication([])
+told = []
+app.aboutToQuit.connect(lambda: told.append("quit"))
+
+def twice():
+    flograph.run(sys.argv[1])
+    flograph.run(sys.argv[1])
+    QTimer.singleShot(100, last)
+
+def last():
+    print("still open, told to", told)
+    app.quit()
+
+QTimer.singleShot(0, twice)
+app.exec()
+"""
+
+
+def test_the_program_that_runs_a_flow_is_not_told_to_quit(tmp_path, registry):
+    project = _script_project(tmp_path, registry, OK_SRC)
+    result = subprocess.run([sys.executable, "-c", HOST, project],
+                            capture_output=True, text=True, timeout=180)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.count("the flow ran") == 2
+    assert "still open, told to []" in result.stdout

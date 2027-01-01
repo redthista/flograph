@@ -135,6 +135,7 @@
 | Fix | **Read Parquet opens a folder with blank partition values** | A table written with **Partition by** could not be read back as one if the column had a blank in it: **Read Parquet** and **Read File** stopped with an error from pyarrow. Those rows now come in with the cell blank (#243, by KecenLi). |
 | Fix | **The minimap shows a step that left something out in amber** | It had the green of one that went well, while the canvas showed the amber triangle (#252, by Rockdrigo0806). |
 | Fix | **`~` is your home folder in Write Text and Write SQLite** | `~/notes.txt` made a folder called `~` where the flow runs, or failed. The other writing steps knew it already (#245, by Rockdrigo0806). |
+| Fix | **`flograph.run()` leaves the program that calls it open** | A program with a Qt loop of its own, such as a window, was told to quit when the flow was done, and the run was reported as failed. On Linux a process could also crash the second time. |
 
 ## 0.1.31
 
