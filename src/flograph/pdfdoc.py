@@ -32,6 +32,11 @@ from typing import Any, Optional
 from PySide6.QtCore import QBuffer, QByteArray, QIODevice, QSize
 from PySide6.QtPdf import QPdfDocument
 
+#: Never used and never closed. Qt shuts pdfium down with the last open
+#: document and starts it again for the next. On Windows each of those loses
+#: some memory, and about the 4,000th ended flograph without a word.
+_KEEPS_PDFIUM_OPEN = QPdfDocument()
+
 #: What a page is rendered at when nobody says otherwise. A PDF point is
 #: 1/72", so 150 dpi is a little over 2x — sharp on a normal screen without
 #: the cost of print resolution.

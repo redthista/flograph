@@ -236,7 +236,8 @@ class _Snapshotter:
         would be a worse surprise than one that matches the card.
         """
         try:
-            from PySide6.QtPdf import QPdfDocument
+            # from there, because that module keeps the PDF library open
+            from flograph.pdfdoc import QPdfDocument
         except ImportError:
             return None
         path = self._page_path(".pdf")

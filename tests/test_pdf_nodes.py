@@ -14,6 +14,8 @@ headless run, which only ever gets a QCoreApplication.
 """
 import base64
 import json
+import subprocess
+import sys
 
 import pytest
 
@@ -915,3 +917,50 @@ class TestTilePager:
         event.setPos(QPointF(10, 60))
         env.item.hoverMoveEvent(event)
         assert env.item._pager_hover == 0
+
+
+#: reads one PDF as a step does, then opens a great many, one at a time
+MANY = """
+import sys
+from flograph import pdfdoc
+with pdfdoc.PdfDocument.open(None, sys.argv[1]) as doc:
+    assert doc.page_text(0).strip()
+del doc
+for _ in range(12_000):
+    pdfdoc.QPdfDocument()
+print("still here")
+"""
+
+
+def test_thousands_can_be_opened_one_after_another(invoice):
+    """Windows ended flograph at about the 4,000th (flograph issue #278)."""
+    done = subprocess.run([sys.executable, "-c", MANY, str(invoice)],
+                          capture_output=True, text=True, timeout=120)
+    assert done.returncode == 0, done.stderr
+    assert "still here" in done.stdout
+
+
+#: two steps, each reading PDFs of its own, as Read PDF and Read PDF Folder do
+TWO_AT_ONCE = """
+import sys, threading, time
+from flograph import pdfdoc
+until, wrong = time.monotonic() + 4, []
+
+def read():
+    while time.monotonic() < until and not wrong:
+        with pdfdoc.PdfDocument.open(None, sys.argv[1]) as doc:
+            if not doc.page_text(0).strip():
+                wrong.append("no text")
+
+both = [threading.Thread(target=read) for _ in range(2)]
+[one.start() for one in both]
+[one.join() for one in both]
+print("still here", wrong)
+"""
+
+
+def test_two_steps_can_read_at_once(invoice):
+    done = subprocess.run([sys.executable, "-c", TWO_AT_ONCE, str(invoice)],
+                          capture_output=True, text=True, timeout=120)
+    assert done.returncode == 0, done.stderr
+    assert "still here []" in done.stdout
