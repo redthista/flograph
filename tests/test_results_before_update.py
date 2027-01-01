@@ -976,13 +976,14 @@ def test_a_new_edition_from_a_node_pack(qtbot, tmp_path, library,
 
 def test_a_step_that_is_not_there(chain, library, old_flograph):
     """Its node pack is on another PC. The last result is all there is of it,
-    and it is still a current one there."""
+    and it is a current one there. So is what hangs below it, here as well."""
     path, _now = chain
     registry = updated(library)
     del registry._specs[STEPS[1]]
     graph, engine = reopen(path, registry)
     assert graph.nodes["second"].spec.broken
-    assert list(engine.cache.before) == BELOW
+    assert not engine.cache.before
+    assert not any(node.dirty for node in graph.nodes.values())
     assert value(engine, "second") == [2]
     save(path, graph, engine)
     old_flograph(True)

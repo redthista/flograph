@@ -123,7 +123,9 @@ away, is read again, and what is below it follows.
 - **Nothing to do?** The line at the bottom says so: *Everything is up to
   date. Sources last read 09:12.*
 - **A file that isn't there** doesn't stop the run. The node keeps its last
-  result, and the line at the bottom names it.
+  result, and the line at the bottom names it. **Tools ▸ Files This Flow
+  Reads…** lists every file with its folder, and has the flow read another one:
+  see [[Dashboards and Reports#The files it reads|The files it reads]].
 - **A refresh that fails** leaves the last results on show, marked as out of
   date, until a later run replaces them, and the line at the bottom says what
   could not be read. That is still so after saving and reopening the project.
@@ -153,7 +155,9 @@ away, is read again, and what is below it follows.
 
 flograph can't tell that a **database** or a **web address** has something
 new, or a file whose path is written inside a node's code or a **DuckDB SQL**
-query. Reset the node (**Reset Selected Caches**) to ask it again. A query that
+query. With nothing else to do, the line at the bottom names the steps it has
+left alone: *Nothing new to run · Orders was not asked again, last read 18:38*.
+Reset the node (**Reset Selected Caches**) to ask it again. A query that
 takes its password from **Secrets** is never saved, so it runs again, with
 everything below it, the first time you press Run after opening the project.
 

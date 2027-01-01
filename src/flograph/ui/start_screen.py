@@ -20,13 +20,14 @@ from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
-from PySide6.QtCore import QSize, Qt, QTimer
+from PySide6.QtCore import QEvent, QSize, Qt, QTimer
 from PySide6.QtWidgets import (QFrame, QHBoxLayout, QLabel, QLineEdit,
                                QListWidget, QListWidgetItem, QPushButton,
                                QScrollArea, QSizePolicy, QVBoxLayout,
                                QWidget)
 
 from . import theme
+from .recent_files import Found
 from .schedule_watch import note_of
 from .window_frame import _RecentRow, frame_icon, project_display_name
 from flograph.ui import theme as _theme  # noqa: E402
@@ -163,11 +164,8 @@ def _fit_row(row) -> None:
             label.setMinimumWidth(0)
 
 
-def _edited(path: str) -> str:
-    try:
-        return edited_ago(Path(path).stat().st_mtime)
-    except OSError:
-        return ""
+def _edited(found: Optional[Found]) -> str:
+    return edited_ago(found.edited) if found and found.edited else ""
 
 
 class StartScreen(QWidget):
@@ -275,6 +273,7 @@ class StartScreen(QWidget):
         right.addWidget(self.schedule_link)
         right.addWidget(self.search)
         self._window.schedules.changed.connect(self._note_schedules)
+        self._window.recent_files.changed.connect(self._note_file)
 
         rows_host = QWidget()
         rows_host.setObjectName("start_rows")
@@ -323,7 +322,8 @@ class StartScreen(QWidget):
         """List what the settings hold now: favourites first, then recent
         workflows that are not already starred. Files that have gone are
         left out — the settings keep them, as the switcher does, so a drive
-        that is offline today costs nothing tomorrow."""
+        that is offline today costs nothing tomorrow. They are looked for
+        while the list is up (recent_files)."""
         window = self._window
         self._clear_rows()
         favs = window._favorite_workflows_existing()
@@ -341,18 +341,35 @@ class StartScreen(QWidget):
         self._note_schedules()          # what is known of them by now
         window.schedules.look()
 
-    def _note_schedules(self) -> None:
-        """A flow that runs by itself says so, in place of when it was last
-        edited."""
-        schedules, now = self._window.schedules, datetime.now()
-        for row, _haystack in self._rows:
-            one = schedules.of(row._path)
-            label = getattr(row, "detail_label", None)
-            if label is None or one is None and not label.property("light"):
-                continue
-            label.setText(note_of(one, now) if one else _edited(row._path))
-            label.setProperty("light", one.light if one else "")
+    def changeEvent(self, event) -> None:
+        """A drive may be back, or a file, when somebody comes back."""
+        super().changeEvent(event)
+        if (event.type() == QEvent.ActivationChange and self.isVisible()
+                and self.isActiveWindow()):
+            self._window.recent_files.look([row._path for row in self.rows()])
+
+    def _note_file(self, path: str) -> None:
+        for row in self.rows():
+            if row._path == path:
+                self._note_row(row)
+
+    def _note_row(self, row) -> None:
+        """Whether its file is there, and when it was last edited. A flow that
+        runs by itself says that instead."""
+        found = self._window.recent_files.found(row._path)
+        one = (None if found and found.why_not
+               else self._window.schedules.of(row._path))
+        row.show_file(found, note_of(one, datetime.now()) if one
+                      else _edited(found))
+        label, light = row.detail_label, one.light if one else ""
+        if light != (label.property("light") or ""):
+            label.setProperty("light", light)
             label.style().polish(label)
+
+    def _note_schedules(self) -> None:
+        for row in self.rows():
+            self._note_row(row)
+        schedules = self._window.schedules
         wrong = [one.schedule.name for one in schedules.known
                  if one.needs_a_look and one.is_ours]
         self.schedule_link.setVisible(bool(wrong))
@@ -372,8 +389,7 @@ class StartScreen(QWidget):
             row = _RecentRow(
                 path, self._window.open_path,
                 is_fav=self._window.is_favorite_workflow(path),
-                on_toggle_fav=self._toggle_favorite,
-                detail=_edited(path))
+                on_toggle_fav=self._toggle_favorite)
             _fit_row(row)
             at += 1
             self._rows_layout.insertWidget(at, row)

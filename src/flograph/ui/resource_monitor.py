@@ -16,9 +16,10 @@ when it is worth looking closer.
 """
 from __future__ import annotations
 
+import os
 import shutil
 from pathlib import Path
-from typing import Optional
+from typing import Any, NamedTuple, Optional
 
 import psutil
 from PySide6.QtCore import QRectF, Qt, QTimer, Signal
@@ -34,6 +35,7 @@ from flograph.engine.pressure import (COMFORT_FREE, DISK_RELIEF, FREE_RELIEF,
 from flograph.engine.runstats import ProcessSampler
 
 from . import theme
+from .aside import Aside
 from flograph.ui import theme as _theme  # noqa: E402
 
 REFRESH_MS = 2000
@@ -181,6 +183,70 @@ class MemoryBar(QWidget):
         painter.end()
 
 
+class Disk(NamedTuple):
+    """What a look at the drive of a project said."""
+    drive: str                  # a short name for it: its mount point
+    usage: Optional[Any]        # .free and .total, or None: it can't be read
+    file: Any                   # the size and time of the project's file
+    stored: int                 # what its results take there
+    raw: int                    # and what they held before they were packed
+
+
+def look_at_disk(path: str, known: Optional[Disk]) -> Disk:
+    """Ask the drive of the project at `path`. The list of results inside the
+    file is only read if the file is not the one of last time (`known`)."""
+    file = _size_and_time(path)
+    return Disk(known.drive if known else drive_label(path), disk_usage(path),
+                file, *(known[3:] if known and file == known.file
+                        else sidecar_stats(path)))
+
+
+def _size_and_time(path: str) -> "Optional[tuple[int, int]]":
+    try:
+        info = os.stat(path)
+    except OSError:
+        return None
+    return info.st_size, info.st_mtime_ns
+
+
+def drive_label(path: str) -> str:
+    """A short name for what carries this project: its mount point.
+
+    `Path.anchor` says `/` for everything under Unix, which is both useless as
+    a label and wrong as a measurement — /home is frequently its own
+    filesystem (always, on immutable distros like Bazzite, where /home is a
+    bind of /var/home beside the small system root). The mount table picks the
+    longest prefix that actually mounts somewhere, and falls back to the anchor
+    when psutil cannot say.
+    """
+    folder = str(Path(path).parent)
+    best = ""
+    try:
+        for part in psutil.disk_partitions(all=False):
+            mount = part.mountpoint.rstrip("/") or "/"
+            if folder == mount or folder.startswith(mount + "/"):
+                if len(mount) > len(best):
+                    best = part.mountpoint
+    except Exception:
+        pass
+    return best or Path(path).anchor
+
+
+def disk_usage(path: str) -> Optional[Any]:
+    """Free/total for the filesystem carrying the project, or None when the
+    drive cannot be read (a network mount gone away, say — an unreadable drive
+    warns about nothing). Asked at the project's own folder so the kernel
+    resolves its real mount; psutil backs shutil up because between them they
+    cover more odd setups."""
+    folder = str(Path(path).parent)
+    for probe in (shutil.disk_usage, psutil.disk_usage):
+        try:
+            return probe(folder)
+        except OSError:
+            continue
+    return None
+
+
 class ResourceMonitorWidget(QWidget):
     """Permanent status bar widget: the memory bar, the last run's cost, and
     the selected node's."""
@@ -202,8 +268,9 @@ class ResourceMonitorWidget(QWidget):
         self._sampler = ProcessSampler()
         self._warned = False
         self._disk_path: Optional[str] = None
-        self._disk_drive: Optional[str] = None
+        self._disk: Optional[Disk] = None       # as it was at the last look
         self._disk_warned = False
+        self._at_disk = Aside(look_at_disk, self._show_disk, self)
 
         layout = QHBoxLayout(self)
         layout.setContentsMargins(0, 0, 8, 0)
@@ -241,33 +308,19 @@ class ResourceMonitorWidget(QWidget):
         the kernel resolve the mount that actually holds it. None watches
         nothing — an unsaved project has no disk to fill yet."""
         self._disk_path = path or None
-        self._disk_drive = self._drive_label(path) if path else None
-        # Re-evaluate now rather than two seconds from now: switching from a
-        # full drive to a roomy one should clear the warning immediately.
+        # Asked now rather than two seconds from now: switching from a full
+        # drive to a roomy one should clear the warning at once. Without
+        # waiting for the drive of the last project, which may be the reason
+        # for leaving it.
+        self._disk = None
+        self._at_disk.forget()
         self._refresh()
 
-    @staticmethod
-    def _drive_label(path: str) -> str:
-        """A short name for what carries this project: its mount point.
-
-        `Path.anchor` says `/` for everything under Unix, which is both
-        useless as a label and wrong as a measurement — /home is frequently
-        its own filesystem (always, on immutable distros like Bazzite, where
-        /home is a bind of /var/home beside the small system root). The
-        mount table picks the longest prefix that actually mounts somewhere,
-        and falls back to the anchor when psutil cannot say.
-        """
-        folder = str(Path(path).parent)
-        best = ""
-        try:
-            for part in psutil.disk_partitions(all=False):
-                mount = part.mountpoint.rstrip("/") or "/"
-                if folder == mount or folder.startswith(mount + "/"):
-                    if len(mount) > len(best):
-                        best = part.mountpoint
-        except Exception:
-            pass
-        return best or Path(path).anchor
+    def project_file(self) -> "Optional[tuple[int, int]]":
+        """The size of the project's file and when it was written, in
+        nanoseconds, as of the last look: a moment ago. None if there was
+        none, or no file."""
+        return self._disk.file if self._disk else None
 
     def mouseReleaseEvent(self, event) -> None:
         if event.button() == Qt.LeftButton:
@@ -277,6 +330,15 @@ class ResourceMonitorWidget(QWidget):
     # ------------------------------------------------------------- contents
 
     def _refresh(self) -> None:
+        self._show()
+        if self._disk_path and not self._at_disk.looking:
+            self._at_disk.ask(self._disk_path, self._disk)
+
+    def _show_disk(self, disk: Disk) -> None:
+        self._disk = disk
+        self._show()
+
+    def _show(self) -> None:
         vm = psutil.virtual_memory()
         cache = self._engine.cache.total_bytes()
         process = self._sampler.rss()
@@ -297,10 +359,10 @@ class ResourceMonitorWidget(QWidget):
                f"flograph process\t{format_bytes(process)}\n"
                f"System\t\t{format_bytes(vm.used)} / {format_bytes(vm.total)}"
                f"  ({vm.percent:.0f}%)")
-        usage = self._disk_usage()
+        usage = self._disk.usage if self._disk else None
         if usage is not None:
-            tip += f"\nDrive {self._disk_drive}\t{format_bytes(usage.free)} free"
-            disk, raw = sidecar_stats(self._disk_path)
+            tip += f"\nDrive {self._disk.drive}\t{format_bytes(usage.free)} free"
+            disk, raw = self._disk.stored, self._disk.raw
             if disk > 0:
                 if raw > 0:
                     # What the cache costs on the drive against what the same
@@ -333,22 +395,6 @@ class ResourceMonitorWidget(QWidget):
 
     # ---------------------------------------------------------------- disk
 
-    def _disk_usage(self) -> Optional[object]:
-        """Free/total for the filesystem carrying the project, or None when
-        nothing is watched or the drive cannot be read (a network mount gone
-        away, say — an unreadable drive warns about nothing). Asked at the
-        project's own folder so the kernel resolves its real mount; psutil
-        backs shutil up because between them they cover more odd setups."""
-        if not self._disk_path:
-            return None
-        folder = str(Path(self._disk_path).parent)
-        for probe in (shutil.disk_usage, psutil.disk_usage):
-            try:
-                return probe(folder)
-            except OSError:
-                continue
-        return None
-
     def _refresh_disk(self, usage: Optional[object]) -> None:
         low = (usage is not None
                and disk_is_low(usage.free, already_warning=self._disk_warned))
@@ -363,7 +409,7 @@ class ResourceMonitorWidget(QWidget):
         The advice mirrors the memory pressure line's shape: first the lever
         that needs no knowledge of this app, then the one only flograph has.
         """
-        return (f"The drive {self._disk_drive} is running out of space — "
+        return (f"The drive {self._disk.drive} is running out of space — "
                 f"{format_bytes(usage.free)} free. Free some space "
                 f"(Reset Caches releases this project's cached results), or "
                 f"save the project somewhere with room.")

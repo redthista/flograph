@@ -92,7 +92,7 @@ class TestCore:
         stored.columns[1].hidden = True
         stored.hidden_rows = {1, 4}
         base = Sheet(columns=[ColumnSpec("B"), ColumnSpec("A")],
-                     rows=[["x", "y"], ["x", "y"], ["x", "y"]])
+                     rows=[[b, a] for a, b, *_ in stored.rows[:3]])
         merged = merge_linked_sheet(base, stored)
         assert merged.columns[0].hidden and not merged.columns[1].hidden
         assert merged.hidden_rows == {1}

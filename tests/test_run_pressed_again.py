@@ -969,7 +969,8 @@ def run(ctx):
         checks = []
         flow.engine.sources_checked.connect(checks.append)
         assert flow.run() == (["step"] if dated else [])
-        assert [c.dated for c in checks] == ([["step"]] if dated else [])
+        assert [c.dated for c in checks if c.dated] == (
+            [["step"]] if dated else [])
 
     def test_it_is_not_a_source_that_was_read(self, flow, shelf):
         node = NodeInstance.create(shelf.get("flograph.input.date"))

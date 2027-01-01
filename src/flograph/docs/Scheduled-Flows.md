@@ -31,7 +31,8 @@ by itself with nothing in flograph to show it.
    last day.
 3. **Look at What it makes.** It names the files a run saves, with their folder,
    and the steps that send something, or the first twenty of each and how many
-   more there are. A file whose name has no folder is saved beside the flow.
+   more there are. A file whose name has no folder is saved beside the flow, or,
+   for an older flow that reads its files from another folder, in that one.
    What your own code writes or sends it can't tell, and says so. If it says
    **No step saves the report page**, press **Add a Save Report Step** and save
    the flow.

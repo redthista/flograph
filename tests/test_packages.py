@@ -1,4 +1,5 @@
 """Package-management helpers and the Packages dialog."""
+import os
 import sys
 
 import pytest
@@ -79,8 +80,8 @@ class TestHelpers:
     def test_build_command_shapes(self, monkeypatch):
         monkeypatch.setattr(packages, "installer_kind", lambda: "pip")
         argv = packages.build_command("install", ["requests==2.31"])
-        assert argv[:3] == [sys.executable, "-m", "pip"]
-        assert argv[3:] == ["install", "requests==2.31"]
+        assert argv[:4] == [sys.executable, "-P", "-m", "pip"]
+        assert argv[4:] == ["install", "requests==2.31"]
         assert "--upgrade" in packages.build_command("upgrade", ["requests"])
         assert "-y" in packages.build_command("uninstall", ["requests"])
 
@@ -90,6 +91,35 @@ class TestHelpers:
         argv = packages.build_command("install", ["requests"])
         assert argv[:2] == ["/usr/bin/uv", "pip"]
         assert sys.executable in argv
+
+    def test_pip_is_asked_with_pythons_own_modules(self, tmp_path,
+                                                   monkeypatch):
+        """And with none that lies in the folder flograph was started in."""
+        stand_in, here = tmp_path / "stand_in", tmp_path / "here"
+        for folder in (stand_in / "pip", here):
+            folder.mkdir(parents=True)
+        (stand_in / "pip" / "__init__.py").write_text("")
+        (stand_in / "pip" / "__main__.py").write_text(
+            "import json\nprint('Available versions: 1.2')\n")
+        (here / "json.py").write_text("raise SystemExit('not this one')")
+        monkeypatch.setenv("PYTHONPATH", str(stand_in))
+        monkeypatch.syspath_prepend(str(stand_in))
+        monkeypatch.chdir(here)
+        assert packages._pip_index_versions(timeout=60) == ["1.2"]
+
+    def test_uv_only_from_a_folder_that_path_names(self, tmp_path,
+                                                   monkeypatch):
+        name = "uv.exe" if os.name == "nt" else "uv"
+        here, there = tmp_path / "here", tmp_path / "there"
+        for folder in (here, there):
+            folder.mkdir()
+            (folder / name).write_bytes(b"")
+            (folder / name).chmod(0o755)
+        monkeypatch.chdir(here)
+        monkeypatch.setenv("PATH", os.pathsep.join(["", ".", str(tmp_path)]))
+        assert packages._uv() is None
+        monkeypatch.setenv("PATH", os.pathsep.join([".", str(there)]))
+        assert packages._uv() == str(there / name)
 
     def test_build_command_no_installer(self, monkeypatch):
         monkeypatch.setattr(packages, "installer_kind", lambda: None)

@@ -618,6 +618,7 @@ version = "0.1.32"
 source = { editable = "." }
 dependencies = [
     { name = "jedi" },
+    { name = "openpyxl" },
     { name = "pandas" },
     { name = "psutil" },
     { name = "pyside6" },
@@ -641,7 +642,6 @@ duckdb = [
     { name = "duckdb" },
 ]
 excel = [
-    { name = "openpyxl" },
     { name = "python-calamine" },
 ]
 fuzzy = [
@@ -696,7 +696,7 @@ requires-dist = [
     { name = "keyring", marker = "extra == 'ai'", specifier = ">=24" },
     { name = "lxml", marker = "extra == 'scrape'" },
     { name = "matplotlib", marker = "extra == 'matplotlib'", specifier = ">=3.8" },
-    { name = "openpyxl", marker = "extra == 'excel'" },
+    { name = "openpyxl", specifier = ">=3.1.5" },
     { name = "pandas", specifier = ">=3.0" },
     { name = "plotly", marker = "extra == 'plotly'" },
     { name = "polars", marker = "extra == 'polars'", specifier = ">=1.0" },

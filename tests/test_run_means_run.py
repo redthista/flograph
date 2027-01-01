@@ -868,7 +868,8 @@ class TestARefreshThatFails:
         saved = {nid for nid, *_ in
                  cache_persistence.plan_cache_save(graph, engine.cache)}
         assert saved == {read.id, total.id}
-        assert read.id in cache_persistence.plan_reads(graph, engine.cache)
+        reads, _before = cache_persistence.plan_reads(graph, engine.cache)
+        assert read.id in reads
 
     def test_an_old_total_beside_new_data_is_saved_as_an_old_one(
             self, qtbot, file_flow, tmp_path):

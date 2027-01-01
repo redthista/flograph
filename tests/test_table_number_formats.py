@@ -185,3 +185,84 @@ class TestCommands:
         dialog.cur_decimals.setValue(0)
         assert dialog.chosen()["symbol"] == "€"
         assert dialog.sample.text() == "€1,235"
+
+
+@pytest.fixture
+def marks():
+    """This PC's marks in a number, set for one test."""
+    from flograph.core.sheet import schema
+    before = schema._number_marks
+    yield schema.set_number_marks
+    schema.set_number_marks(*before)
+
+
+@pytest.mark.parametrize("here, text, stored", [
+    (",.", "45,000", "45000"),
+    (",.", " 1,234,567.50 ", "1234567.50"),
+    (",.", "-1,200", "-1200"),
+    (",.", "45000", "45000"),
+    (",.", "45,00", "45,00"),               # a comma is no decimal mark here
+    (",.", "1,2345", "1,2345"),
+    (",.", "1.234,50", "1.234,50"),
+    (",.", "=SUM(1,234)", "=SUM(1,234)"),
+    (",.", "n/a", "n/a"),
+    (".,", "45,5", "45.5"),
+    (".,", "1.234,50", "1234.50"),
+    (".,", "45.5", "45.5"),                 # a number already
+    ("\u202f,", "45 000,5", "45000.5"),
+    (("", ""), "45,000", "45,000"),
+])
+def test_a_number_as_this_pc_writes_it(marks, here, text, stored):
+    from flograph.core.sheet.schema import typed_number
+    marks(*here)
+    assert typed_number(text) == stored
+
+
+class TestTypingThousands:
+    """45,000 typed for a target is a number, as it is in Excel."""
+
+    @pytest.fixture(autouse=True)
+    def here(self, marks, qapp):
+        import flograph.ui.spreadsheet  # noqa: F401  (sets this PC's own)
+        marks(",", ".")
+
+    def model(self, kind="auto", cells=("50000", "=SUM(1,2)", "")):
+        from flograph.ui.spreadsheet.model import SheetModel
+        return SheetModel(parse_sheet({
+            "version": 2, "columns": [{"name": "Target", "type": kind}],
+            "rows": [[cell] for cell in cells]}))
+
+    def cells(self, model):
+        return [row[0] for row in model.sheet.rows]
+
+    @pytest.mark.parametrize("kind", ["auto", "number", "integer"])
+    def test_typed(self, kind):
+        model = self.model(kind)
+        assert model.setData(model.index(2, 0), "45,000")
+        assert self.cells(model)[2] == "45000"
+
+    def test_pasted(self):
+        model = self.model()
+        model.set_cells((0, 0), [["45,000"], ["46,000"]])
+        assert self.cells(model)[:2] == ["45000", "46000"]
+
+    def test_into_every_selected_cell(self):
+        model = self.model()
+        model.fill_cells([(0, 0), (2, 0)], "45,000", (0, 0))
+        assert self.cells(model)[::2] == ["45000", "45000"]
+
+    def test_text_keeps_its_commas(self):
+        for model in (self.model("text"), self.model(cells=("A1", "", ""))):
+            assert model.setData(model.index(2, 0), "45,000")
+            model.set_cells((1, 0), [["46,000"]])
+            assert self.cells(model)[1:] == ["46,000", "45,000"]
+
+    def test_a_list_with_other_text_in_it_stays_as_it_is(self):
+        model = self.model(cells=("", "", ""))
+        model.set_cells((0, 0), [["1,234"], ["B7"]])
+        assert self.cells(model)[:2] == ["1,234", "B7"]
+
+    def test_cells_copied_in_flograph_stay_what_they_are(self):
+        model = self.model()
+        model.set_cells((0, 0), [["45,000"]], copied=True)
+        assert self.cells(model)[0] == "45,000"

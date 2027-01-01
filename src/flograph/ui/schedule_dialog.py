@@ -40,6 +40,7 @@ from PySide6.QtWidgets import (
 
 from flograph import notifications, schedules, secrets
 from flograph.core import serialization
+from flograph.core.container import is_project_name
 from flograph.core.reportlinks import is_reader, readers_of
 from flograph.engine import runlog
 from flograph.engine.errors import file_words
@@ -1372,9 +1373,7 @@ def _where(one: Makes) -> str:
              "fails": f"{path}. It stops if that file is there already"
              }[one.each_time]
     if one.relative:
-        words += (f". No folder is set for it. A scheduled run puts it beside "
-                  f"the flow, a run in this window in "
-                  f"{_path_words(os.getcwd())}")
+        words += ". No folder is set for it, so it goes beside the flow"
     return words
 
 
@@ -1891,7 +1890,7 @@ class ScheduleDialog(QDialog):
     def flow_path(self) -> str:
         """The open flow's file, or "" if it isn't in a project file yet."""
         path = self._window._project_path or ""
-        return os.path.abspath(path) if path.endswith(".flograph") else ""
+        return os.path.abspath(path) if is_project_name(path) else ""
 
     def why_no_file(self) -> str:
         path = self._window._project_path
@@ -2352,7 +2351,7 @@ class ScheduleDialog(QDialog):
     # ----------------------------------------------------------- in the window
 
     def save_flow(self) -> None:
-        self._window._save()
+        self._window.keeping.save()
         self.follow()
 
     def add_report_step(self, page_id: str) -> None:

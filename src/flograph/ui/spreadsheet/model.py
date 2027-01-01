@@ -10,7 +10,10 @@ dialog records local undo steps).
 from __future__ import annotations
 
 import html
-from typing import Optional
+from datetime import datetime
+from functools import lru_cache, partial
+from itertools import chain
+from typing import Callable, Optional
 
 from PySide6.QtCore import QAbstractTableModel, QModelIndex, Qt, Signal
 from PySide6.QtGui import QBrush, QColor
@@ -18,9 +21,10 @@ from PySide6.QtGui import QBrush, QColor
 from flograph.core import dates
 from flograph.core.sheet.numfmt import format_value_as, parse_typed
 from flograph.core.sheet.engine import exact_whole
-from flograph.core.sheet.schema import (day_cell, normalize_date, truth,
-                                        typed_date)
+from flograph.core.sheet.schema import (date_cell, day_cell, normalize_date,
+                                        truth, typed_date, typed_number)
 from flograph.core.sheet import validation as _validation
+from flograph.core.sheet.values import read_number
 
 from ..table_delegate import BAR_ROLE, DECOR_ROLE, ICON_ROLE, NOTE_ROLE
 from flograph.core.sheet import (COLUMN_TYPES, FormulaError, Sheet,
@@ -28,6 +32,9 @@ from flograph.core.sheet import (COLUMN_TYPES, FormulaError, Sheet,
                                  parse_sheet,
                                  rename_column_in_formulas, sheet_to_dict,
                                  translate, validate_cell)
+
+#: What a locked page says to somebody who tries more than that there
+LOCKED = "This page is locked, so only figures can be typed in."
 
 _ERROR_TEXT = QColor("#f87171")
 _INVALID_BG = QColor(239, 68, 68, 45)
@@ -99,13 +106,27 @@ def _wrap_if_lines(sheet: Sheet, row: int, col: int, text: str) -> None:
             sheet.set_cell_format(row, col, {**fmt, "wrap": True})
 
 
-def _typed(text: str, spec, copied: bool = False) -> str:
+def _typed(text: str, spec, copied: bool = False,
+           among: "Callable[[], bool]" = lambda: False) -> str:
     """What to store when `text` is typed or pasted into this column: £1,200
     as its number format has it, a date in one of this PC's own formats as
-    ISO. `copied` is text out of a grid, and not a person's typing."""
+    ISO, and 45,000 without its comma. `copied` is text out of a grid, and not
+    a person's typing. `among` says of an Auto column whether it has numbers
+    only, and is asked if that makes a difference."""
     if spec.type == "date" and not is_formula(text):
         text = typed_date(text, copied)
+    if not copied and spec.type in ("number", "integer", "auto"):
+        number = typed_number(text)
+        if number != text and (spec.type != "auto" or among()):
+            text = number
     return parse_typed(text, spec.format)
+
+
+def _numbers_only(texts) -> bool:
+    """Whether there is nothing but numbers in these cells, as they are or as
+    this PC writes them. Blank cells and formulas don't count."""
+    return all(read_number(typed_number(text).strip()) is not None
+               for text in texts if text.strip() and not is_formula(text))
 
 
 def _brush(hex_color: str) -> QBrush:
@@ -127,14 +148,53 @@ _EDIT_FLAGS = _VIEW_FLAGS | Qt.ItemIsEditable
 _CHECKABLE = Qt.ItemIsUserCheckable
 
 
+def _frame_of(rows: list, columns: list):
+    """These rows of computed values as a DataFrame, numbers as numbers, for
+    `columns` as (name, type)."""
+    import pandas as pd
+    found = {}
+    for c, (_, col_type) in enumerate(columns):
+        values = [None if (v is None or v == ""
+                           or isinstance(v, FormulaError)) else v
+                  for v in (row[c] for row in rows)]
+        series = pd.Series(values, dtype=object)
+        if col_type not in ("text", "date", "bool"):
+            exact = (None if any(isinstance(v, str) for v in values)
+                     else exact_whole(values))
+            numeric = (pd.to_numeric(series, errors="coerce")
+                       if exact is None else pd.Series(exact))
+            if int(numeric.notna().sum()) == int(series.notna().sum()):
+                series = numeric
+        found[c] = series
+    frame = pd.DataFrame(found)
+    frame.columns = [name for name, _ in columns]
+    return frame
+
+
+def _outside(value, col_type: str = "auto"):
+    """A computed value as an Excel file has it: a date is text in here."""
+    if isinstance(value, FormulaError):
+        return value.code
+    if value is None or isinstance(value, str) and not value.strip():
+        return False if col_type == "bool" else None    # a box not ticked
+    if col_type == "bool" and (said := truth(value)) is not None:
+        return said
+    if col_type == "date" and (day := date_cell(value)):
+        return datetime.fromisoformat(day)
+    return value
+
+
 class SheetModel(QAbstractTableModel):
     """Display shows computed values; Edit round-trips raw cell sources."""
 
     sheet_edited = Signal(dict)   # the new sheet dict, after a user mutation
     freeze_changed = Signal()     # freeze panes moved (by the user or a sync)
     totals_changed = Signal()     # the Total Row was turned on/off or changed
-    # a typed value a column's Stop rule turned away: row, col, text, why
+    # a typed value that was turned away, by a column's Stop rule or a locked
+    # page: row, col, text, why
     edit_refused = Signal(int, int, str, str)
+    # the page the grid is on was locked, or unlocked
+    lock_changed = Signal()
     # a group was folded or unfolded: view state, not an edit
     outline_changed = Signal()
     # rows were made taller or shorter by hand
@@ -152,6 +212,7 @@ class SheetModel(QAbstractTableModel):
         self._recalc()
         self._syncing = False
         self._read_only = False
+        self._values_only = False
 
     # -------------------------------------------------------- date order
 
@@ -224,27 +285,11 @@ class SheetModel(QAbstractTableModel):
     def _frame(self):
         """The computed values as a DataFrame, numbers as numbers — what the
         rule engine evaluates. Built on first need after a change."""
-        if self._cf_frame is not None:
-            return self._cf_frame
-        import pandas as pd
-        columns = {}
-        for c, spec in enumerate(self._sheet.columns):
-            values = [None if (v is None or v == ""
-                               or isinstance(v, FormulaError)) else v
-                      for v in (row[c] for row in self._result.values)]
-            series = pd.Series(values, dtype=object)
-            if spec.type not in ("text", "date", "bool"):
-                exact = (None if any(isinstance(v, str) for v in values)
-                         else exact_whole(values))
-                numeric = (pd.to_numeric(series, errors="coerce")
-                           if exact is None else pd.Series(exact))
-                if int(numeric.notna().sum()) == int(series.notna().sum()):
-                    series = numeric
-            columns[c] = series
-        frame = pd.DataFrame(columns)
-        frame.columns = self._sheet.column_names()
-        self._cf_frame = frame
-        return frame
+        if self._cf_frame is None:
+            self._cf_frame = _frame_of(
+                self._result.values,
+                [(spec.name, spec.type) for spec in self._sheet.columns])
+        return self._cf_frame
 
     @staticmethod
     def _row_rule(rule) -> bool:
@@ -331,6 +376,51 @@ class SheetModel(QAbstractTableModel):
                 self.dataChanged.emit(
                     self.index(0, 0),
                     self.index(self._sheet.n_rows - 1, self._sheet.n_cols - 1))
+
+    @property
+    def values_only(self) -> bool:
+        return self._values_only
+
+    def set_values_only(self, flag: bool) -> None:
+        """On a locked page: read only, but for figures in cells that are
+        there and hold no formula. So whatever else is ever added to the grid
+        is off there, until it asks `_turned_away` too."""
+        if self._values_only != bool(flag):
+            self._values_only = bool(flag)
+            self.set_read_only(flag)
+            self.lock_changed.emit()
+
+    def why_not(self, cells) -> str:
+        """Why these (row, column, text) can't go in on a locked page, or ""
+        where they can."""
+        if not self._values_only:
+            return ""
+        sheet = self._sheet
+        for row, col, text in cells:
+            if not (0 <= row < sheet.n_rows and 0 <= col < sheet.n_cols):
+                why = "That needs more rows or columns than the table has."
+            elif is_formula(sheet.cell(row, col)):
+                why = (f"Row {row + 1} of “{sheet.columns[col].name}” holds "
+                       f"a formula.")
+            elif text.lstrip().startswith("="):
+                why = "A figure can't begin with “=”."
+            else:
+                continue
+            return f"{LOCKED} {why}"
+        return ""
+
+    def _turned_away(self, cells, at=None, text: str = "") -> bool:
+        """Whether nothing of this is written, as `cells` for why_not. What
+        was typed `at` a cell goes back there to be put right."""
+        if not self._read_only:
+            return False
+        if not self._values_only:
+            return True
+        why = self.why_not(cells)
+        if why and at is not None:
+            self.edit_refused.emit(*at, text,
+                                   html.escape(why, quote=False))
+        return bool(why)
 
     # ------------------------------------------------------------- access
 
@@ -467,7 +557,7 @@ class SheetModel(QAbstractTableModel):
         before, parsed.before, self._sheet.before = parsed.before, None, None
         same = sheet_to_dict(parsed) == sheet_to_dict(self._sheet)
         parsed.before = self._sheet.before = before     # not in the grid
-        if same:
+        if same and parsed.stops == self._sheet.stops:
             return
         # folds are view state: a group over the same rows stays folded
         # through an undo or a linked refresh
@@ -562,13 +652,16 @@ class SheetModel(QAbstractTableModel):
             return section + 1   # the same 1-based numbers formulas use
         return None
 
+    def _has_formula(self, index) -> bool:
+        return is_formula(self.cell_source(index.row(), index.column()))
+
     def flags(self, index):
-        if self._read_only:
+        if self._read_only and (not self._values_only
+                                or self._has_formula(index)):
             return _VIEW_FLAGS
         flags = _EDIT_FLAGS
         if (self.column_type(index.column()) == "bool"
-                and not is_formula(self.cell_source(index.row(),
-                                                    index.column()))):
+                and not self._has_formula(index)):
             flags |= _CHECKABLE
         return flags
 
@@ -694,7 +787,8 @@ class SheetModel(QAbstractTableModel):
 
     def setData(self, index, value, role=Qt.EditRole) -> bool:
         row, col = index.row(), index.column()
-        if self._read_only:
+        text = "" if value is None else str(value)
+        if self._turned_away([(row, col, text)], (row, col), text):
             return False
         if not (0 <= row < self._sheet.n_rows and 0 <= col < self._sheet.n_cols):
             return False
@@ -702,13 +796,13 @@ class SheetModel(QAbstractTableModel):
             checked = Qt.CheckState(value) == Qt.Checked
             return self._set_cell_text(row, col, "TRUE" if checked else "FALSE")
         if role == Qt.EditRole:
-            text = "" if value is None else str(value)
             rule = self._sheet.columns[col].validation
             if rule and rule.get("stop"):
                 # Excel's Stop alert: a typed value that breaks the rule is
                 # turned away (the view puts the editor back to try again)
                 typed = _typed(text, self._sheet.columns[col],
-                               text == self._sheet.cell(row, col))
+                               text == self._sheet.cell(row, col),
+                               lambda: self._has_numbers(col))
                 row_has_data = typed.strip() != "" or any(
                     t.strip() for i, t in enumerate(self._sheet.rows[row])
                     if i != col)
@@ -724,13 +818,22 @@ class SheetModel(QAbstractTableModel):
 
     def _set_cell_text(self, row: int, col: int, text: str) -> bool:
         was = self._sheet.cell(row, col)
-        text = _typed(text, self._sheet.columns[col], text == was)
+        text = _typed(text, self._sheet.columns[col], text == was,
+                      lambda: self._has_numbers(col))
         if text == was:
+            again = len(self._sheet.again)
+            self._sheet.type_cell(row, col, text)
+            if len(self._sheet.again) > again and not self._syncing:
+                self.sheet_edited.emit(self.sheet_dict())
             return True
         self._sheet.set_cell(row, col, text)
         _wrap_if_lines(self._sheet, row, col, text)
         self._after_mutation(changed=[(row, col)])
         return True
+
+    def _has_numbers(self, col: int) -> bool:
+        """Whether a number goes with what this column holds, if anything."""
+        return _numbers_only(row[col] for row in self._sheet.rows)
 
     # -------------------------------------------------------- cell edits
 
@@ -743,14 +846,25 @@ class SheetModel(QAbstractTableModel):
         of cell formats laid down in the same edit: a dict sets one, None
         clears it, False leaves it. `copied` says the texts came out of a
         grid (see _typed). The columns in `as_text` become of type Text. One
-        mutation -> one undo step."""
-        if self._read_only:
+        mutation -> one undo step. On a locked page only the texts go in."""
+        row0, col0 = origin
+        if self._turned_away((row0 + r, col0 + c, text)
+                             for r, row in enumerate(block)
+                             for c, text in enumerate(row) if text is not None):
             return
         if not block or all(text is None for row in block for text in row):
             return
-        row0, col0 = origin
+        if self._values_only:
+            cell_formats, as_text = None, ()
         specs = self._sheet.columns
-        block = [[_typed(text, specs[col0 + dc], copied)
+
+        @lru_cache(None)
+        def among(dc: int) -> bool:
+            return self._has_numbers(col0 + dc) and _numbers_only(
+                row[dc] for row in block
+                if dc < len(row) and row[dc] is not None)
+        block = [[_typed(text, specs[col0 + dc], copied,
+                         partial(among, dc))
                   if text is not None and col0 + dc < len(specs)
                   and col0 + dc not in as_text else text
                   for dc, text in enumerate(row)] for row in block]
@@ -759,7 +873,7 @@ class SheetModel(QAbstractTableModel):
             self._paste_into(sheet, row0, col0, block, cell_formats)
             for col in as_text:
                 sheet.set_column_type(col, "text")
-        self._structural(mutate)
+        self._structural(mutate, reset=not self._values_only)
 
     @staticmethod
     def _paste_into(sheet: Sheet, row0: int, col0: int,
@@ -769,7 +883,7 @@ class SheetModel(QAbstractTableModel):
         for dr, row in enumerate(block):
             for dc, text in enumerate(row):
                 if text is not None:
-                    sheet.set_cell(row0 + dr, col0 + dc, text)
+                    sheet.type_cell(row0 + dr, col0 + dc, text)
                     if not cell_formats:
                         _wrap_if_lines(sheet, row0 + dr, col0 + dc, text)
         for dr, row in enumerate(cell_formats or ()):
@@ -782,17 +896,20 @@ class SheetModel(QAbstractTableModel):
         as one edit — a formula's relative references shift for each cell,
         as they would if it were copied there. Like paste, a value that
         breaks a Stop rule is flagged, not refused."""
-        if self._read_only:
+        if self._turned_away([(r, c, text) for r, c in cells], anchor, text):
             return
         cells = [(r, c) for r, c in cells
                  if 0 <= r < self._sheet.n_rows and 0 <= c < self._sheet.n_cols]
         if not cells:
             return
 
+        among = lru_cache(None)(self._has_numbers)
+
         def mutate(sheet: Sheet) -> None:
             for r, c in cells:
                 value = translate(text, r - anchor[0], c - anchor[1])
-                sheet.set_cell(r, c, _typed(value, sheet.columns[c]))
+                sheet.type_cell(r, c, _typed(value, sheet.columns[c],
+                                             among=partial(among, c)))
                 _wrap_if_lines(sheet, r, c, value)
         self._structural(mutate, reset=False)
 
@@ -1089,7 +1206,7 @@ class SheetModel(QAbstractTableModel):
         self._structural(mutate, reset=False)
 
     def clear_cells(self, cells) -> None:
-        if self._read_only:
+        if self._turned_away((r, c, "") for r, c in cells):
             return
         cells = [(r, c) for r, c in cells
                  if 0 <= r < self._sheet.n_rows and 0 <= c < self._sheet.n_cols]
@@ -1392,6 +1509,50 @@ class SheetModel(QAbstractTableModel):
                 return self._furthest_date(series, how)
             return aggregate(series, how)
 
+    # ------------------------------------------------------- an Excel file
+
+    def on_show(self, title: str, filtered=()):
+        """The grid as its reader sees it, for an Excel file (table_book): the
+        values and not the formulas, without the rows and columns that are
+        hidden or `filtered` out. Rows folded away are in it, folded."""
+        from functools import partial
+
+        from flograph.core.excel_cells import grid_format
+        from flograph.core.sheet.numfmt import clean
+        from flograph.core.table_book import Column, OnShow
+        from flograph.core.table_totals import UNIT_AGGS
+        sheet, gone = self._sheet, self.hidden_rows | set(filtered)
+        rows = [r for r in range(sheet.n_rows) if r not in gone]
+        cells = [list(row) for row in self._result.values]
+        columns = []
+        for at, spec in enumerate(sheet.columns):
+            if spec.hidden:
+                continue
+            form = grid_format(clean(spec.format))
+            read = partial(_outside, col_type=spec.type)
+            column = Column(spec.name, spec.name, at, read=read,
+                            number_format=form)
+            if sheet.show_totals and spec.total:
+                with self.in_order():
+                    total = self.total_value(at, rows)
+                    column.total = read(total) if isinstance(total, str) \
+                        else total
+                column.total_format = form if spec.total in UNIT_AGGS else None
+            columns.append(column)
+        kinds = [(spec.name, spec.type) for spec in sheet.columns]
+        return OnShow(
+            title, None, columns, list(self._rules),
+            arrange=lambda _: _frame_of(cells, kinds), cells=cells, rows=rows,
+            folds={r: (sum(g.covers(r) for g in sheet.groups),
+                       any(g.collapsed and g.covers(r) for g in sheet.groups))
+                   for g in sheet.groups for r in range(g.start, g.end + 1)},
+            looks=dict(sheet.styles), has_totals=sheet.show_totals,
+            freeze=(sum(r < sheet.freeze_rows for r in rows),
+                    sum(c.at < sheet.freeze_cols for c in columns)),
+            date_order=self._date_order,
+            about=[("Formulas", "The cells have what they come to.")]
+            if any(map(is_formula, chain.from_iterable(sheet.rows))) else [])
+
     @staticmethod
     def _furthest_date(cells, how: str):
         """The earliest or latest of a Date column, as its cell has it. None
@@ -1481,22 +1642,27 @@ class SheetModel(QAbstractTableModel):
                 if not any(dates.other_way(t) for t in typed.values()):
                     typed = {text: normalize_date(day_cell(day, "date"))
                              or day for text, day in typed.items()}
-                for row in sheet.rows:
-                    row[col] = typed.get(row[col], row[col])
+                for r, row in enumerate(sheet.rows):
+                    sheet.set_cell(r, col, typed.get(row[col], row[col]))
             elif col_type == "bool":
                 # yes/no, 1/0, y/n, true/false become TRUE/FALSE so they show
                 # as tick boxes; anything else stays put and flags red
-                for row in sheet.rows:
+                for r, row in enumerate(sheet.rows):
                     text = row[col].strip()
                     if not text or is_formula(text):
                         continue
                     low = text.casefold()
                     if low in _TRUE_WORDS:
-                        row[col] = "TRUE"
+                        sheet.set_cell(r, col, "TRUE")
                     elif low in _FALSE_WORDS:
-                        row[col] = "FALSE"
+                        sheet.set_cell(r, col, "FALSE")
 
         self._structural(mutate)
+
+    def set_known(self, names: list) -> None:
+        """The columns that name the input's rows, once flograph has chosen
+        them for what an editor of its own handed in (binding.commit_edit)."""
+        self._sheet.known = [*names]
 
     def set_column_widths(self, widths: dict) -> None:
         """Persist editor column widths (px) into the sheet. Width changes

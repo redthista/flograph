@@ -107,6 +107,16 @@ class TestParsing:
 # ----------------------------------------------------------------- the rules
 
 class TestRules:
+    @pytest.mark.parametrize("typed, value", [
+        ("min=2026-01-05 max=2026-01-31", "2026-01-05"),
+        ("max=2025-12-24", "2025-12-24"),
+        ("min=tomorrow max='a day'", "2026-01-01")])
+    def test_a_date_stays_a_date(self, typed, value):
+        """What is typed for its first and last day needn't be one."""
+        [field], _problems = parse_fields(f"Day = date {typed}")
+        _rows, values, *_ = run_panel([field], {"day": "2026-01-01"}, None)
+        assert values == {"day": value}
+
     def test_nothing_set_filters_nothing(self):
         fields, _ = parse_fields(FIELDS)
         rows, values, filters, _ = run_panel(fields, {}, SALES)

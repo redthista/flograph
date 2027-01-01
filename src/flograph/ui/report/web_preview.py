@@ -50,9 +50,10 @@ _APP_HREF_RE = re.compile(r'href="((?:page|flograph-button):[^"]*)"',
 
 
 def routed(html: str) -> str:
-    """`html` with every app link pointed at APP_LINK."""
+    """`html` with every app link pointed at APP_LINK. A double click on one
+    is one click: Chromium would ask for it twice, and a button ran twice."""
     return _APP_HREF_RE.sub(
-        lambda m: 'href="%s%s"' % (
+        lambda m: 'href="%s%s" onclick="return event.detail < 2"' % (
             APP_LINK, quote(html_text.unescape(m.group(1)), safe="")),
         html)
 

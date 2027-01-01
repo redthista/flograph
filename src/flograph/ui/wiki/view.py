@@ -20,14 +20,22 @@ from PySide6.QtWidgets import (QDialog, QDialogButtonBox, QHBoxLayout,
     QStackedWidget, QToolButton, QTreeWidget, QTreeWidgetItem, QVBoxLayout,
     QWidget)
 
+from flograph import places
 from flograph.core import docpages
 from flograph.core.docpages import (WikiFolder, breadcrumb, folder_state,
     resolve_wiki_dir, sidebar)
 
-from .browser import DocsBrowser, nothing_to_show
+from .. import in_time
+from .browser import NO_ANSWER, DocsBrowser, nothing_to_show
 
 _SLUG_ROLE = Qt.UserRole
 _SECTION_ROLE = Qt.UserRole + 1
+
+
+def _look_at(folder: WikiFolder) -> tuple[Path, str]:
+    """The folder that this leads to, and its `folder_state`."""
+    directory = resolve_wiki_dir(places.here(folder.path, folder.place).path)
+    return directory, folder_state(directory)
 
 
 class WikiView(QWidget):
@@ -47,8 +55,7 @@ class WikiView(QWidget):
         super().__init__(parent)
         self._ask = ask
         self._folder = ask() if ask else WikiFolder(folder or "")
-        self._dir: Path = resolve_wiki_dir(self._folder.path)
-        self._state = folder_state(self._dir)
+        self._dir, self._state = self._find(self._folder)
         self._instead = nothing_to_show(self._folder, self._state)
         #: the page the reader is on, or wants when the folder is there
         self._page = page
@@ -165,7 +172,17 @@ class WikiView(QWidget):
     def set_folder(self, folder: "str | WikiFolder | None") -> None:
         if not isinstance(folder, WikiFolder):
             folder = WikiFolder(folder or "")
-        self._show_folder(folder, folder_state(resolve_wiki_dir(folder.path)))
+        self._show_folder(folder, *self._find(folder))
+
+    def _find(self, folder: WikiFolder) -> tuple[Path, str]:
+        """The folder its pages are in, and what is in the way of showing
+        them. If a drive doesn't answer in time, that is the last word until
+        it does."""
+        for found in in_time.ask(folder.path or ".", _look_at, folder):
+            if found:
+                return found
+        QTimer.singleShot(0, self, self.look_again)
+        return resolve_wiki_dir(folder.path), NO_ANSWER
 
     def look_again(self) -> None:
         """Show what is there by now. After a Run a wired folder may be
@@ -183,9 +200,8 @@ class WikiView(QWidget):
             self._look_once_more = True
         elif folder.path.strip():
             self._answer = answer = []
-            place = self._dir
             threading.Thread(
-                target=lambda: answer.append((place, folder_state(place))),
+                target=lambda: answer.append((folder, *_look_at(folder))),
                 daemon=True, name="flograph-wiki-look").start()
             self._answer_timer.start()
 
@@ -193,9 +209,9 @@ class WikiView(QWidget):
         if not self._answer:
             return              # still looking
         self._answer_timer.stop()
-        (place, state), self._answer = self._answer[0], None
-        if place == self._dir and not self._editing:
-            self._show_folder(self._folder, state)
+        (folder, *found), self._answer = self._answer[0], None
+        if folder == self._folder and not self._editing:
+            self._show_folder(folder, *found)
         if self._look_once_more:
             self._look_once_more = False
             self.look_again()
@@ -204,8 +220,8 @@ class WikiView(QWidget):
         self.look_again()
         super().enterEvent(event)
 
-    def _show_folder(self, folder: WikiFolder, state: str) -> None:
-        directory = resolve_wiki_dir(folder.path)
+    def _show_folder(self, folder: WikiFolder, directory: Path,
+                     state: str) -> None:
         instead = nothing_to_show(folder, state)
         if (directory, state, instead) == (self._dir, self._state,
                                            self._instead):

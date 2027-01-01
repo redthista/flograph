@@ -445,7 +445,7 @@ class TestReadingBack:
             lambda *a, **k: (opened.append(1), real(*a, **k))[1])
         for node_id in ids:
             cp.load_blob(path, node_id)
-        assert len(opened) == 1
+        assert len(opened) == 2         # and once for the list of the results
 
     def test_a_file_saved_since_is_read_afresh(self, tmp_path, registry):
         graph, cache, ids = _flow(registry)

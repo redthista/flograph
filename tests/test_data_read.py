@@ -85,7 +85,13 @@ class Flow:
         return engine
 
     def behind(self, *nodes):
-        return data_read.behind(self.graph, self.cache, [n.id for n in nodes])
+        def of(ids):
+            return data_read.behind(self.graph, self.cache, ids)
+        # asked for all steps in one go, it is the same for each of them
+        assert data_read.last_reads(self.graph, self.cache) == {
+            nid: of([nid]).last for nid in self.graph.nodes
+            if of([nid]).last is not None}
+        return of([n.id for n in nodes])
 
     def page(self, body, setup=None, **options):
         return render_report(body, self.graph, self.cache,

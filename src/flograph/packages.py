@@ -66,11 +66,35 @@ def list_installed() -> list[tuple[str, str]]:
     return sorted(seen.items())
 
 
+def _pip() -> list[str]:
+    """pip as it is started: with the modules of this Python, and none of the
+    folder it is started in (-P)."""
+    return [sys.executable, "-P", "-m", "pip"]
+
+
+def _uv() -> str | None:
+    """uv from a folder that PATH names. Windows itself would first look in
+    the current one, whatever that happens to be."""
+    name = "uv.exe" if os.name == "nt" else "uv"
+    for folder in os.environ.get("PATH", "").split(os.pathsep):
+        found = os.path.isabs(folder) and shutil.which(
+            os.path.join(folder, name))
+        if found:
+            return found
+    return None
+
+
+def working_folder() -> str:
+    """Where pip and uv are started: this Python's own folder. uv reads its
+    settings from the current one and from those above it."""
+    return sys.prefix
+
+
 def installer_kind() -> str | None:
     """'pip' if this interpreter has pip, 'uv' if uv is on PATH, else None."""
     if importlib.util.find_spec("pip") is not None:
         return "pip"
-    if shutil.which("uv"):
+    if _uv():
         return "uv"
     return None
 
@@ -461,7 +485,7 @@ def build_command(action: str, packages: list[str],
         index = PackageIndex(trusted_host=signed_in.trusted_host)
     kind = installer_kind()
     if kind == "pip":
-        base = [sys.executable, "-m", "pip"]
+        base = _pip()
         where = index.pip_args() if index else []
         if action == "install":
             return base + ["install", *where, *packages]
@@ -469,7 +493,7 @@ def build_command(action: str, packages: list[str],
             return base + ["install", "--upgrade", *where, *packages]
         return base + ["uninstall", "-y", *packages]
     if kind == "uv":
-        base = [shutil.which("uv"), "pip"]
+        base = [_uv(), "pip"]
         target = ["--python", sys.executable]
         if index or signed_in is not None:
             where = index.uv_args() if index else []
@@ -536,8 +560,9 @@ def _pip_index_versions(name: str = "flograph", timeout: float = 8.0,
     where = index.pip_args() if index else []
     try:
         proc = subprocess.run(
-            [sys.executable, "-m", "pip", "index", "versions", *where, name],
+            [*_pip(), "index", "versions", *where, name],
             capture_output=True, text=True, timeout=timeout,
+            cwd=working_folder(),
             env={**os.environ, "PIP_DISABLE_PIP_VERSION_CHECK": "1"})
     except (OSError, subprocess.SubprocessError):
         return []

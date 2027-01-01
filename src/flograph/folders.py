@@ -136,6 +136,14 @@ def discover(folder: str, extensions: Sequence[str], include: str = "",
     return files
 
 
+def _about(folder: str, words: str, **more: str) -> ValueError:
+    """An error that says what it is about: see `engine.errors`."""
+    error = ValueError(words)
+    error.about = {"kind": "file", "name": folder,
+                   "path": os.path.abspath(folder), **more}
+    return error
+
+
 def search(folder: str, extensions: Sequence[str], include: str = "",
            exclude: str = "", skip_prefixes: Sequence[str] = ("~",),
            recursive: bool = False, include_dirs: str = "",
@@ -155,7 +163,7 @@ def search(folder: str, extensions: Sequence[str], include: str = "",
     if not folder:
         raise ValueError("no folder given")
     if not os.path.isdir(folder):
-        raise ValueError(f"{folder!r} is not a folder")
+        raise _about(folder, f"{folder!r} is not a folder")
 
     wanted = tuple(e.lower() for e in extensions)
     skip = tuple(skip_prefixes)
@@ -223,11 +231,11 @@ def require_files(files: Sequence[str], folder: str, extensions: Sequence[str],
         return
     where = f"{folder!r}" + (" or its subfolders" if recursive else "")
     if filtered:
-        raise ValueError(
+        raise _about(folder, (
             f"no files left in {where} after the include/exclude patterns "
-            f"— looking for {', '.join(extensions)}")
-    raise ValueError(
-        f"no {' / '.join(extensions)} files in {where}")
+            f"— looking for {', '.join(extensions)}"), why="empty")
+    raise _about(
+        folder, f"no {' / '.join(extensions)} files in {where}", why="empty")
 
 
 def worker_count(requested: Any, engine: str, file_count: int) -> int:

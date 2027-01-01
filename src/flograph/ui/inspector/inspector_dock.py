@@ -673,6 +673,11 @@ class InspectorPanel(QWidget):
         self._sync_header()
         self._place_info()
 
+    def whose_table(self) -> tuple:
+        """What a table in here is called in a file, whose it is, and the page
+        it is on."""
+        return self._label, self._graph.nodes.get(self._node_id), ""
+
     def on_cache_cleared(self) -> None:
         """Caches were reset: re-read the selected node.
 

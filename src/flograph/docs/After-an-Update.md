@@ -80,6 +80,7 @@ are left out:
 | Step | Why |
 | --- | --- |
 | Reads a file that has changed since, also while the check was running, or isn't there now | The change would not be the update's |
+| Would read another file now than the one its result is from, such as after the flow was moved | The change would not be the update's |
 | Reads a database or a web address, also if it is Read CSV that does | The data may be newer, and the check asks nobody |
 | Read SQLite, Read PDF, List Files, Wait for File | flograph can't tell that they would read the same again |
 | Writes a file, sends or posts something | It would do so once more |
@@ -130,6 +131,7 @@ now. These figures can change:
 | Times, months or percentages held as text | Filters and conditions compared them by the alphabet, so `9:30` came after `10:00`. |
 | Text beside `and` or `or` in a formula, such as `amount > 1 and approved` | Every text counted as true, also *No*. The step now stops and says what to write. |
 | CSV files with one value more in each row than there are headings | Every value stood under the heading to its left. |
+| Figures typed in a Table beside rows from another step | They stood beside another row once that step had new rows, fewer, or another order. |
 
 Tables can change shape too. Pivot and the matrix of Show Table no longer have
 columns for combinations that don't occur, and Crosstab hands its row names on
@@ -186,10 +188,15 @@ flograph check "C:/flows/*.flograph"     # all that match
 flograph check C:/flows                  # every flow in a folder, but not
                                          # in the folders inside it
 flograph check month_end.flograph --own-code    # your own code as well
+flograph check month_end.flograph --allow       # also if it is new to this PC
 ```
 
 It prints one line for each flow, so you can see which need a look, and then
 the details. Nothing is written.
+
+To be checked, a flow has to be opened, and a flow is a program. So one that was
+not saved on this PC and has not been opened here is not checked, and the line
+says so. If you know who made it, open it in flograph once, or add `--allow`.
 
 The exit code is **0** if no figure changes, **1** if one does or a step now
 stops with an error, and **2** if not everything could be checked.

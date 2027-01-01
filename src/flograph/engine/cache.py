@@ -111,6 +111,9 @@ class CacheEntry:
     # is in place: from that moment until `stored` says the same, the old
     # place can hold another value.
     next_stored: Optional[Stored] = None
+    # What was stored turned out to be another value than was saved there, and
+    # was not used: see cache_persistence.NotAsSaved.
+    refused: bool = False
     # Port names, which a spilled entry would otherwise not know: they come
     # from the value, and the value is on disk. Empty for pre-existing
     # side-cars written before the manifest recorded them.
@@ -593,6 +596,46 @@ class OutputCache:
         """Let go of this node's result, and of no other's: what re-served it
         keeps it, in memory or on disk as it was (`_put`)."""
         self._put(node_id, None)
+
+    def put_back(self, node_id: str, entry: CacheEntry,
+                 alias_of: Optional[str] = None,
+                 alias_port: Optional[str] = None) -> None:
+        """Give a node a result it had before (`engine.aside`). `alias_of`
+        names the one that has the same value, if there is one."""
+        if alias_of not in self._entries:
+            alias_of = alias_port = None        # Drop Output let go of it
+        entry.alias_of, entry.alias_port = alias_of, alias_port
+        self._put(node_id, entry)
+
+    def tell_of_copy(self, node_id: str) -> None:
+        """Let what re-serves this result know where its stored copy is. It
+        goes by this entry for that, which is about to go."""
+        entry = self._entries.get(node_id)
+        if entry is None or entry.stored is None:
+            return
+        for alias_id in self._aliases.get(node_id, ()):
+            alias = self._entries[alias_id]
+            if alias.stored is None:
+                alias.stored = entry.stored.handed_on(
+                    alias.alias_port, alias.out_port)
+
+    def copy(self) -> "OutputCache":
+        """The same entries once more, to look at and to save from: see
+        `look_at`."""
+        other = OutputCache()
+        other._loader = self._loader
+        other._entries = dict(self._entries)
+        other.reads, other.before = dict(self.reads), dict(self.before)
+        other.unkept, other.behind = dict(self.unkept), set(self.behind)
+        return other
+
+    def look_at(self, node_id: str, entry: Optional[CacheEntry]) -> None:
+        """In a `copy`: put this entry, or none, in place of the one there.
+        The entries belong to the cache it was copied from, so what they
+        re-serve stays as it is."""
+        self._entries.pop(node_id, None)
+        if entry is not None:
+            self._entries[node_id] = entry
 
     def lose(self, node_id: str) -> list[str]:
         """The stored copy of this result cannot be read. Let go of it, and

@@ -498,11 +498,9 @@ class TestAStepThatRunsOnlyWhenAsked:
         flow.save()
         spoil(flow.path, kept.id)
         outcome = self._both(flow)
-        if frozen:
-            assert outcome.made == {"source": 1, "held": 11, "below": 111}
-        else:
-            assert outcome.made == {"source": 1}
-            assert "its saved result can't be read" in outcome.err
+        assert outcome.made == {"source": 1}
+        assert ("its result in the file isn't the one that was saved there"
+                in outcome.err)
 
     def test_a_result_that_is_another_steps_own(self, flow):
         """A step that hands on what it was given shares one saved result

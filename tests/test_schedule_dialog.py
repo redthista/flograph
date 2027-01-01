@@ -26,7 +26,8 @@ from flograph.core import NodeRegistry, container
 from flograph.engine import runlog
 from flograph.launch import Launch
 from flograph.schedules import When
-from flograph.ui import mainwindow, schedule_dialog, schedule_watch, windows_tasks
+from flograph.ui import (
+    keeping, mainwindow, schedule_dialog, schedule_watch, windows_tasks)
 from flograph.ui.commands import RemovePageCommand
 from flograph.ui.schedule_dialog import (
     FLOW, LAST, NEXT, RESULT, RUNS, ScheduleDialog)
@@ -601,8 +602,7 @@ def test_what_does_not_run_as_usual(qtbot, window, windows, flow, show,
 
 
 def test_steps_that_send_or_need_somebody_are_named(
-        qtbot, window, windows, flow, show, tmp_path, monkeypatch):
-    monkeypatch.chdir(tmp_path)
+        qtbot, window, windows, flow, show, tmp_path):
     flow.add("flograph.automation.notify", "Tell them", channel="slack")
     flow.add("flograph.automation.draft_emails", "Drafts",
              mode="Open drafts in the mail app")
@@ -619,7 +619,7 @@ def test_steps_that_send_or_need_somebody_are_named(
            "seen" in makes
     # where a name without a folder ends up, in a run and in the window
     assert str(flow.folder / "letter.txt") in makes
-    assert f"a run in this window in {tmp_path}" in makes
+    assert "No folder is set for it, so it goes beside the flow" in makes
 
 
 def test_a_report_page_that_nothing_saves(qtbot, window, windows, flow, show):
@@ -2486,8 +2486,8 @@ def test_a_save_as_that_failed(qtbot, window, windows, flow, monkeypatch):
     window.open_path(str(flow.path))
     look(qtbot, window)
     told = []
-    monkeypatch.setattr(QMessageBox, "critical",
-                        lambda *args: told.append(args[2]))
+    monkeypatch.setattr(keeping, "choose", lambda _window, _title, text, *_:
+                        told.append(text) or -1)        # and then Cancel
     for path in (flow.folder / "not there" / "Another.flograph", flow.path):
         monkeypatch.setattr(mainwindow.QFileDialog, "getSaveFileName",
                             lambda *_args, path=path: (str(path), ""))
@@ -2528,6 +2528,8 @@ def test_the_start_screen(qtbot, window, windows, registry, tmp_path):
     window.show_start_screen()
     settle(qtbot, window)
     screen = window._start_screen
+    qtbot.waitUntil(lambda: all(row.detail_label.text()
+                                for row in screen.rows()), timeout=20000)
     notes = {Path(row._path).stem: row.detail_label.text()
              for row in screen.rows()}
     assert notes["Good"] == "runs every weekday at 07:30"
@@ -2590,7 +2592,8 @@ def test_without_schedules_the_start_screen_is_as_it_was(
     settle(qtbot, window)
     screen = window._start_screen
     assert screen.schedule_link.isHidden()
-    assert screen.rows()[0].detail_label.text().startswith("edited")
+    label = screen.rows()[0].detail_label
+    qtbot.waitUntil(lambda: label.text().startswith("edited"), timeout=20000)
 
 
 # ----------------------------------------------------------- when flograph opens

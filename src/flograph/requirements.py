@@ -5,7 +5,9 @@ Nothing declares either. The imports are in each node's own code — a
 forked or custom node carries its code in the file, a library node's is
 its script — and a visual asks for a web library by calling
 `weblibs.markup("d3")`. Both are read here from the source text, parsed
-and never run. Qt-free.
+and never run. Some of flograph's own steps import nothing themselves: which
+package reads a workbook is up to their settings and the file
+(`modules_by_setting`). Qt-free.
 
 The hard part is honest: an import name is not a package name (`import
 sklearn` is `pip install scikit-learn`). An installed module names its own
@@ -18,9 +20,14 @@ import ast
 import functools
 import importlib.metadata
 import importlib.util
+import os
+import re
 import sys
 from dataclasses import dataclass, field
-from typing import Callable, Iterable, Optional
+from typing import Any, Callable, Iterable, Optional
+
+from .readers import _BY_SUFFIX as _EXCEL_BY_SUFFIX
+from .readers import _EXCEL as _EXCEL_MODULES
 
 #: Import names that are not the name you install. Only mismatches: pip
 #: ignores case, so `yaml` is here and `requests` is not.
@@ -34,15 +41,20 @@ PACKAGE_FOR_IMPORT = {
     "discord": "discord.py",
     "docx": "python-docx",
     "dotenv": "python-dotenv",
+    "duckdb_engine": "duckdb-engine",
     "fitz": "PyMuPDF",
     "gi": "PyGObject",
     "jwt": "PyJWT",
     "ldap": "python-ldap",
     "magic": "python-magic",
+    "mysql": "mysql-connector-python",
     "MySQLdb": "mysqlclient",
+    "odf": "odfpy",
     "OpenSSL": "pyOpenSSL",
     "PIL": "Pillow",
     "pptx": "python-pptx",
+    "psycopg2": "psycopg2-binary",
+    "python_calamine": "python-calamine",
     "pythoncom": "pywin32",
     "pywintypes": "pywin32",
     "serial": "pyserial",
@@ -58,6 +70,15 @@ PACKAGE_FOR_IMPORT = {
     "yaml": "PyYAML",
     "zmq": "pyzmq",
 }
+
+#: The packages flograph's own steps use that are called what they are
+#: imported as. Known, where the name of any other would be a guess.
+_SAME_NAME = frozenset({
+    "cx_Oracle", "duckdb", "fastparquet", "html5lib", "httpx", "lxml",
+    "matplotlib", "openpyxl", "oracledb", "plotly", "polars", "psycopg",
+    "pyarrow", "pymysql", "pyodbc", "pyxlsb", "rapidfuzz", "sqlalchemy",
+    "xlrd", "xlsxwriter",
+})
 
 #: Exceptions whose handler makes an import optional: the node carries on
 #: without the module, so a missing one is worth knowing, not a failure.
@@ -209,7 +230,7 @@ def package_for(module: str, installed_names=None) -> tuple[str, bool]:
         return dists[0], True
     if module in PACKAGE_FOR_IMPORT:
         return PACKAGE_FOR_IMPORT[module], True
-    return module, False
+    return module, module in _SAME_NAME
 
 
 def _importable(module: str) -> bool:
@@ -217,6 +238,127 @@ def _importable(module: str) -> bool:
         return importlib.util.find_spec(module) is not None
     except (ImportError, ValueError):
         return False
+
+
+# ----------------------------------------------- what the settings decide
+
+#: What a step needs that its own code doesn't say: several modules where any
+#: one of them will do, the one to install first.
+Ways = tuple[str, ...]
+
+_DATAIKU, _HTTP = ("dataikuapi",), ("httpx",)
+_SKLEARN, _PLOTLY = ("sklearn",), ("plotly",)
+
+
+def _excel(chosen: Any, name: Any = "") -> list[Ways]:
+    """As `readers.excel_engine` goes about it."""
+    own = _EXCEL_BY_SUFFIX.get(_ending(name), "openpyxl")
+    ways = (("calamine", own) if chosen in (None, "", "auto", "polars")
+            else (chosen,))
+    return [tuple(_EXCEL_MODULES.get(way, way) for way in ways)]
+
+
+def _write_excel(params: dict) -> list[Ways]:
+    chosen = params.get("engine") or "auto"
+    if chosen == "auto":
+        chosen = "odf" if _ending(params.get("path")) == ".ods" else None
+    return [(chosen,) if chosen else ("openpyxl", "xlsxwriter")]
+
+
+def _parquet(chosen: Any) -> list[Ways]:
+    return [("pyarrow", "fastparquet") if chosen in (None, "", "auto")
+            else (chosen,)]
+
+
+def _csv(chosen: Any) -> list[Ways]:
+    return [(chosen,)] if chosen in ("polars", "pyarrow") else []
+
+
+def _any_file(params: dict) -> list[Ways]:
+    """Read File, which goes by the name of the file unless told."""
+    kind = params.get("format") or "auto"
+    if kind == "auto":
+        kind = {".parquet": "parquet", ".pq": "parquet", **dict.fromkeys(
+            (".xlsx", ".xlsm", *_EXCEL_BY_SUFFIX), "excel")}.get(
+                _ending(params.get("path")), "")
+    polars = params.get("engine") == "polars"
+    ways = [("polars",)] if polars and kind != "sqlite" else []
+    if kind == "excel":
+        ways += _excel(params.get("excel_engine"), params.get("path"))
+    elif kind == "parquet" and not polars:
+        ways += _parquet(params.get("parquet_engine"))
+    elif not polars:
+        ways += _csv(params.get("csv_engine"))
+    return ways
+
+
+def _database(params: dict) -> list[Ways]:
+    """The driver an address asks for: postgresql://, mysql+pymysql://. An
+    address that is kept in a variable says nothing."""
+    said = re.match(r"(\w+)(?:\+(\w+))?://", str(params.get("url") or ""))
+    if said is None:
+        return []
+    kind, driver = said[1].lower(), (said[2] or "").lower()
+    module = _DRIVERS.get(driver or kind, driver)
+    return [(module,)] if module else []
+
+
+#: The module of a driver, or of the one a kind of database has when the
+#: address names none. SQLite comes with Python.
+_DRIVERS = {
+    "cx_oracle": "cx_Oracle", "duckdb": "duckdb_engine",
+    "mariadb": "MySQLdb", "mssql": "pyodbc", "mysql": "MySQLdb",
+    "mysqlconnector": "mysql", "mysqldb": "MySQLdb", "oracle": "cx_Oracle",
+    "postgresql": "psycopg2", "pysqlite": "", "sqlite": "",
+}
+
+
+def _ending(name: Any) -> str:
+    return os.path.splitext(str(name or ""))[1].lower()
+
+
+_BY_SETTING: dict[str, Callable[[dict], list[Ways]]] = {
+    "ai.llm_classify": lambda p: [_HTTP],
+    "ai.llm_enrich": lambda p: [_HTTP],
+    "ai.llm_extract": lambda p: [_HTTP],
+    "connect.dataiku_action": lambda p: [_DATAIKU],
+    "connect.dataiku_source": lambda p: [_DATAIKU, *(
+        _parquet("auto") if p.get("operation") == "download file"
+        and p.get("parse") == "parquet" else ())],
+    "connect.dataiku_upload": lambda p: [_DATAIKU, *(
+        _parquet("auto") if p.get("format") == "parquet" else
+        [("openpyxl",)] if p.get("format") == "xlsx" else ())],
+    "connect.sql_query": _database,
+    "connect.sql_write": _database,
+    "io.read_csv": lambda p: _csv(p.get("engine")),
+    "io.read_csv_dict": lambda p: _csv(p.get("engine")),
+    "io.read_csv_folder": lambda p: _csv(p.get("engine")),
+    "io.read_excel": lambda p: _excel(p.get("engine"), p.get("path")),
+    "io.read_excel_folder": lambda p: _excel(
+        p.get("engine"), p.get("include_pattern")),
+    "io.read_file": _any_file,
+    "io.read_html": lambda p: [("lxml", "html5lib")],
+    "io.read_parquet": lambda p: _parquet(p.get("engine")),
+    "io.read_parquet_folder": lambda p: _parquet(p.get("engine")),
+    "io.write_excel": _write_excel,
+    "io.write_excel_sheets": lambda p: [("openpyxl",)],
+    "io.write_parquet": lambda p: _parquet(p.get("engine")),
+    "ml.correlation_matrix": lambda p: [_PLOTLY],
+    "ml.cross_validation": lambda p: [_SKLEARN],
+    "ml.kmeans_clustering": lambda p: [_SKLEARN, _PLOTLY],
+    "ml.model_evaluation": lambda p: [_PLOTLY],
+    "ml.outlier_detection": lambda p: (
+        [_SKLEARN] if p.get("method") == "isolation forest" else []),
+    "ml.train_model": lambda p: [_SKLEARN],
+}
+
+
+def modules_by_setting(type_id: str, params: dict) -> list[Ways]:
+    """What a step of flograph's needs beyond what its own code imports, going
+    by its settings. Each entry is one need, and lists the modules of which
+    any one will do."""
+    rule = _BY_SETTING.get(str(type_id).removeprefix("flograph."))
+    return rule(params or {}) if rule else []
 
 
 # ------------------------------------------------------------- the scan
@@ -241,6 +383,9 @@ def requirements_of(nodes: Iterable, *,
     running. A package used by several nodes is one row naming them all,
     optional only if every one of them can do without it.
 
+    Each module is looked for once, however many nodes import it: with all of
+    a large flow's nodes it used to take a third of a second at opening.
+
     `name_installed` asks each *installed* module which package it came
     from. That reads every installed package's metadata — a sixth of a
     second — so the check made on opening a file, which only counts what is
@@ -250,6 +395,7 @@ def requirements_of(nodes: Iterable, *,
         from . import weblibs
         weblib_installed = weblibs.is_installed
     skipped = {s.lower().replace("_", "-") for s in skip}
+    is_there = functools.lru_cache(maxsize=None)(importable)
     lazily: dict = {}
 
     def installed_names() -> dict:
@@ -276,8 +422,10 @@ def requirements_of(nodes: Iterable, *,
             continue
         modules, libraries = _scan(node.source or "")
         label = getattr(node, "label", "") or spec.label
-        for module, optional in modules:
-            there = importable(module)
+        settled = [_first_there(ways, is_there) for ways in modules_by_setting(
+            getattr(node, "type_id", ""), getattr(node, "params", {}))]
+        for module, optional in (*modules, *((m, False) for m in settled)):
+            there = is_there(module)
             name, certain = package_for(
                 module, installed_names() if there else {})
             if name.lower().replace("_", "-") in skipped \
@@ -295,6 +443,10 @@ def requirements_of(nodes: Iterable, *,
     return sorted(needs.values(),
                   key=lambda n: (n.installed, n.optional, n.kind,
                                  n.name.lower()))
+
+
+def _first_there(ways: Ways, is_there: Callable[[str], bool]) -> str:
+    return next(filter(is_there, ways), ways[0])
 
 
 def missing(needs: Iterable[Need], include_optional: bool = False) -> list[Need]:

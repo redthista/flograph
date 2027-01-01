@@ -9,11 +9,13 @@ queued signals, same boundary the scheduler keeps for node execution.
 """
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Optional
 
 from PySide6.QtCore import QObject, QRunnable, Signal
 
-from . import cache_persistence
+from flograph.core import container
+
+from . import cache_persistence, meanwhile
 from .cache import CacheEntry
 
 
@@ -109,6 +111,12 @@ class CacheSaveSignals(QObject):
     # and a full-disk save has its own sentence (save_failure_text).
     finished = Signal(str)
 
+    #: what was written, there once `finished` says "" of it
+    saved: "Optional[meanwhile.Saved]" = None
+    #: why nothing was, there once `finished` says something else. Somebody
+    #: may have to be asked how to go on: container.LeftAlone
+    problem: Optional[Exception] = None
+
 
 class CacheSaveRunnable(QRunnable):
     """Writes a whole .flograph bundle from a cache_persistence.
@@ -118,7 +126,9 @@ class CacheSaveRunnable(QRunnable):
     — editing and running go on while the archive streams out.
 
     `prev_path` is the file to copy unchanged/spilled blobs from — the same
-    path on a plain Save, the old path on Save As.
+    path on a plain Save, the old path on Save As. `expected` is the state
+    the file was in when it was opened, and `taken_over` as in
+    meanwhile.save.
 
     An OSError — the disk filling up, most commonly — lands in `finished`
     as its human sentence rather than vanishing: that is K2's whole point.
@@ -127,25 +137,33 @@ class CacheSaveRunnable(QRunnable):
     def __init__(self, project_path: str,
                  plan: "cache_persistence.ProjectSavePlan",
                  signals: CacheSaveSignals, compress: bool = True,
-                 prev_path: "str | None" = None) -> None:
+                 prev_path: "str | None" = None,
+                 expected: "container.Stamp | None" = None,
+                 taken_over: bool = False) -> None:
         super().__init__()
         self.project_path = project_path
         self.plan = plan
         self.signals = signals
         self.compress = compress
         self.prev_path = prev_path
+        self.expected = expected
+        self.taken_over = taken_over
 
     def run(self) -> None:  # executes on a pool thread
         skipped: list[str] = []
         kept: list[str] = []
         try:
-            cache_persistence.write_project(
+            self.signals.saved = meanwhile.save(
                 self.project_path, self.plan,
                 prev_path=self.prev_path, compress=self.compress,
-                skipped=skipped, kept=kept,
+                skipped=skipped, kept=kept, expected=self.expected,
+                taken_over=self.taken_over,
                 progress=lambda done, total: self.signals.progressed.emit(
                     done, total))
         except Exception as exc:
+            # alone, or it would hold on to this and all it was doing
+            exc.__cause__ = exc.__context__ = None
+            self.signals.problem = exc.with_traceback(None)
             self.signals.finished.emit(
                 cache_persistence.save_failure_text("the project file", exc))
             return

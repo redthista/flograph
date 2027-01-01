@@ -95,7 +95,7 @@ class TestBuildingTheCommand:
         only travel in a URL, so the URL is handed over with it."""
         argv, env = self._both(action="upgrade",
                                environ={"PIP_INDEX_URL": MIRROR})
-        assert argv[3:] == ["install", "--upgrade", "requests"]
+        assert argv[4:] == ["install", "--upgrade", "requests"]
         assert env == {"PIP_INDEX_URL":
                        packages.url_with_login(MIRROR, self.LOGIN)}
 
@@ -121,7 +121,7 @@ class TestBuildingTheCommand:
             "install", PackageIndex(MIRROR), None, environ={}) == {}
         assert packages.build_command(
             "install", ["requests"], environ={}, files=[]) == \
-            [sys.executable, "-m", "pip", "install", "requests"]
+            [sys.executable, "-P", "-m", "pip", "install", "requests"]
 
 
 class TestWarningBeforeSigningIn:
@@ -272,6 +272,7 @@ class TestSigningInWhenAsked:
         qtbot.waitUntil(lambda: len(dialog.runs) == 2 and not dialog.busy,
                         timeout=10000)
         assert "— install finished —" in _log(dialog)
+        assert dialog._process.workingDirectory() == packages.working_folder()
 
     def test_a_refused_login_says_so_and_asks_again(self, dialog, qtbot,
                                                     monkeypatch):

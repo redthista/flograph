@@ -24,6 +24,7 @@ from typing import Any, Callable, Mapping, Optional
 
 from PySide6.QtCore import QObject, QRunnable, QThreadPool, Signal
 
+from flograph import places
 from flograph.core.datatypes import validate_value
 from flograph.core.losses import Lost
 from flograph.core.ports import PortSpec
@@ -339,6 +340,7 @@ class NodeRunnable(QRunnable):
         lost: Optional[Lost] = None,
         reached: Optional[deque] = None,
         asks: bool = False,
+        settle: "Optional[Callable[[Mapping, Mapping], tuple]]" = None,
     ) -> None:
         super().__init__()
         self.node_id = node_id
@@ -359,6 +361,9 @@ class NodeRunnable(QRunnable):
         self._said = Said()
         # A step of flograph's own, which Stop ends only where it asks.
         self._asks = asks
+        # Where the files are that the settings and inputs name: see
+        # places.settle, given this step and where its flow stands.
+        self._settle = settle
         # What first told the step to stop (`by`), for each thread it talks
         # on. See _end_if_stopped.
         self._told = threading.local()
@@ -371,6 +376,7 @@ class NodeRunnable(QRunnable):
                              self._end_if_stopped)
         _acquire_streams(stdout, stderr)
         try:
+            self._find_files()
             run_fn = compile_run(self.source, node_id)
             ctx = RunContext(
                 node_id=node_id,
@@ -406,7 +412,7 @@ class NodeRunnable(QRunnable):
                 node_id, self.source, exc))
         except BaseException as exc:
             self.signals.failed.emit(node_id, build_node_error(
-                node_id, self.source, exc, self.inputs))
+                node_id, self.source, exc, self.inputs, self.reading.files))
         finally:
             # Order matters: the buffered partial lines are flushed while this
             # thread still owns its sinks, or the last line of a node that did
@@ -421,8 +427,19 @@ class NodeRunnable(QRunnable):
             # has returned, a few in every hundred quick ones. Each kept its
             # input tables for as long as the engine lived.
             # What told the step to stop holds on to them too.
-            self.inputs = self.reading = None
+            self.inputs = self.reading = self._settle = None
             self._told = threading.local()
+
+    def _find_files(self) -> None:
+        """Before the step gets its settings, and before what it reads is
+        signed. It can take a while on a drive that doesn't answer."""
+        if self._settle is None:
+            return
+        self.params, self.inputs, led = self._settle(self.params, self.inputs)
+        self.reading.go_by(led, self.params)
+        for found in led.values():
+            if found.speaks:
+                self._say(places.in_words(found), "stdout")
 
     def _log(self, _node_id: str, line: str, stream: str) -> None:
         self._say(line, stream)

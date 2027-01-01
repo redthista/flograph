@@ -512,12 +512,15 @@ class TestAModelCanvasTab:
         (Dan). What is left is New ▸, because the Model tab is the one tab
         every project has and so the one place a right-click can always be
         relied on to make a page (0.1.15 #10) — and, since 0.1.15 #12, the
-        bar's own one-row-or-two switch."""
+        bar's own one-row-or-two switch. Opens as an App is about the whole
+        flow, and grey as long as it has no page to show."""
         bar = window.page_bar
         assert bar._canvas_tabs() == []
         menu = bar._model_menu()
-        assert [a.text() for a in menu.actions() if not a.isSeparator()] \
-            == ["New", "Pages on a second row"]
+        entries = [a for a in menu.actions() if not a.isSeparator()]
+        assert [a.text() for a in entries] \
+            == ["New", "Opens as an App", "Pages on a second row"]
+        assert not entries[1].isEnabled()
 
     def test_right_clicking_the_model_tab_lists_its_canvases(self, window):
         """Read what a group holds and go straight to a page, without

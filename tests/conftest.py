@@ -19,6 +19,9 @@ os.environ.setdefault("FLOGRAPH_CHECK_PATIENCE", "20")
 # show a Windows notification or register a name for them. Set, not defaulted:
 # there is no reason to run the tests without it.
 os.environ["FLOGRAPH_SCHEDULER"] = "off"
+# No question before a flow is opened: nearly every test opens one that no
+# flograph has saved here. The tests of the question itself take this away.
+os.environ["FLOGRAPH_ASK"] = "off"
 
 import atexit
 import shutil

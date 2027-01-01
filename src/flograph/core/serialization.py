@@ -70,6 +70,23 @@ FLOGRAPH_VERSION = _running_version("0.0.0+unknown")
 SCHEMA_VERSION = 2
 _PLAIN, _WITH_FILES = 1, 2
 
+#: What a file can say of a flow and of a page. Anything else in it is from a
+#: newer flograph, and is kept in `unknown` to be written back.
+FLOW_KEYS = frozenset({
+    "nodes", "connections", "frames", "shapes", "pages", "env_path",
+    "date_order", "ai_privacy", "page_group_colors", "folded_page_groups",
+    "canvases_folded", "canvas_views", "open_page", "opens_as_app",
+    "folders", "starts_from"})
+PAGE_KEYS = frozenset({
+    "id", "title", "kind", "body", "custom_css", "frame", "color", "group",
+    "maximized_tile", "view_mode", "fit_to_window", "setup", "preview_mode",
+    "web", "preview_zoom", "preview_flow", "preview_on_submit", "background",
+    "tile_style", "tiles"})
+
+
+def _unknown(entry: dict, known: frozenset) -> dict:
+    return {key: value for key, value in entry.items() if key not in known}
+
 
 def _preview_zoom(value) -> "Optional[float]":
     """A report page's saved zoom, or None for "fit a sheet to the pane".
@@ -135,6 +152,7 @@ def graph_to_dict(graph: Graph) -> dict[str, Any]:
         "schema": _schema_for(graph),
         **({"packs": used_packs} if used_packs else {}),
         "graph": {
+            **graph.unknown,        # first, so that what is known wins
             "nodes": [
                 {
                     "id": n.id,
@@ -238,6 +256,7 @@ def graph_to_dict(graph: Graph) -> dict[str, Any]:
             ],
             "pages": [
                 {
+                    **p.unknown,
                     "id": p.id,
                     "title": p.title,
                     "kind": p.kind,
@@ -303,6 +322,15 @@ def graph_to_dict(graph: Graph) -> dict[str, Any]:
             # and how it was left: folded sections, folded canvases, and
             # where each canvas tab was looking (0.1.15 #3, #4)
             **_view_state_entry(graph),
+            # which page others see first, and whether they see only those
+            **({"open_page": graph.open_page} if graph.open_page else {}),
+            **({"opens_as_app": True} if graph.opens_as_app else {}),
+            # where it stood when paths in it were written
+            **({"folders": list(graph.saved_in)} if graph.saved_in else {}),
+            # and where names without a folder start from, also if none is in
+            # it yet. A file that doesn't say so is one from before.
+            **({"starts_from": graph.starts_from}
+               if graph.starts_from is not None else {}),
         },
     }
     _date_holds(graph, data["graph"])
@@ -492,6 +520,15 @@ def graph_from_dict(data: dict[str, Any], registry: NodeRegistry) -> Graph:
     if isinstance(raw_privacy, dict):
         from .ai_disclosure import Privacy
         graph.ai_privacy = Privacy.from_dict(raw_privacy).to_dict()
+    graph.open_page = str(payload.get("open_page") or "")
+    graph.opens_as_app = bool(payload.get("opens_as_app"))
+    folders = payload.get("folders")
+    if isinstance(folders, list):
+        graph.saved_in = [f for f in folders if f and isinstance(f, str)]
+    start = payload.get("starts_from")
+    graph.starts_from = start if isinstance(start, str) else None
+    graph.made_with = str(data.get("flograph_version") or "").strip()
+    graph.unknown = _unknown(payload, FLOW_KEYS)
     # absent before groups had colours, and when none has one
     raw_colors = payload.get("page_group_colors") or {}
     if isinstance(raw_colors, dict):
@@ -734,6 +771,7 @@ def graph_from_dict(data: dict[str, Any], registry: NodeRegistry) -> Graph:
             # nobody has — both mean the theme's look
             background=clean_background(entry.get("background")),
             tile_style=TileStyle.from_dict(entry.get("tile_style")),
+            unknown=_unknown(entry, PAGE_KEYS),
         ))
         # tiles referencing missing nodes load as-is: the dashboard shows a
         # placeholder for them, mirroring the _broken_spec philosophy
@@ -832,9 +870,12 @@ class DamagedProject(GraphError):
     get the graph out of it."""
 
 
-def _project_text(read: "Callable[[str], bytes | None]") -> "str | None":
+def _project_text(read: "Callable[[str], bytes | None]",
+                  lost: "list[tuple[str, str]] | None" = None) -> "str | None":
     """A bundle's ``project.json`` with its managed files put back in, given
-    something that reads a member by name. None if there is no such member."""
+    something that reads a member by name. None if there is no such member.
+    A file that can't be put back is left out and named in `lost`, with the
+    step it was in. Without that list it is an error."""
     from . import container
     raw_project = read(container.PROJECT_MEMBER)
     if raw_project is None:
@@ -842,7 +883,7 @@ def _project_text(read: "Callable[[str], bytes | None]") -> "str | None":
     import base64
     try:
         payload = json.loads(raw_project.decode("utf-8"))
-    except ValueError as exc:       # not JSON, or not even text
+    except (ValueError, RecursionError) as exc:     # not JSON, or not even text
         raise GraphError(f"not a flograph project: invalid JSON ({exc})") from exc
     for entry in payload.get("graph", {}).get("nodes", []):
         refs = entry.pop("managed_assets", {})
@@ -852,8 +893,14 @@ def _project_text(read: "Callable[[str], bytes | None]") -> "str | None":
                 if not member.startswith(container.ASSET_PREFIX):
                     raise GraphError("Invalid managed file asset reference")
                 raw = read(member)
-                if raw is None:
-                    raise GraphError(f"Missing managed file: {name}")
+                if raw is None or member != container.asset_member(raw):
+                    if lost is None:
+                        raise DamagedProject(
+                            f"The file {name} that is kept in it "
+                            + ("is missing." if raw is None else
+                               "isn't the one it was saved with."))
+                    lost.append((name, str(entry.get("label") or "")))
+                    continue
                 files[name] = base64.b64encode(raw).decode("ascii")
             entry.setdefault("params", {})[FILES_PARAM] = files
     return json.dumps(payload)
@@ -863,34 +910,50 @@ def _graph_from_text(text: str, path: str | Path,
                      registry: NodeRegistry) -> Graph:
     try:
         data = json.loads(text)
-    except json.JSONDecodeError as exc:
+    except (json.JSONDecodeError, RecursionError) as exc:
         raise GraphError(f"not a flograph project: invalid JSON ({exc})") from exc
     return bind_loaded(graph_from_dict(data, registry), path)
 
 
 def bind_loaded(graph: Graph, path: "str | Path | None") -> Graph:
     """Give a graph just built from a project's data the secrets its
-    ``.env`` holds.
+    ``.env`` holds, and say where it stands.
 
     Done where a graph is loaded because that is the only place that knows
     where the project file sits, and `env_path` is stored relative to it. A
-    project with no file reads the per-user one, as a new one does."""
+    project with no file reads the per-user one, as a new one does. The place
+    is the one for a run without a window, which is often started in the folder
+    with the files; the window puts in its own."""
+    from flograph.places import been_in, by_name, place_of
     dotenv.bind(graph, dotenv.default_path() if path is None
                 else dotenv.resolve_path(graph.env_path, str(path)))
+    been = ""
+    if path and graph.starts_from is None and by_name(graph):
+        from flograph.engine.cache_persistence import last_reads
+        been = been_in(graph, last_reads(graph, path), str(path))
+    graph.place = place_of(graph, path and str(path), run=True, been=been)
     return graph
 
 
-def load(path: str | Path, registry: NodeRegistry) -> Graph:
+def load(path: "str | Path | container.ProjectFile",
+         registry: NodeRegistry) -> Graph:
+    """The flow in a project's file. Whoever wants more of the file after it
+    gives a `container.ProjectFile`, and everything is read once."""
     from . import container
     if container.is_bundle(path):
         try:
-            with container.BundleReader(path) as reader:
+            with container.reader_of(path) as reader:
                 text = _project_text(reader.read_bytes)
+        except container.TwoOfOneName as exc:
+            raise GraphError(
+                "There are two parts of the same name in it, so flograph "
+                "can't tell which of them is meant. Ask whoever sent it to "
+                "send it again.") from exc
         except (zipfile.BadZipFile, zlib.error, EOFError) as exc:
             raise DamagedProject(
                 f"the project file is damaged ({exc})") from exc
         if text is None:
-            if container.salvage_project(path) is not None:
+            if container.PROJECT_MEMBER in _held(path).left():
                 raise DamagedProject("the project file is damaged (its list "
                                      "of what is in it is wrong)")
             raise GraphError(
@@ -899,22 +962,39 @@ def load(path: str | Path, registry: NodeRegistry) -> Graph:
         # never the locale's encoding: on Windows that is cp1252, which
         # garbles or refuses a file holding anything beyond ASCII
         try:
-            text = Path(path).read_text(encoding="utf-8")
+            text = container.plain_bytes(path).decode("utf-8")
         except UnicodeDecodeError as exc:
             raise GraphError("It is not a flograph project, or its beginning "
                              "is damaged.") from exc
     return _graph_from_text(text, path, registry)
 
 
-def salvage(path: str | Path, registry: NodeRegistry) -> "Graph | None":
+def _held(path: "str | Path | container.ProjectFile"
+          ) -> "container.ProjectFile":
+    from . import container
+    return (path if isinstance(path, container.ProjectFile)
+            else container.ProjectFile(path))
+
+
+def what_is_lost(path: "str | Path | container.ProjectFile"
+                 ) -> "list[tuple[str, str]] | None":
+    """The files kept in a damaged bundle that `salvage` has to leave out, each
+    with the step it was in. None if the flow is gone as well. Runs nothing of
+    the flow."""
+    lost: list[tuple[str, str]] = []
+    try:
+        text = _project_text(_held(path).left().get, lost)
+    except GraphError:
+        return None
+    return None if text is None else lost
+
+
+def salvage(path: "str | Path | container.ProjectFile",
+            registry: NodeRegistry) -> "Graph | None":
     """The graph out of a bundle `load` called damaged, or None if that part
     of the file is gone too. Reads the file and never writes to it."""
-    from . import container
-    found = container.salvage_project(path)
-    if found is None:
-        return None
     try:
-        text = _project_text(found.get)
+        text = _project_text(_held(path).left().get, [])
         return None if text is None else _graph_from_text(text, path, registry)
-    except (GraphError, KeyError):
+    except (GraphError, KeyError, OSError):
         return None

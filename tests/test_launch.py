@@ -170,3 +170,21 @@ class TestRunCommand:
         (tmp_path / "pythonw.exe").unlink()
         monkeypatch.setattr(sys, "executable", str(tmp_path / "python.exe"))
         assert launch.python_exe() == str(tmp_path / "python.exe")
+
+
+@pytest.mark.parametrize("args, found", [
+    (["run", "a.flograph"], True), (["--version"], True), ([], True),
+    (["open", "a.flograph"], False), (["a.flograph"], False),
+    (["check", "a.flograph"], False),
+    (["open", "elsewhere/a.flograph"], True)])
+def test_not_what_lies_beside_a_flow_that_is_about_to_be_opened(
+        trapped, args, found):
+    """Its folder is looked in once the flow is open, and `flograph run` has
+    been told to run it."""
+    done = start([sys.executable, "-P", "-c",
+                  "import sys; sys.path.insert(0, sys.argv[1]);"
+                  "from flograph.cli import _find_what_lies_here;"
+                  "_find_what_lies_here(sys.argv[2:]);"
+                  "import random, os; print(os.getcwd() in sys.path)",
+                  str(ROOT / "src"), *args], trapped)
+    assert done.stdout.split() == [str(found)], done.stderr

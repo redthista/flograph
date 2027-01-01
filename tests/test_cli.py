@@ -112,6 +112,20 @@ class TestDispatch:
         cli.main(["some.flograph"])
         assert called.get("gui") and "headless" not in called
 
+    def test_open_goes_to_the_gui(self, monkeypatch):
+        called = []
+        monkeypatch.setattr("flograph.app.main", lambda: called.append(1) or 0)
+        assert cli.main(["open", "some.flowf"]) == 0
+        assert called
+
+    @pytest.mark.parametrize("args, code", [
+        ([], 2), (["one.flograph", "two.flograph"], 2), (["--help"], 0)])
+    def test_open_takes_one_file(self, monkeypatch, capsys, args, code):
+        monkeypatch.setattr("flograph.app.main",
+                            lambda: pytest.fail("a window was opened"))
+        assert cli.main(["open", *args]) == code
+        assert "flograph open FILE" in capsys.readouterr()[code == 2]
+
     def test_starts_with_no_stderr_as_under_pythonw(self):
         # pythonw.exe — what every Windows shortcut launches — gives the
         # process no stdout or stderr, and faulthandler.enable() raises

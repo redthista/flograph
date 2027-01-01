@@ -310,6 +310,10 @@ class SettingsDialog(QDialog):
             finally:
                 widget.blockSignals(blocked)
 
+        from .ask_first import AskSwitch
+        for switch in self.findChildren(AskSwitch):
+            switch.sync()
+
         reveal_edit = self.findChild(QKeySequenceEdit, "reveal_ports_key_edit")
         if reveal_edit is not None:
             blocked = reveal_edit.blockSignals(True)
@@ -604,6 +608,20 @@ class SettingsDialog(QDialog):
                  "flograph's title bar, keeping the icons — their tooltips "
                  "still say what they do. The workflow name stays. Only "
                  "applies with the custom window frame.")
+
+        rows.add_group("Opening flows")
+
+        from .ask_first import AllowedFolders, AskSwitch
+        rows.add("Flows from elsewhere", AskSwitch(window),
+                 "A flow is a program: once it is open, it can do whatever "
+                 "you can on this PC. So flograph asks whether you know who "
+                 "it is from. Not for flows you have saved or opened here, "
+                 "nor for those that were on this PC before flograph began "
+                 "to ask.")
+        rows.add("Folders that need no question", AllowedFolders(),
+                 "Flows in these folders, and in the folders inside them, "
+                 "open without a question, whoever put them there. For a "
+                 "folder that only you and people you know can write to.")
 
         rows.add_group("Properties")
 

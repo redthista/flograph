@@ -948,6 +948,52 @@ class PandasModel(QAbstractTableModel):
             height=len(df), rows=entries, labels=len(own),
             source=(df, self._layout))
 
+    def on_show(self, title: str, labels: bool = False):
+        """The table as its reader sees it, for an Excel file (table_book).
+        The columns under a folded heading are in it, folded away. `labels`
+        puts the row labels in front, where they are any."""
+        from functools import partial
+
+        from flograph.core import table_bands
+        from flograph.core.table_book import Column, OnShow
+        shown = set(self._visible_names())
+        charts = {str(name) for rule in self._all_rules
+                  if rule.mode == "sparkline" for name in rule.columns} \
+            - {str(c) for c in self._input.columns}
+        headings, columns = self._tree.headings, []
+        for name, role in (table_bands.web_columns(
+                self._tree, self._band_base) if self._tree
+                else [(name, None) for name in self._visible_names()]):
+            if role and role["pure"] and name not in shown:
+                continue                # the sum of a heading that is open
+            heading = self._heading_of(name)
+            columns.append(Column(
+                name, f"{heading} (latest)" if name in charts else heading, 0,
+                over=tuple(headings[path].label for path in role["chain"])
+                if role else (),
+                folded=name not in shown, is_chart=name in charts))
+        for column, at in zip(columns, self._where(
+                [column.name for column in columns])):
+            column.at = at
+        on = OnShow(
+            title, self._df, columns, self._all_rules,
+            toggled=frozenset(self._toggled), grand=self._grand,
+            date_order=self._date_order(),
+            labels=[column.heading for column in self._row_labels()]
+            if labels else [])
+        if self._to_sort is not None:       # a thread is still at it
+            column, order = self._to_sort
+            on.frame, on.arrange = self._source, partial(
+                _in_order_of, column=column,
+                ascending=order == Qt.AscendingOrder)
+        return on
+
+    def _heading_of(self, name: str) -> str:
+        """What the header of a column says, folded away or not."""
+        label = self._labels.get(self._where([name])[0])
+        return label or self._arrangement is not None and face_header(
+            self._tree, self._arrangement, name) or name
+
     def _added_to(self, col: int):
         """What a total or group row says in a visible column, by row."""
         if col < self._lead:

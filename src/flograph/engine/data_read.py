@@ -25,6 +25,8 @@ from flograph import sources
 from flograph.core.ports import is_flow
 from flograph.core.reportlinks import card_text, embedded_nodes
 
+from . import asking
+
 _SHELL_COMMAND = "flograph.automation.shell_command"
 
 #: Asks the web whatever is wired into it, which is only part of the question.
@@ -128,6 +130,28 @@ def behind_saved(graph, reads: Mapping[str, dict], made: Mapping[str, float],
     return DataRead(min(times), max(times), _newest_file(saved))
 
 
+def last_reads(graph, cache) -> dict[str, float]:
+    """`{step: behind(graph, cache, [step]).last}` for every step that has
+    one, in one go through the flow: to ask for one after the other takes the
+    whole flow each time."""
+    reads, made = cache.reads, made_at(graph, cache)
+    found: dict[str, float] = {}
+    # the same for the steps below: `inf` as in `read_at`
+    below: dict[str, float] = {}
+    for nid in graph.topo_order():
+        times = [min(below[source], made.get(nid, math.inf))
+                 for source in _wired_to(graph, nid) if source in below]
+        at = read_at(graph, nid, reads, made)
+        if at is not None:
+            times.append(at)
+        if times:
+            below[nid] = max(times)
+        known = [when for when in times if when < math.inf]
+        if known and nid in made:
+            found[nid] = max(known)
+    return found
+
+
 def _newest_file(saved: list[tuple[Optional[float], float]]
                  ) -> Optional[float]:
     """Of `(when a file was saved, when it was read)`: see
@@ -162,6 +186,32 @@ def read_at(graph, node_id: str, reads: Mapping[str, dict],
     if _is_control(node):
         return math.inf
     return min(sources.read_when(record), made.get(node_id, math.inf))
+
+
+def asks_again(graph, reads: Mapping[str, dict], node_ids: Iterable[str],
+               flags, children: "Optional[Mapping[str, asking.Inside]]" = None
+               ) -> list[str]:
+    """Of these steps, those that a Refresh has to run to hear of anything
+    new: they read a database or the web, and left no file to look at. `flags`
+    are the engine's own (engine.scheduler.RunFlags).
+
+    A flow that one of them runs is looked into on its disk. The window's
+    thread gives `children` instead, what `asking.look_into` found of
+    `asking.child_flows`. A flow that isn't there says nothing."""
+    ids = [nid for nid in node_ids
+           if not asking.is_held(graph.nodes[nid], flags)]
+    if children is None:
+        children = asking.look_into(asking.child_flows(graph, ids, flags),
+                                    graph.place)
+    settings = asking.settings_of(graph)
+
+    def is_asked(node) -> bool:
+        params = settings(node)
+        return asking.is_to_be_asked(
+            node, params, reads.get(node.id),
+            children.get(asking.child_flow(node, params)))
+
+    return [nid for nid in ids if is_asked(graph.nodes[nid])]
 
 
 def _asks_outside(graph, node, own_code: bool) -> bool:

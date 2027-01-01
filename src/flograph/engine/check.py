@@ -31,7 +31,7 @@ from collections import OrderedDict
 from dataclasses import asdict, dataclass, field
 from typing import Any, Callable, Iterable, Mapping, NamedTuple, Optional
 
-from flograph import dated, secrets, sources
+from flograph import dated, places, secrets, sources
 from flograph.core import serialization
 from flograph.core.bypass import bypass_outputs
 from flograph.core.compare import Difference, compare, compare_outputs
@@ -380,6 +380,8 @@ def check(path, registry, *, quick: bool = False, own_code: bool = False,
         stamps = cp.stored_stamps(path) if metas else {}
         made = cp.saved_made(path)
         graph = serialization.load(path, registry)
+        # the window's as well: the file doesn't say where a run was started
+        graph.place = places.place_of(graph, path)
         if not graph.date_order:        # as the window that opens it
             graph.set_date_order(date_order.for_this_pc())
         report.newer = any(_is_newer(graph.nodes[n], by)
@@ -557,7 +559,7 @@ class _Walk:
         self.loaded: "OrderedDict[str, tuple[dict, int]]" = OrderedDict()
         self.bytes_read = 0
         #: what each step read when it gave its result, as saved with it
-        self.reads = cp.saved_reads(path)
+        self.reads = cp.reads_by_name(graph, cp.saved_reads(path))
         #: {id: what a step that was run said of its result}: see Finding.ran
         self.ran: dict[str, dict] = {}
         self.written_by: dict[str, list[str]] = {}
@@ -1083,11 +1085,14 @@ class _Walk:
             raise _Stops(str(exc)) from None
         except NoValue as exc:
             raise _Unknown(exc.args[0]) from None
+        params, inputs, led = places.settle(
+            node, params, inputs, self.graph.place, self.reads.get(n))
         files = self._same_files(n, params, inputs, now)
         known = set(map(_place, files))
         reading = sources.Reading([], goes_by=functools.partial(
             dated.parts, node.type_id, params, inputs),
             order=self.graph.date_order)
+        reading.go_by(led)
         lost = Lost()
         outcome: dict[str, Any] = {}
         signals = WorkerSignals()
@@ -1140,9 +1145,12 @@ class _Walk:
         if self.quick and any(map(far_away, known.union(named))):
             raise _LeftOut("file", "reads a file that is on a network drive, "
                            "or has yet to be downloaded")
-        if not known.issuperset(_place({"path": path}) for path in named):
-            raise _LeftOut("file", "reads a file, and it isn't known whether "
-                           "that is still as it was")
+        for path in named:
+            if _place({"path": path}) not in known:
+                raise _LeftOut("file", "reads another file now than the one "
+                               f"its result is from: {path}" if known else
+                               "reads a file, and it isn't known whether that "
+                               "is still as it was")
         if len(sources.outside(record)) > len(files):
             raise _LeftOut("date", "goes by today's date")
         self._unchanged(files)
@@ -1256,7 +1264,8 @@ class _Walk:
     def _files_in_common(self) -> dict[str, list[str]]:
         """`{a step that reads a file: the steps in this flow that write it}`.
         No wire says so, but what is below the second hangs on the first."""
-        written = {n: target for n in self.order
+        spot = functools.partial(places.full, place=self.graph.place)
+        written = {n: spot(target) for n in self.order
                    if sources.writes_files(self.graph.nodes[n].spec)
                    and (target := self._target(n))}
         if not written:
@@ -1266,15 +1275,14 @@ class _Walk:
             node = self.graph.nodes[n]
             if not sources.tracks(node) or n in written:
                 continue
-            # What it read last time, by the whole path; and what it is set
-            # to read, which can be a path that begins where the flow is run,
-            # like the one it is written to.
-            reads = [*sources.files(self.reads.get(n)),
-                     *sources.planned(node, self._settings(n),
-                                      self._wired_text(n))]
+            # what it read last time, and what it is set to read
+            reads = [*sources.files(self.reads.get(n)), *(
+                {**read, "path": spot(read["path"])} for read
+                in sources.planned(node, self._settings(n),
+                                   self._wired_text(n)))]
             for w, target in written.items():
-                if any(sources.overlaps(read, target)
-                       for read in reads) and not self._leads_to(n, w, found):
+                if any(sources.overlaps(read, target) for read in reads) \
+                        and not self._leads_to(n, w, found):
                     found.setdefault(n, []).append(w)
         return found
 

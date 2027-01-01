@@ -187,9 +187,12 @@ class _Labels:
         listed = [repr(str(label)) if shown.count(name) > 1 else name
                   for name, label in zip(shown[:30], self.labels)] \
             + shown[30:]
-        return ValueError(" ".join(said) + (
+        error = ValueError(" ".join(said) + (
             f" The table has: {some(listed, 30)}" if shown
             else " The table has no columns"))
+        # for engine.errors: the first is where to begin
+        error.about = {"kind": "column", "name": reads(names[0])}
+        return error
 
     def cut(self, text: str) -> list[str]:
         """`text` cut so that every piece is a heading, commas and all, the

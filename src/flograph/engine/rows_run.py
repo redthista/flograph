@@ -39,7 +39,8 @@ from flograph.core.varlinks import (
 
 from . import data_read, headless, outline, runlog
 from .cache_persistence import (
-    KeepOut, _dump, lost_for_a_file, reads_behind, resolve_entries,
+    KeepOut, _dump, last_reads, lost_for_a_file, reads_behind,
+    resolve_entries,
 )
 from .check_steps import (
     RUN_FLOW, acts, adds, hands_on, is_own_code, may_send, may_write,
@@ -1002,6 +1003,7 @@ class _Work:
         draws = headless._draws(graph, project, stored, flags)
         self.app = headless._application(draws)
         engine = self.engine = ExecutionEngine(graph)
+        engine.read_before = last_reads(graph, project)
         engine.frame_membership = lambda: plan.holds
         headless.serve_saved(graph, engine.cache, project, stored, flags,
                              wanted=plan.outputs)
@@ -1257,8 +1259,8 @@ class _Work:
             record, _complete = reads_behind(self.graph, reads, n,
                                              self.borrowed)
             merged += [read for read in record["reads"] if read not in merged]
-        return headless._read_at(
-            {"reads": merged}, data_read.behind(self.graph, cache, targets))
+        return headless._read_at(self.graph, {"reads": merged}, data_read.behind(
+            self.graph, cache, targets))
 
     def _in_a_line(self, text: str) -> str:
         return secrets.hide_cut(" ".join(text.split()), self.known)

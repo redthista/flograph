@@ -6,11 +6,13 @@ one-way flow is what makes undo/redo, load, and paste all take the same path.
 """
 from __future__ import annotations
 
+import copy
 import uuid
 from typing import Any, Optional
 
 from PySide6.QtGui import QUndoCommand
 
+from flograph import places
 from flograph.core import (
     Connection, Frame, Graph, NodeInstance, NodeSpec, NodeStatus, Page, Shape,
     Tile,
@@ -284,6 +286,71 @@ class SetParamCommand(QUndoCommand):
         if self._merge is not True and self._new == self._old:
             self.setObsolete(True)
         return True
+
+    def was(self) -> dict[tuple[str, str], Any]:
+        """What it changes, and what that was before (keeping.PageStack)."""
+        return {(self._node_id, self._name): self._old}
+
+    def stand_alone(self) -> None:
+        """No later command joins this one any more."""
+        self._merge = False
+
+
+class SetParamsCommand(QUndoCommand):
+    """Several settings at once, of one step or of more:
+    `{(node id, setting): its new value}`."""
+
+    def __init__(self, graph: Graph, values: dict[tuple[str, str], Any],
+                 text: str) -> None:
+        super().__init__(text)
+        self._graph = graph
+        self._new = values
+        self._old = {(node_id, name): graph.node(node_id).params.get(name)
+                     for node_id, name in values}
+
+    def redo(self) -> None:
+        self._set(self._new)
+
+    def undo(self) -> None:
+        self._set(self._old)
+
+    def _set(self, values: dict) -> None:
+        for (node_id, name), value in values.items():
+            self._graph.set_param(node_id, name, value)
+
+    def was(self) -> dict[tuple[str, str], Any]:
+        return dict(self._old)
+
+
+#: Not a setting of any step, but where the names without a folder start.
+START = "", "starts_from"
+
+
+class ChooseFileCommand(SetParamsCommand):
+    """Another file in every setting that named the old one. With `beside`,
+    names without a folder start from the flow's own from now on, or from this
+    `start`."""
+
+    def __init__(self, graph: Graph, values: dict[tuple[str, str], Any],
+                 text: str, beside: bool = False,
+                 start: "str | None" = "") -> None:
+        super().__init__(graph, values, text)
+        self._beside, self._new_start = beside, start
+        self._start = places.start_to_note(graph)
+
+    def was(self) -> dict[tuple[str, str], Any]:
+        start = {START: self._start} if self._beside else {}
+        return {**super().was(), **start}
+
+    def redo(self) -> None:
+        if self._beside:
+            self._graph.set_starts_from(self._new_start)
+        super().redo()
+
+    def undo(self) -> None:
+        super().undo()
+        if self._beside:
+            self._graph.set_starts_from(self._start)
 
 
 class SetCodeCommand(QUndoCommand):
@@ -1293,6 +1360,9 @@ class SetPageMaximizedTileCommand(QUndoCommand):
     def undo(self) -> None:
         self._graph.set_page_maximized_tile(self._page_id, self._old)
 
+    def was(self) -> dict[tuple[str, str], Any]:
+        return {(self._page_id, "maximized_tile"): self._old}
+
 
 class SetPageViewModeCommand(QUndoCommand):
     """Switch a page between edit and view mode. Saved with the project, so
@@ -1332,6 +1402,40 @@ class SetPageFitToWindowCommand(QUndoCommand):
 
     def undo(self) -> None:
         self._graph.set_page_fit_to_window(self._page_id, self._old)
+
+
+class SetOpenPageCommand(QUndoCommand):
+    """Choose the page others see first (`Graph.open_page`), "" for none."""
+
+    def __init__(self, graph: Graph, page_id: str,
+                 parent: Optional[QUndoCommand] = None) -> None:
+        super().__init__("open on this page" if page_id
+                         else "open on no page in particular", parent)
+        self._graph = graph
+        self._old, self._new = graph.open_page, page_id
+
+    def redo(self) -> None:
+        self._graph.set_open_page(self._new)
+
+    def undo(self) -> None:
+        self._graph.set_open_page(self._old)
+
+
+class SetOpensAsAppCommand(QUndoCommand):
+    """Whether others see only the pages (`Graph.opens_as_app`)."""
+
+    def __init__(self, graph: Graph, on: bool,
+                 parent: Optional[QUndoCommand] = None) -> None:
+        super().__init__("open as an app" if on else "open for editing",
+                         parent)
+        self._graph = graph
+        self._old, self._new = graph.opens_as_app, bool(on)
+
+    def redo(self) -> None:
+        self._graph.set_opens_as_app(self._new)
+
+    def undo(self) -> None:
+        self._graph.set_opens_as_app(self._old)
 
 
 class SetPageSetupCommand(QUndoCommand):
@@ -1395,6 +1499,9 @@ class SetPagePreviewModeCommand(QUndoCommand):
     def undo(self) -> None:
         self._graph.set_page_preview_mode(self._page_id, self._old)
 
+    def was(self) -> dict[tuple[str, str], Any]:
+        return {(self._page_id, "preview_mode"): self._old}
+
 
 class SetPagePreviewViewCommand(QUndoCommand):
     """How a report's paper is being looked at: the zoom, and whether the
@@ -1455,6 +1562,13 @@ class SetPagePreviewViewCommand(QUndoCommand):
             return False
         self._new = other._new
         return True
+
+    def was(self) -> dict[tuple[str, str], Any]:
+        return {(self._page_id, f"preview_{name}"): value
+                for name, value in zip(("zoom", "flow", "live"), self._old)}
+
+    def stand_alone(self) -> None:
+        self._merges = False
 
 
 class ReorderPagesCommand(QUndoCommand):
@@ -1524,6 +1638,7 @@ class DuplicatePageCommand(QUndoCommand):
             preview_flow=src.preview_flow,
             background=src.background,
             tile_style=src.tile_style.copy(),
+            unknown=copy.deepcopy(src.unknown),
         )
         self._graph.add_page(self._new_page)
 

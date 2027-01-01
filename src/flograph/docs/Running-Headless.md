@@ -33,10 +33,14 @@ python -m flograph run project.flograph             # equivalent
   that step would go on giving its old value. If a step then gives another
   value than the one you asked for, because something is wired into it or a
   slider's limits stop it, the run ends there with exit code 1 and says both.
-- A file whose name has no folder, such as `rows.csv`, is looked for, and
-  saved, in the folder you type the command in. A scheduled run takes the folder
-  of the project, and the app the one it was started from. So give the name a
-  folder if you use more than one of these.
+- A file whose name has no folder, such as `rows.csv`, is looked for in the
+  folder you type the command in. If nothing the flow reads is there, it is
+  looked for in the folder the flow starts from in the app, mostly its own:
+  see [[Dashboards and Reports#The files it reads|The files it reads]]. What
+  the flow writes goes to the same folder. A scheduled run begins in the folder
+  of the project.
+- A flow is a program, and `flograph run` doesn't ask who it is from. Run only
+  flows whose maker you know.
 
 **Reports.** **Save Report** and **Save Report Markdown** save the same report
 as in the app, with nothing on the screen. How to set them up is under
@@ -116,7 +120,17 @@ for** seconds. One that is still being copied in at that moment is handed over
 by a later run, like anything that arrives afterwards, even if that first run
 failed further down.
 
-`flograph` on its own, or with the path of a flow, opens the app.
+`flograph` on its own, or with the path of a flow, opens the app. To say how
+the flow is to open, write `flograph open`:
+
+```bash
+flograph open sales.flograph           # as it is set, or as you left it
+flograph open sales.flograph --app     # its pages only, with Refresh
+flograph open sales.flograph --edit    # for editing
+```
+
+[[Dashboards and Reports#Give it to somebody else|Give it to somebody else]]
+says what a flow looks like that opens as an app.
 
 ## With nobody there
 
@@ -164,8 +178,10 @@ what the update corrected in the steps of this flow.
 `flograph check project.flograph` says which of the saved results a new
 flograph changes, and by how much, without running the flow or writing
 anything. Exit code **0** if no figure changes, **1** if one does, **2** if not
-everything could be checked. A scheduled run isn't held up by an update, so check
-its flows before you update the computer it runs on: see [[After an Update]].
+everything could be checked. A flow that was not saved on this PC and has not
+been opened here isn't checked, unless you add `--allow`. A scheduled run isn't
+held up by an update, so check its flows before you update the computer it runs
+on: see [[After an Update]].
 
 ## Run one flow from another
 

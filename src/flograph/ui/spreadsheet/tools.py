@@ -375,7 +375,9 @@ class SheetWorkbench(QWidget):
     pop-out editor, a dashboard tile, and a maximized dashboard page. The
     model is passed in rather than built here, so a maximized page can put a
     second workbench on the *same* model as the tile behind it and both stay
-    in step without either knowing about the other.
+    in step without either knowing about the other. That goes for a locked
+    page as well, which the model is told of: there the ribbon is one line and
+    the formula bar isn't there.
     """
 
     def __init__(self, model: SheetModel, parent=None,
@@ -403,6 +405,11 @@ class SheetWorkbench(QWidget):
         layout.addWidget(self.view, 1)
         self.totals = self.view.totals_bar(self)
         layout.addWidget(self.totals)
+        model.lock_changed.connect(self._show_formula_bar)
+        self._show_formula_bar()
+
+    def _show_formula_bar(self) -> None:
+        self.formula_bar.setVisible(not self.view.values_only)
 
     def model(self) -> Optional[SheetModel]:
         return self.view.sheet_model()

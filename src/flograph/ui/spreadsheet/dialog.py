@@ -91,6 +91,9 @@ class _DialogHost(SheetHost):
     def undo_stack(self):
         return self._dialog.undo_stack
 
+    def source_node(self):
+        return self._inner.source_node()
+
     def input_columns(self):
         return self._inner.input_columns()
 
@@ -258,6 +261,10 @@ class SheetEditorDialog(QDialog):
         self.view.commit_open_editor()
         if self.on_apply is not None:
             self.on_apply(self.sheet_dict())
+        if self._reload is not None:
+            from flograph.core.sheet import parse_sheet
+            self.model.set_known(parse_sheet(self._reload()).known)
+            self._last_dict = self.sheet_dict()
         self._applied_dict = self.sheet_dict()
         self.refresh_host()
 

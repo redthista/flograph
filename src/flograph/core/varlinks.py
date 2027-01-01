@@ -38,13 +38,17 @@ whole value — a binding — which is coerced to the param's type at dispatch
 
 **A value in a file name is made to fit.** `out/${customer}.pdf` with
 *Beta: West* did not write what it says. See `fill_path`.
+
+**A value in quotes in a formula is a text.** `customer == '${name}'` with
+*O'Brien* stopped the step. See `fill_formula`.
 """
 from __future__ import annotations
 
 import re
-from typing import TYPE_CHECKING, Any, Collection, Optional
+from typing import TYPE_CHECKING, Any, Collection, Iterator, Optional
 
 from . import file_names
+from .column_refs import segments
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from .graph import Connection, Graph
@@ -65,6 +69,11 @@ SUBSTITUTABLE = frozenset({
 
 # Those of them that name a file or a folder: see `fill_path`.
 _PATHS = frozenset({"file_open", "file_save", "folder_open"})
+
+# The settings that hold a formula, which `conditions.evaluate` works out: see
+# `fill_formula`.
+FORMULAS = {"flograph.transform.expression": "expressions",
+            "flograph.transform.filter_rows": "query"}
 
 # Param types that can be *bound*: their whole value is one reference,
 # `${name}`, resolved and coerced to the type at dispatch. Cosmetic params
@@ -92,6 +101,9 @@ BINDING = re.compile(r"^\$\{(env:)?([A-Za-z_][A-Za-z0-9_]*)\}$")
 
 class VariableError(Exception):
     """A `${name}` that cannot be resolved. Fails the node that used it."""
+
+    #: see `engine.errors.NodeError.about`
+    about: dict[str, str] = {}
 
 
 def is_vars(node) -> bool:
@@ -364,11 +376,74 @@ def _value_of(match: re.Match, values: dict[str, Any],
     name = match.group(2)
     if match.group(1):
         if env is None or name not in env:
-            raise VariableError(f"no secret named {name!r} in the .env file")
+            error = VariableError(f"no secret named {name!r} in the .env file")
+            error.about = {"kind": "secret", "name": name}
+            raise error
         return str(env[name])
     if name not in values:
         raise VariableError(f"no variable named {name!r}")
     return str(values[name])
+
+
+def formula_pieces(text: str) -> Iterator[tuple[str, str]]:
+    """The lines of a formula in pieces, each with what it stands in: a quote,
+    a backtick, "#" for a note, or "" for the formula itself."""
+    for line in text.splitlines(keepends=True):
+        note = ""
+        for chunk, quoted in segments(line):
+            if quoted or note:
+                yield chunk, note or chunk[0]
+                continue
+            formula, note, rest = chunk.partition("#")
+            yield formula, ""
+            yield note + rest, note
+
+
+#: What ends a line, for one of the steps or for Python.
+_LINE_ENDS = "\0\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029"
+#: How a formula writes in quotes what would end them, or mean something else.
+_IN_QUOTES = str.maketrans({
+    "\\": r"\\", "'": r"\'", '"': r'\"',
+    **{end: f"\\u{ord(end):04x}" for end in _LINE_ENDS}})
+_IN_BACKTICKS = str.maketrans(dict.fromkeys(_LINE_ENDS, " "))
+#: The backslash of 'C:\${folder}', which would go with the folder's first
+#: letter.
+_BACKSLASH_BEFORE = re.compile(
+    rf"(?<!\\)((?:\\\\)*)\\(?={PATTERN.pattern})")
+
+
+def fill_formula(text: str, values: dict[str, Any],
+                 env: Optional[dict[str, str]] = None) -> str:
+    """`substitute`, for a formula.
+
+    A value in quotes is a text, whatever is in it: O'Brien, 12" and C:\\temp
+    go in as a formula writes them, so none can end the quotes it stands in.
+    In backticks it is the heading of a column. A note is left as it is.
+    Anywhere else the value is a part of the formula, like what is typed.
+    """
+    done = ""
+    for piece, stands_in in formula_pieces(text):
+        if stands_in in ("'", '"') and PATTERN.search(piece):
+            if re.search(r"(?<!\w)[rR]$", done):        # r'\d' is '\\d'
+                done = done[:-1]
+                piece = piece[0] + piece[1:-1].translate(_IN_QUOTES) + piece[-1]
+            piece = _BACKSLASH_BEFORE.sub(r"\1\\\\", piece)
+        done += piece if stands_in == "#" else PATTERN.sub(
+            lambda match: _written(match, _value_of(match, values, env),
+                                   stands_in), piece)
+    return done
+
+
+def _written(match: re.Match, value: str, stands_in: str) -> str:
+    """The value of a reference as it is written in quotes, in backticks, or
+    in neither."""
+    if stands_in == "`":
+        if "`" in value:
+            raise VariableError(
+                f"{match.group(2)!r} is {value!r}, and a formula can't name a "
+                f"column with a ` in its heading")
+        return value.translate(_IN_BACKTICKS)
+    return value.translate(_IN_QUOTES) if stands_in else value
 
 
 def fill_path(text: str, values: dict[str, Any],
@@ -446,6 +521,8 @@ def substitute_params(node, values: dict[str, Any],
             params[name] = fill_path(text, values, env, from_row,
                                      spec.type == "file_save",
                                      bool(node.spec.reads_report))
+        elif FORMULAS.get(node.type_id) == name:
+            params[name] = fill_formula(text, values, env)
         else:
             params[name] = substitute(text, values, env)
     return params

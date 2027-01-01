@@ -219,7 +219,8 @@ class WhatChanged(QObject):
         child.event.connect(self._on_event)
         child.ended.connect(lambda: self._finish(
             "It ended before it was done."))
-        child.start(path, [*(["--quick"] if quick else ()),
+        # The flow is open already: whether to open it was asked before that.
+        child.start(path, ["--allow", *(["--quick"] if quick else ()),
                            *(["--own-code"] if own_code else ())])
         self.changed.emit()
 
@@ -361,6 +362,8 @@ class WhatChanged(QObject):
                   or self._window.engine.active):
             more = ("" if report.newer or report.exit_code() == 0
                     and not kept_old(report) else
+                    " See What Changed in the menu."
+                    if self._window.app_view.on else
                     " See Tools ▸ What Changed.")
             self._window.show_status(
                 f"{in_short(report, pages_of(self._window.graph))}{more}",
@@ -393,8 +396,9 @@ class WhatChanged(QObject):
         old = not engine.active and any(
             f.id in pages and f.id in engine.cache.before and not f.waits_for
             for f in self._news.moved())
+        run = "Press Refresh" if self._window.app_view.on else "Run the flow"
         return (example(self._news, pages)
-                + " Run the flow to update your pages." * old)
+                + f" {run} to update your pages." * old)
 
     def _told(self) -> list[str]:
         told = self._window.settings.value(TOLD, []) or []

@@ -21,7 +21,7 @@ import stat
 from dataclasses import dataclass
 from pathlib import Path
 import tempfile
-from typing import NamedTuple
+from typing import Any, NamedTuple
 
 # `[[Target]]`, `[[Target#anchor]]`, `[[Target|shown label]]`, or a
 # combination. The negative lookbehind leaves the `![[embed]]` form to
@@ -131,6 +131,8 @@ class WikiFolder(NamedTuple):
     why: str = ""
     #: the label of the step that gives the folder, if one does
     giver: str = ""
+    #: where the flow stands, by which the folder is found (`Graph.place`)
+    place: Any = None
 
 
 def folder_state(directory: Path) -> str:

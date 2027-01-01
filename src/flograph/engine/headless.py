@@ -65,6 +65,7 @@ from flograph import secrets, sources
 from flograph.core import (
     GraphError, NodeRegistry, app_facts, dates, losses, serialization,
 )
+from flograph.core.container import is_project_name
 from flograph.core.controls import (
     ALL_LABEL, RANGE_PRESETS, as_moment, as_number, as_offered, colour_value,
     is_range, lines_to_values, selected_values, time_value,
@@ -80,9 +81,9 @@ from flograph.paths import user_data_dir, user_nodes_dir
 from . import data_read, date_order, report_export, runlog
 from .cache import OutputCache
 from .cache_persistence import (
-    KeepOut, _dump, load_cached_outputs, lost_for_a_file, reads_behind,
-    register_cache, resolve_entries, restore_report, saved_lost, saved_reads,
-    stale_frozen,
+    KeepOut, _dump, last_reads, load_cached_outputs, lost_for_a_file,
+    reads_behind, reads_by_name, register_cache, resolve_entries,
+    restore_report, saved_lost, saved_reads, stale_frozen,
 )
 from .introspect import control_upstream
 from .scheduler import (
@@ -414,7 +415,8 @@ def serve_saved(graph, cache: OutputCache, project: str, stored: _Stored,
     """Put the saved result of every node that is kept back into `cache`.
 
     Returns `{node id: why not}` for the ones waiting to be asked that have
-    none to give. (A frozen node without one runs once, as in the app.)
+    none to give. (A frozen node without one runs once, as in the app, unless
+    the one it had isn't what was saved.)
     `wanted` names nodes whose value will be read after the run.
 
     A result counts as long as the flow above it is as it was saved. Newer
@@ -436,6 +438,9 @@ def serve_saved(graph, cache: OutputCache, project: str, stored: _Stored,
         would only be passed over."""
         bad = {n for n in node_ids if not cache.materialize(n)}
         for node_id in bad:
+            entry = cache.get(cache.blob_source(node_id) or node_id)
+            graph.nodes[node_id].refused = bool(entry and entry.refused)
+        for node_id in bad:
             cache.forget(node_id)
         kept.difference_update(bad)
         unreadable.update(bad)
@@ -455,7 +460,9 @@ def serve_saved(graph, cache: OutputCache, project: str, stored: _Stored,
     without = {n for n in kept_back - kept if flags.manual(n)}
     changed = (set(restore_report(graph, project, stored).stale)
                if without else set())
-    return {n: ("its saved result can't be read" if n in unreadable else
+    return {n: ("its result in the file isn't the one that was saved there"
+                if graph.nodes[n].refused else
+                "its saved result can't be read" if n in unreadable else
                 "its settings, or something above it, have changed since its "
                 "result was saved" if n in changed else
                 "it has no saved result to use")
@@ -644,7 +651,8 @@ def _saved_output(graph, project: str, stored: _Stored, flags: RunFlags,
     idle = served | out
     above = graph.upstream(node_id) - idle
     missing: list[str] = []
-    reads = _without(saved_reads(project), idle)
+    look = sources.Look(graph.place)
+    reads = _without(reads_by_name(graph, saved_reads(project)), idle)
     record, complete = reads_behind(graph, reads, node_id, order)
     if node_id in idle:
         # A run would leave it as it is, whatever has changed above it.
@@ -656,16 +664,21 @@ def _saved_output(graph, project: str, stored: _Stored, flags: RunFlags,
         return None
     else:
         try:
-            state, missing = sources.compare(record)
+            state, missing = sources.compare(record, look)
         except Exception:
             return None         # could not tell
         if state == sources.CHANGED:
             changed = (f"the files behind {name!r} have changed since it"
-                       if not sources.only_the_date(record) else
+                       if not sources.only_the_date(record, look) else
                        f"some rows had failed when {name!r}"
                        if sources.in_part(record) else
                        f"the date has changed since {name!r}")
             say(f"{changed} was saved, so the flow runs again")
+            return None
+        if any(sources.hands_on_paths(graph.nodes[n])
+               and sources.moved(reads.get(n) or {}, look) for n in above):
+            say(f"{name!r} may be a path from where this flow was before, so "
+                "the flow runs again")
             return None
     outputs = load_cached_outputs(graph, project, node_id)
     if outputs is None or "value" not in outputs:
@@ -673,16 +686,21 @@ def _saved_output(graph, project: str, stored: _Stored, flags: RunFlags,
     if missing:
         say(f"{name!r} was read from a file that isn't there now, so its "
             f"saved value stands: {', '.join(missing)}")
+    record = sources.moved(record, look) or record
     made = {n: meta["timestamp"] for n, meta in stored.items()
             if meta.get("timestamp")}
-    return outputs, _read_at(record, data_read.behind_saved(
+    return outputs, _read_at(graph, record, data_read.behind_saved(
         graph, saved_reads(project), made, [node_id]))
 
 
-def _read_at(record: dict, data: data_read.DataRead) -> dict:
+def _read_at(graph, record: dict, data: data_read.DataRead) -> dict:
     """The record of a flow output, with the time of the oldest thing behind
-    it: a database is among them, and says when it was read by its result."""
-    return {**record, "when": data.first or 0.0}
+    it: a database is among them, and says when it was read by its result.
+    And with where this flow stands: the one that runs it looks for its files
+    as well (`sources`)."""
+    base = graph.place.base
+    return {**record, "when": data.first or 0.0, "was": list(graph.saved_in),
+            **({"start": base} if base != graph.place.folder else {})}
 
 
 def _without(reads: dict[str, dict], node_ids: set[str]) -> dict[str, dict]:
@@ -743,7 +761,7 @@ def _say_served(graph, tell: _Telling, cache: OutputCache, project: str,
     from, and say if a file it came from has changed since. Not one that only
     steps which don't run either would have asked."""
     moved_on = {*stale_frozen(graph), *cache.behind}
-    reads, looked = saved_reads(project), {}
+    reads, looked = saved_reads(project), sources.Look(graph.place)
     for node_id in filter(served.__contains__, graph.topo_order()):
         node, below = graph.nodes[node_id], graph.successors(node_id)
         if below and planned.isdisjoint(below) and node_id not in moved_on:
@@ -1020,6 +1038,7 @@ def _run(argv: list[str] | None, tell: _Telling) -> int:
     draws = _draws(graph, project, stored, flags)
     app = _application(draws)
     engine = ExecutionEngine(graph)
+    engine.read_before = last_reads(graph, project)
     engine.frame_membership = lambda: holds
     reasons = serve_saved(graph, engine.cache, project, stored, flags,
                           wanted=[output_node_id])
@@ -1110,7 +1129,7 @@ def _run(argv: list[str] | None, tell: _Telling) -> int:
         return 1
     reads, _complete = reads_behind(
         graph, _without(engine.cache.reads, served), output_node_id, borrowed)
-    _write_reads(_read_at(reads, data_read.behind(
+    _write_reads(_read_at(graph, reads, data_read.behind(
         graph, engine.cache, [output_node_id])), output_file, tell.say)
     _write_lost(graph, output_node_id, output_file, tell.say,
                 served & {*stale_frozen(graph), *engine.cache.behind})
@@ -1160,7 +1179,7 @@ def _cant_tell_what_is_in(frames: list, project: str) -> str:
              f", but this file doesn't say which nodes are in it."
              for frame in frames]
     # Save never writes to a workflow: it makes a project of it instead.
-    save = ("save it once" if project.endswith(".flograph") else
+    save = ("save it once" if is_project_name(project) else
             "export it over the same file (File > Export Workflow)")
     return "\n".join([*lines, f"Nothing was run. Open {project} in flograph "
                               f"and {save}, then run it again."])

@@ -6,6 +6,7 @@ import json
 import os
 import subprocess
 import sys
+import threading
 import time
 
 import pytest
@@ -13,6 +14,8 @@ from PySide6.QtCore import QSettings
 
 from flograph.core import (Frame, NodeRegistry, container, recovery,
                            serialization)
+from flograph.engine import meanwhile
+from flograph.ui import keeping
 from flograph.ui import mainwindow as mod
 from flograph.ui import recovery as ui_recovery
 from flograph.ui.commands import SetParamCommand
@@ -90,9 +93,21 @@ def _leave_behind(window, project_path, pid=GONE):
     """The file a crashed session would have left for this window's flow."""
     copy = recovery.RecoveryCopy()
     copy.path = copy.path.with_name(f"flow-{pid}-1000-abcdef01.json")
-    assert copy.write(copy.next_turn(), serialization.graph_to_dict(window.graph),
-                      str(project_path) if project_path else None)
+    path = str(project_path) if project_path else None
+    assert copy.write(copy.next_turn(),
+                      serialization.graph_to_dict(window.graph), path,
+                      window.keeping.expected(path))
     return copy.path
+
+
+def _saved_by_another(path, registry, value="theirs"):
+    """Somebody else has the project open too, and saves it."""
+    graph = serialization.load(path, registry)
+    node = next(iter(graph.nodes.values()))
+    graph.set_param(node.id, "value", value)
+    with container.BundleWriter(path) as writer:
+        writer.write_project(serialization.graph_to_dict(graph))
+        writer.commit()
 
 
 def test_a_child_that_has_ended_is_not_running():
@@ -165,6 +180,44 @@ class TestKeepingACopy:
         _saved(qtbot, window, tmp_path / "p.flograph")
         assert _copies() == []
 
+    @pytest.mark.parametrize("where", ["Save", "Save As"])
+    def test_what_is_typed_during_a_save_belongs_to_what_it_wrote(
+            self, qtbot, window, tmp_path, monkeypatch, where):
+        """That file was saved here, and by nobody else."""
+        monkeypatch.setattr(keeping, "far_away", lambda _path: True)
+        node = _constant(window)
+        path = tmp_path / "p.flograph"
+        _saved(qtbot, window, path)
+        _edit(window, node, "in the file")
+        write, go_on = meanwhile.save, threading.Event()
+
+        def held(*args, **options):
+            go_on.wait(30)
+            return write(*args, **options)
+        monkeypatch.setattr(meanwhile, "save", held)
+        if where == "Save As":
+            path = tmp_path / "q.flograph"
+            window._project_path = str(path)
+            window.keeping.now_at(str(path))
+        assert window._save()
+        _edit(window, node, "typed since")
+        assert window.recovery_keeper.keep_now()
+        go_on.set()
+        qtbot.waitUntil(lambda: window._cache_save_signals is None,
+                        timeout=20000)
+        assert not window.undo_stack.isClean()
+
+        is_now = container.stamp(path).content
+        qtbot.waitUntil(lambda: is_now in _read_when_free(
+            qtbot, window.recovery_keeper._copy.path).split("\n", 1)[0],
+            timeout=20000)
+        monkeypatch.setattr(recovery, "_still_running", lambda *_: False)
+        (item,) = recovery.leftovers()
+        assert item.belongs_to_file
+        assert item.project_path == str(path)
+        assert item.project()["graph"]["nodes"][0]["params"]["value"] \
+            == "typed since"
+
     def test_closing_removes_it(self, window):
         _edit(window, _constant(window), "let go of on purpose")
         assert window.recovery_keeper.keep_now()
@@ -216,20 +269,74 @@ class TestRestoring:
         # handed over: this window's own copy now, not the crashed one's
         assert not left.exists() and len(_copies()) == 1
 
-    def test_older_than_the_file_it_opens_as_a_copy(self, qtbot, window,
-                                                    tmp_path):
+    @pytest.mark.parametrize("what", ["saved again", "deleted",
+                                      "a copy from before 0.1.32"])
+    def test_it_opens_as_a_copy(self, qtbot, window, registry, tmp_path, what):
+        _constant(window)
+        path = tmp_path / "p.flograph"
+        _saved(qtbot, window, path)
+        if what == "a copy from before 0.1.32":
+            window.keeping.stamp = None
+        _leave_behind(window, path)
+        if what == "saved again":
+            _saved_by_another(path, registry)
+            os.utime(path, (1.0, 1.0))      # their clock says long ago
+        elif what == "deleted":
+            path.unlink()
+
+        (item,) = recovery.leftovers()
+        dialog = ui_recovery.RecoverDialog(window, [item])
+        qtbot.addWidget(dialog)
+        qtbot.waitUntil(lambda: "separate copy" in dialog._note.text(),
+                        timeout=20000)
+        assert ui_recovery.restore(window, item)
+        assert window._project_path is None
+        assert window._suggested_name == "p (recovered).flograph"
+
+    def test_the_time_of_the_file_says_nothing(self, qtbot, window, tmp_path):
+        """A sync program changes it, and two PCs have two clocks."""
         _constant(window)
         path = tmp_path / "p.flograph"
         _saved(qtbot, window, path)
         _leave_behind(window, path)
-        later = path.stat().st_mtime + 60
+        later = path.stat().st_mtime + 90000
         os.utime(path, (later, later))
-
         (item,) = recovery.leftovers()
-        assert not item.belongs_to_file
         assert ui_recovery.restore(window, item)
-        assert window._project_path is None
-        assert window._suggested_name == "p (recovered).flograph"
+        assert window._project_path == str(path)
+
+    def test_a_save_goes_by_the_file_it_came_from(
+            self, qtbot, window, registry, tmp_path, monkeypatch):
+        """And so does the next copy, should this window crash as well."""
+        _constant(window)
+        path = tmp_path / "p.flograph"
+        _saved(qtbot, window, path)
+        was = window.keeping.stamp
+        _leave_behind(window, path)
+        window._new_project()
+        (item,) = recovery.leftovers()
+        assert item.belongs_to_file
+        _saved_by_another(path, registry)   # while the question was up
+        assert ui_recovery.restore(window, item)
+        assert window.keeping.expected(str(path)) == was
+        monkeypatch.setattr(recovery, "_still_running", lambda *_: False)
+        (again,) = recovery.leftovers()
+        assert again.stamp == was and not again.belongs_to_file
+
+    def test_what_the_file_holds_is_known_again(self, qtbot, window,
+                                                tmp_path):
+        """Or a colleague's flograph that only wrote down a new setting would
+        count as somebody who has changed the flow."""
+        node = _constant(window)
+        path = tmp_path / "p.flograph"
+        _saved(qtbot, window, path)
+        left = _leave_behind(window, path)
+        assert "flow" not in json.loads(left.read_text(
+            encoding="utf-8").split("\n", 1)[0])["file"]
+        window._new_project()
+        (item,) = recovery.leftovers()
+        assert ui_recovery.restore(window, item)
+        assert node.id in window.keeping.expected(str(path)).flow["nodes"]
 
     def test_an_unreadable_one_is_kept_and_said(self, window, monkeypatch):
         _constant(window)

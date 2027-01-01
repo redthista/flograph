@@ -600,10 +600,12 @@ def excel_engine(ctx, chosen: Optional[str], name) -> str:
                 ctx.log(f"read with {engine}, not polars, which leaves out "
                         f"text that first appears far down a column")
             return engine
-    raise RuntimeError(
-        f"reading this workbook needs the "
-        f"{' or the '.join(_EXCEL.get(way, way) for way in ways)} package — "
+    needs = [_EXCEL.get(way, way) for way in ways]
+    error = RuntimeError(
+        f"reading this workbook needs the {' or the '.join(needs)} package — "
         f"install it from Tools > Manage Packages, then restart flograph")
+    error.about = {"kind": "package", "name": needs[0]}
+    raise error
 
 
 def read_excel(ctx, path, *, sheet: Any = 0, engine: Optional[str] = None,

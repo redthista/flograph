@@ -3,6 +3,7 @@ from __future__ import annotations
 import copy
 import json
 import re
+import sys
 import time
 import uuid
 from dataclasses import replace
@@ -25,7 +26,7 @@ from PySide6.QtWidgets import (
     QToolBar, QToolButton, QVBoxLayout, QWidget,
 )
 
-from flograph import sources
+from flograph import allowed, opening, places, sources
 from flograph.core.app_facts import clock
 from flograph.core import perf
 from flograph.core import (
@@ -47,9 +48,12 @@ from flograph.core import user_nodes
 from flograph.engine import date_order
 from flograph.engine import (
     CacheLoadSignals, CacheSaveRunnable, CacheSaveSignals, ExecutionEngine,
-    cache_persistence, is_exclusive,
+    cache_persistence, is_exclusive, meanwhile,
 )
-from flograph.core.container import FileInUse
+from flograph.core.container import (
+    FileInUse, LeftAlone, ProjectFile, Stamp, flow_in, flow_to_open,
+    is_project_name, is_workflow_name, stamp,
+)
 from flograph.engine.cache_persistence import save_failure_text
 from flograph.paths import user_nodes_dir
 
@@ -75,7 +79,7 @@ from .favorites import Favorites
 from .dashboard import (
     DashboardPage, PageBarHost, PageTabBar, default_tile_port,
     default_tile_size,
-    is_tile_able,
+    is_tile_able, page_export,
 )
 from . import dock_edges
 from .dock_host import DockHost
@@ -90,6 +94,7 @@ from .selection import SelectionPanel
 from .properties import flow_panel
 from .properties.params_panel import ParamsPanel
 from .properties.shape_panel import ShapePropertiesPanel
+from .recent_files import RecentFiles
 from .resource_monitor import ResourceMonitorWidget, format_seconds
 from flograph.engine.runstats import HISTORY_LIMIT
 
@@ -117,7 +122,13 @@ from . import toolbar as toolbar_style
 from . import update_check
 from . import win_frame
 from . import window_frame
-from . import schedule_watch
+from . import (
+    app_refresh, ask_first, files_read, in_time, schedule_watch, table_save)
+from .app_bar import ViewSwitch
+from .app_view import AppView
+from .found_files import FoundFiles
+from .keeping import Keeping, PageStack
+from .page_notice import PageNotice
 from .schedule_watch import ScheduleWatch
 from .what_changed import CHECKING, WhatChanged
 
@@ -141,6 +152,9 @@ class MainWindow(QMainWindow):
         dotenv.bind(self.graph, dotenv.default_path())
         self.graph.set_date_order(date_order.for_this_pc())
         self.undo_stack = QUndoStack(self)
+        # what the pages push on, so that a reader's choices can be told from
+        # changes to the flow
+        self.page_stack = PageStack(self, self.undo_stack)
         self.scene = NodeGraphScene(self.graph, self.undo_stack,
                                     registry=registry, parent=self)
         self.scene.confirm_collapsed_delete = self._confirm_collapsed_delete
@@ -236,6 +250,7 @@ class MainWindow(QMainWindow):
             lambda: self._finish_warm_watch(completed=True))
         self.engine.cache_load_failed.connect(self._on_cache_load_failed)
         self.settings = QSettings("flograph", "flograph")
+        self.recent_files = RecentFiles(self)
         # Light / dark / system chrome. app.py already themed the app from
         # this value at startup; we keep it so Settings can show and change
         # it, and re-apply on an OS scheme change while it is "system".
@@ -285,9 +300,8 @@ class MainWindow(QMainWindow):
         # Whether anything changed since the last save took its snapshot of
         # the flow: the file it writes doesn't have that.
         self._edited_since_snapshot = False
-        # Set at the start of a save: whether a legacy side-car folder was
-        # there to fold in (for the status message).
-        self._folded_sidecar = False
+        # Counts them, for whoever comes back to the flow later.
+        self.edits = 0
         # Nodes whose cached value a just-opened project is still warming for
         # its cards; while the watch is active the restore busy-bar is up.
         # The message to show once it drains.
@@ -449,6 +463,10 @@ class MainWindow(QMainWindow):
         # looked: a card says so beside what it shows of one
         self._report_freshness: set = set()
 
+        self.keeping = Keeping(self)
+        self.app_view = AppView(self)
+        # above the docks and out of their layout, which is saved
+        self._dock_host.setMenuWidget(self.app_view.bar)
         self._build_docks()
         self._build_actions()
         self._wire_engine()
@@ -557,21 +575,36 @@ class MainWindow(QMainWindow):
         is saved. `path` is the project it is an unsaved version of, whose
         results it takes where they still match, or None when Save should
         ask where to put it, suggesting `name`."""
+        self._stand_at(loaded, path)
         with busy(self):
             self._replace_graph(loaded)
         self._project_path = path
         self._suggested_name = None if path else name
         self.resource_monitor.set_disk_watch_path(path)
         self.engine.history.clear()
+        self.app_view.opened("")
         self._restore_view_state()
-        if path:
-            self._restore_cache(path, quiet=True, unsaved=True)
-            for record in cache_persistence.load_run_history(path):
-                self.engine.history.add(record)
+        self._restore_unsaved(path)
+        self.found_files.opened()
         self.undo_stack.resetClean()
+        self.page_stack.others = True
         self._update_title()
         self.show_status(" · ".join(filter(None, (
             note, self._recovered_note(loaded)))), 12000)
+
+    def _restore_unsaved(self, path: Optional[str]) -> None:
+        """The results and the runs of the project an unsaved version is of.
+        It may be gone, or on a drive that isn't there: then it has none."""
+        try:
+            file = ProjectFile(path) if path else None
+        except OSError:
+            file = None
+        self.keeping.opened(stamp(file) if file else None)
+        if file is None:
+            return
+        self._restore_cache(file, quiet=True, unsaved=True)
+        for record in cache_persistence.load_run_history(file):
+            self.engine.history.add(record)
 
     def watch_for_stalls(self) -> None:
         """Notice when the window stops answering and, once it answers
@@ -892,8 +925,16 @@ class MainWindow(QMainWindow):
         # first: setCentralWidget() deletes whatever it replaces, and the
         # canvas stack is about to be a child of the replacement
         host.takeCentralWidget()
+        self.page_notice = PageNotice(self)
+        self.found_files = FoundFiles(self)
+        center = QWidget()
+        layout = QVBoxLayout(center)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+        layout.addWidget(self.page_notice)
+        layout.addWidget(self._canvas_stack, 1)
         container, self._edge_strips = dock_edges.install(
-            self._canvas_stack, host, self._model_docks)
+            center, host, self._model_docks)
         host.setCentralWidget(container)
 
         self._apply_page_bar_position(self.page_bar_position)
@@ -984,7 +1025,7 @@ class MainWindow(QMainWindow):
         # --- file
         self.action_new = act("&New", QKeySequence.New, self._new_project)
         self.action_open = act("&Open…", QKeySequence.Open, self._open_dialog)
-        self.action_save = act("&Save", QKeySequence.Save, self._save)
+        self.action_save = act("&Save", QKeySequence.Save, self.keeping.save)
         self.action_save_as = act("Save &As…", QKeySequence("Ctrl+Shift+S"),
                                   self._save_as)
         self.action_export_workflow = act(
@@ -998,9 +1039,9 @@ class MainWindow(QMainWindow):
         section["name"] = "Edit"
         # --- edit (focus-aware so the code editor keeps its own undo/copy)
         self.action_undo = act("Undo", QKeySequence.Undo,
-                               lambda: self._smart_edit("undo", self.undo_stack.undo))
+                               lambda: self._smart_edit("undo", self.page_stack.undo))
         self.action_redo = act("Redo", QKeySequence.Redo,
-                               lambda: self._smart_edit("redo", self.undo_stack.redo))
+                               lambda: self._smart_edit("redo", self.page_stack.redo))
         self.action_cut = act("Cut", QKeySequence.Cut,
                               lambda: self._smart_edit("cut", self._cut_selection))
         self.action_copy = act("Copy", QKeySequence.Copy,
@@ -1085,6 +1126,8 @@ class MainWindow(QMainWindow):
                                      self._show_node_packs)
         self.action_requirements = act("What This Flow &Needs…", None,
                                        self._show_requirements)
+        self.action_files_read = act("Files This Flow &Reads…", None,
+                                     lambda: files_read.show(self))
         self.action_what_changed = act("What &Changed…", None,
                                        self.what_changed.show)
         self.action_ai_settings = act("AI Assistant &Settings…", None,
@@ -1101,6 +1144,8 @@ class MainWindow(QMainWindow):
             file_menu.addAction(action)
         self._recent_menu = file_menu.addMenu("Open &Recent")
         self._rebuild_recent_menu()
+        file_menu.aboutToShow.connect(self._rebuild_recent_menu)
+        self.recent_files.changed.connect(self._note_recent_menu)
         self._build_examples_menu(file_menu)
         file_menu.addAction(self.action_start_screen)
         file_menu.addSeparator()
@@ -1120,7 +1165,7 @@ class MainWindow(QMainWindow):
         edit_menu.addAction(self.action_find_node)
         edit_menu.addAction(self.action_add_frame)
         self._build_shape_menu(edit_menu)
-        align_menu = edit_menu.addMenu("Align")
+        align_menu = self._align_menu = edit_menu.addMenu("Align")
         for action in (self.action_align_left, self.action_align_top,
                        self.action_dist_h, self.action_dist_v):
             align_menu.addAction(action)
@@ -1144,6 +1189,7 @@ class MainWindow(QMainWindow):
         tools_menu.addAction(self.action_weblibs)
         tools_menu.addAction(self.action_node_packs)
         tools_menu.addAction(self.action_requirements)
+        tools_menu.addAction(self.action_files_read)
         tools_menu.addAction(self.action_what_changed)
         self._build_dates_menu(tools_menu)
         tools_menu.addAction(self.action_flo)
@@ -1200,6 +1246,7 @@ class MainWindow(QMainWindow):
         self._apply_gpu_viewport_setting()
 
         self._build_window_chrome()
+        self.app_view.sync()
 
     def _build_window_chrome(self) -> None:
         """The run actions plus (with a custom frame) our title bar. Native
@@ -1207,6 +1254,7 @@ class MainWindow(QMainWindow):
         self._run_toolbar = None
         if self._custom_frame:
             self._title_bar = window_frame.TitleBar(self, self._menu_root)
+            self.app_view.bar.move_up(self._title_bar)
             self.setMenuWidget(self._title_bar)
             self._frameless = window_frame.FramelessResizer(
                 self, self._title_bar)
@@ -1225,6 +1273,8 @@ class MainWindow(QMainWindow):
             toolbar = QToolBar("Main", self)
             toolbar_style.style_toolbar(toolbar)
             self.addToolBar(toolbar)
+            toolbar.addWidget(self.app_view.add_switch(ViewSwitch()))
+            toolbar.addSeparator()
             for action in (self.action_run, self.action_run_selected,
                            self.action_cancel):
                 toolbar.addAction(action)
@@ -1250,7 +1300,7 @@ class MainWindow(QMainWindow):
     def _show_schedule(self) -> None:
         """Run ▸ Schedule: at the open flow, or at the list where there is
         none on show."""
-        self.schedules.show(all_of_them=self.start_screen_visible)
+        self.schedules.show(all_of_them=self.front_page_visible)
 
     def schedules_enabled(self) -> bool:
         """Settings ▸ General ▸ Schedules. Off by default: each one puts a
@@ -1289,9 +1339,10 @@ class MainWindow(QMainWindow):
                 page.set_schedule_shown(on)
 
     def _recent_files_existing(self) -> list[str]:
-        """Recent workflow paths that still exist — for the title bar's
-        project switcher and the Open Recent menu."""
-        return [p for p in self._recent_files() if Path(p).exists()][:MAX_RECENT]
+        """Recent workflow paths, without those known to be gone — for the
+        start screen, the title bar's project switcher and the Open Recent
+        menu. They are looked for from now on (ui/recent_files)."""
+        return self.recent_files.listed(self._recent_files())[:MAX_RECENT]
 
     def set_custom_frame(self, enabled: bool) -> None:
         """Stored now, applied at next launch — swapping the window flags and
@@ -1609,7 +1660,7 @@ class MainWindow(QMainWindow):
         and the menu's leftover right-click (ui/menu_guard) came out here —
         the one window the guard had missed."""
         from . import menu_guard
-        if menu_guard.stray(event):
+        if menu_guard.stray(event) or self.app_view.on:
             event.accept()
             return
         super().contextMenuEvent(event)
@@ -1961,12 +2012,14 @@ class MainWindow(QMainWindow):
                 and not self._disk_note:
             return
         concurrent = len(self._run_inflight)
+        reading = self.app_view.on      # by somebody who knows of no nodes
         if concurrent > 1:
             # Elapsed for the run's oldest node, not the newest: with several
             # in flight, the one worth timing is the one that has been going
             # longest — it is the one that might be stuck.
             elapsed = time.monotonic() - min(self._run_inflight.values())
-            parts = [f"Running {concurrent} nodes"]
+            parts = [f"Running {self._node_names(list(self._run_inflight))}"
+                     if reading else f"Running {concurrent} nodes"]
         elif self._run_node_label:
             elapsed = time.monotonic() - self._run_node_started
             parts = [f"Running {self._run_node_label}"]
@@ -1977,7 +2030,8 @@ class MainWindow(QMainWindow):
             elapsed = 0.0
             parts = []
         if self._run_total:
-            parts.append(f"node {self._run_index} of {self._run_total}")
+            parts.append(f"{'' if reading else 'node '}{self._run_index} of "
+                         f"{self._run_total}")
         if self._run_fraction and concurrent <= 1:
             parts.append(f"{self._run_fraction:.0%}")
         # Only once it has been going long enough to be worth timing —
@@ -1992,13 +2046,13 @@ class MainWindow(QMainWindow):
             # flograph issue #38: a node that hangs looks exactly like a node that
             # is merely slow. Saying it has gone silent, and that Cancel
             # exists, is the difference between the two.
+            stop = "Stop ends it" if reading else "Cancel to stop it"
             if not self._run_had_output:
                 # never said anything, so the elapsed time above already is
                 # the silence — printing the same number twice reads badly
-                parts.append("no output yet — Cancel to stop it")
+                parts.append(f"no output yet — {stop}")
             else:
-                parts.append(f"quiet for {format_seconds(quiet)} — "
-                             f"Cancel to stop it")
+                parts.append(f"quiet for {format_seconds(quiet)} — {stop}")
         if self._run_pressure_note:
             # Last, so it never pushes the thing the user asked for off the
             # front of the line, but present — this used to be dropped during
@@ -2033,8 +2087,10 @@ class MainWindow(QMainWindow):
 
     def _note_sources(self, check) -> None:
         """What the look at the source files found, kept for the line that
-        ends the run: said now, "Running…" would replace it at once."""
-        self._sources_found = check
+        ends the run: said now, "Running…" would replace it at once. A second
+        look in the same run mostly has nothing to add."""
+        if self._sources_found is None or check.changed or check.missing:
+            self._sources_found = check
 
     def _sources_note(self) -> str:
         """How the reading went, for the line that ends the run. What could
@@ -2042,7 +2098,9 @@ class MainWindow(QMainWindow):
         found, self._sources_found = self._sources_found, None
         failed, self._failed_this_run = self._failed_this_run, []
         dated = found.dated if found else []
-        changed = [n for n in found.changed if n not in dated] if found else []
+        elsewhere = found.elsewhere if found else []
+        changed = [n for n in found.changed if n not in dated
+                   and n not in elsewhere] if found else []
         notes = []
         if found and found.missing:
             notes.append(self._missing_sources(found.missing))
@@ -2098,11 +2156,18 @@ class MainWindow(QMainWindow):
 
     def _on_nothing_to_run(self, why) -> None:
         """Run was pressed and nothing needed to. Silence was taken for a
-        run that had done its work (issue #144)."""
+        run that had done its work (issue #144). A Refresh of the pages says
+        it beside its own button, and of the pages alone. If only the last
+        part of a run had nothing to do, what was said before that stays."""
         self._sources_found = None
+        fresh = self.app_view.fresh
+        if self.app_view.on and fresh.running and (
+                fresh.press is None or fresh.has_run):
+            return
         if not self.graph.nodes:
             self._show_until_a_run("There is nothing to run yet", 4000)
             return
+        unasked = app_refresh.not_asked_in_words(self, why.aimed)
         left_out = (
             (why.switched_off, "node is switched off",
              "nodes are switched off"),
@@ -2112,17 +2177,24 @@ class MainWindow(QMainWindow):
              "nodes from Flo are not kept yet"),
             (why.frozen_behind, "frozen node is on an older result",
              "frozen nodes are on older results"))
-        aside = [f"{n} {one if n == 1 else many}"
-                 for n, one, many in left_out if n]
+        reading = self.app_view.on
+        aside = [f"part of the flow {words}" for n, words in zip(
+                     (n for n, *_ in left_out),
+                     ("is switched off", "runs only when asked",
+                      "is not kept yet", "is held on an older result")) if n
+                 ] if reading else [f"{n} {one if n == 1 else many}"
+                                    for n, one, many in left_out if n]
         only_those = not why.aimed and sum(
             n for n, *_ in left_out) >= len(self.graph.nodes)
         if not why.up_to_date or only_those:
             message = f"Nothing ran: {', '.join(aside)}"
-            if why.below:
+            if why.below and not reading:
                 message += f", and {why.below} more wait for that"
-        elif why.missing:
-            # nobody can say it is up to date without the file
-            message = "Nothing new to run"
+        elif why.missing or unasked:
+            # nobody can say it is up to date without the file, or before
+            # the database was asked
+            message = " · ".join(["Nothing new to run", *filter(None, [
+                unasked, ", ".join(aside) if unasked else ""])])
         else:
             what = "Everything else is" if aside else "Everything is"
             if why.aimed:
@@ -2150,10 +2222,10 @@ class MainWindow(QMainWindow):
         self._left_by_last_flow: frozenset = frozenset()
 
         def on_started() -> None:
-            self.action_cancel.setEnabled(True)
-            self.action_run.setEnabled(False)
-            self.action_run_selected.setEnabled(False)
-            self._failed_this_run = []
+            self.app_view.sync()
+            # in the app view several runs can be one: what has failed in
+            # those before this is not run again, and is still to be told
+            self._failed_this_run = self.app_view.fresh.failed
             self._run_begin()
 
         def on_node_started(node_id: str, index: int, total: int) -> None:
@@ -2177,32 +2249,44 @@ class MainWindow(QMainWindow):
             # another run may still be waiting to hear about its files, and
             # Run would call that one off instead of starting anything
             busy = engine.active
-            self.action_cancel.setEnabled(busy)
-            # not while the start screen is up: a run that ends behind it
-            # must not hand F5 back to a flow nobody can see
-            for action in (self.action_run, self.action_run_selected):
-                action.setEnabled(not busy and not self.start_screen_visible)
+            self.app_view.sync()
             self._run_end()
-            message = "Run finished" if ok else "Run finished with errors"
-            stopped = self.stopped_steps.of_run()
+            self._failed_this_run = [n for n in self._failed_this_run
+                                     if n not in self._ran_this_run]
+            message = ("Run finished" if ok and not self._failed_this_run
+                       else "Run finished with errors")
+            # readers know of no steps and have no F8: they get the names
+            reading = self.app_view.on
+            named = self._node_names(
+                self._down_the_canvas(self._failed_this_run))
+            stopped = self.stopped_steps.of_run() if not reading \
+                else f": {named} stopped" if named else ""
             message += stopped
-            lost = sum(1 for n in self._ran_this_run
-                       if n in self.graph.nodes and self.graph.nodes[n].lost)
+            lost = [n for n in self._ran_this_run
+                    if n in self.graph.nodes and self.graph.nodes[n].lost]
             if lost:
-                message += f", {in_words(lost)}"
+                message += ", " + (
+                    "something was left out in "
+                    + self._node_names(self._down_the_canvas(lost))
+                    if reading else in_words(len(lost)))
             note = self._sources_note()
             message += note
             # Only pins the graph has moved on from get a mention. A frozen
             # source node — which is most of them — never appears here, so
             # this stays a warning worth reading rather than noise.
             pins = self._refresh_stale_pins()
-            if pins:
+            if pins and reading:
+                message += (
+                    f" · {self._node_names(self._down_the_canvas(pins))} "
+                    + ("is on an older result" if len(pins) == 1
+                       else "are on older results"))
+            elif pins:
                 message += (
                     f" · {len(pins)} frozen "
                     + ("node is on an older result: " if len(pins) == 1
                        else "nodes are on older results: ")
                     + self._node_names(self._down_the_canvas(pins)))
-            if stopped and (key := self.stopped_steps.key()):
+            if stopped and not reading and (key := self.stopped_steps.key()):
                 message += f" · {key} goes through what stopped"
             if busy:
                 message += f" · {CHECKING_SOURCES}"
@@ -2215,10 +2299,7 @@ class MainWindow(QMainWindow):
         def on_checking(looking: bool) -> None:
             # Only heard when the files take a while to answer, which is a
             # network drive's doing. Stop works on it like on a run.
-            busy = looking or engine.active
-            self.action_cancel.setEnabled(busy)
-            for action in (self.action_run, self.action_run_selected):
-                action.setEnabled(not busy and not self.start_screen_visible)
+            self.app_view.sync()
             if looking:
                 self.show_status(CHECKING_SOURCES)
             elif self.status_message().endswith(CHECKING_SOURCES):
@@ -2233,6 +2314,8 @@ class MainWindow(QMainWindow):
                 return
             n = len(additions)
             self.show_status(
+                "This runs too, with what is going on already"
+                if self.app_view.on else
                 f"{n} node{'s' if n > 1 else ''} joined the running "
                 "plan", 5000)
 
@@ -2250,6 +2333,8 @@ class MainWindow(QMainWindow):
         engine.node_progress.connect(on_node_progress)
         engine.node_lines.connect(on_node_logged)
         engine.run_finished.connect(on_finished)
+        engine.run_finished.connect(
+            lambda _ok: self.params_panel.look_for_files())
         engine.node_succeeded.connect(self._refresh_managed_files)
         engine.run_finished.connect(self._persist_managed_files)
         QTimer.singleShot(0, lambda: self._refresh_managed_files(""))
@@ -2633,11 +2718,19 @@ class MainWindow(QMainWindow):
                     f"holds {MAX_LINKED_ROWS:,}. Use Show Table to look at "
                     f"it, or filter it down first.", 6000)
             return
+        if merged.get("stops"):     # the formulas would be gone for good
+            self.show_status(f"Not copied: {merged['stops']}", 9000)
+            return
+        from flograph.engine.introspect import values_kept_out_of_sight
+        gone = values_kept_out_of_sight(self.graph, self.engine.cache, node_id)
         self.undo_stack.push(SetParamCommand(
             self.graph, node_id, "data", _json.dumps(merged), merge=False))
         self.show_status(
             "Input copied into the table — the cells are yours to edit now, "
-            "though a run will refresh the input's columns again", 5000)
+            "though a run will refresh the input's columns again" + (
+                f". {gone:,} value{'s' * (gone != 1)} typed beside rows that "
+                f"aren't there now went; Undo brings them back" if gone
+                else ""), 9000 if gone else 5000)
 
     def _image_node_links_a_file(self, node_id: str) -> bool:
         """Whether this Image node points at a picture *on disk* — the case
@@ -2647,13 +2740,15 @@ class MainWindow(QMainWindow):
         node = self.graph.nodes.get(node_id)
         if node is None or node.type_id != IMAGE_TYPE:
             return False
-        source = str(node.params.get("path", "") or "").strip()
-        if not source or source[:5].lower() == "data:":
-            return False
-        try:
-            return Path(source).expanduser().is_file()
-        except (OSError, ValueError):
-            return False
+        return bool(self._image_file(node))
+
+    def _image_file(self, node) -> str:
+        """The picture on disk that an Image node's setting leads to, or ""."""
+        from .canvas.image_card import file_here
+        return file_here(
+            str(node.params.get("path", "") or "").strip(),
+            sources.as_read(self.graph.place,
+                            self.engine.cache.reads.get(node.id)))
 
     def _node_picture(self, node_id: str):
         """What Copy Image would copy for this node — ("source", str) for an
@@ -2666,7 +2761,7 @@ class MainWindow(QMainWindow):
             return None
         if node.type_id == IMAGE_TYPE:
             item = self.scene.node_items.get(node_id)
-            source = item._image_source() if item is not None else str(
+            source = item.picture() if item is not None else str(
                 node.params.get("path", "") or "")
             return ("source", source) if source.strip() else None
         if card_kind(node) == "figure":
@@ -2680,8 +2775,9 @@ class MainWindow(QMainWindow):
     def _if_out_of_date(self, node_id: str) -> str:
         """What to add when something a node made was copied or saved: it goes
         without the light that says it is out of date."""
+        from flograph.core.app_facts import behind
         node = self.graph.nodes.get(node_id)
-        if node is None or node.frozen or not node.dirty:
+        if node is None or not behind(self.graph, node):
             return ""
         return " · it is out of date: this is the last result"
 
@@ -2712,7 +2808,8 @@ class MainWindow(QMainWindow):
         if node is None:
             return
         from flograph.core.images import embed_source
-        uri = embed_source(str(node.params.get("path", "") or ""))
+        uri = embed_source(self._image_file(node)
+                           or str(node.params.get("path", "") or ""))
         if not uri.startswith("data:"):
             self.show_status("Could not read that image to embed it", 6000)
             return
@@ -2919,15 +3016,15 @@ class MainWindow(QMainWindow):
                          or folder.metadata_param() != node.params.get(METADATA_PARAM, {}))):
                 snapshots.append((node.id, folder))
         if snapshots:
-            self.undo_stack.beginMacro("Import uploaded files")
+            self.page_stack.beginMacro("Import uploaded files")
             try:
                 for node_id, folder in snapshots:
-                    self.undo_stack.push(SetParamCommand(
+                    self.page_stack.push(SetParamCommand(
                         self.graph, node_id, FILES_PARAM, folder.to_param(), merge=False))
-                    self.undo_stack.push(SetParamCommand(
+                    self.page_stack.push(SetParamCommand(
                         self.graph, node_id, METADATA_PARAM, folder.metadata_param(), merge=False))
             finally:
-                self.undo_stack.endMacro()
+                self.page_stack.endMacro()
             self.engine.request_run([node_id for node_id, _ in snapshots])
 
     def _on_control_node_succeeded(self, node_id: str) -> None:
@@ -2981,6 +3078,10 @@ class MainWindow(QMainWindow):
         self.page_bar.export_page_requested.connect(self._export_report_pdf)
         self.page_bar.page_setup_requested.connect(self._edit_page_setup)
         self.page_bar.export_html_requested.connect(self._export_report_html)
+        self.page_bar.export_tables_requested.connect(self._save_tables)
+        self.page_bar.export_menu_wanted.connect(
+            lambda menu, page_id:
+            page_export.fill_export_menu(menu, self, page_id))
         self.page_bar.current_page_changed.connect(
             self._on_current_page_changed)
         self.page_bar.model_tab_double_clicked.connect(self.toggle_all_panels)
@@ -3007,7 +3108,16 @@ class MainWindow(QMainWindow):
         if page_id is None:
             self.show_status(f"No page for the link “{target}”", 5000)
             return
-        self.page_bar.select_page(page_id)
+        self._show_page(page_id)
+
+    def _show_page(self, page_id: str) -> None:
+        """Go to the page that a button or a link leads to. One that readers
+        don't have says so: a click that does nothing looks broken."""
+        if self.app_view.may_show(page_id):
+            self.page_bar.select_page(page_id)
+        else:
+            self.show_status(f"{self.graph.pages[page_id].title} is not one "
+                             "of the pages here", 5000)
 
     def _on_page_added(self, page: Page) -> None:
         from flograph.core.page_nav import CANVAS_KIND
@@ -3019,7 +3129,7 @@ class MainWindow(QMainWindow):
         if page.kind == "report":
             self._add_report_page(page)
             return
-        widget = DashboardPage(self.graph, self.engine, self.undo_stack,
+        widget = DashboardPage(self.graph, self.engine, self.page_stack,
                                page.id, visuals_visible=self.visuals_visible,
                                format_visible=self.format_visible)
         widget.visuals_visibility_changed.connect(self._set_visuals_visible)
@@ -3052,10 +3162,11 @@ class MainWindow(QMainWindow):
 
     def _add_report_page(self, page: Page) -> None:
         from .report import ReportPage
-        widget = ReportPage(self.graph, self.engine, self.undo_stack, page.id)
+        widget = ReportPage(self.graph, self.engine, self.page_stack, page.id)
         widget.export_requested.connect(self._export_report_pdf)
         widget.page_setup_requested.connect(self._edit_page_setup)
         widget.export_html_requested.connect(self._export_report_html)
+        widget.export_tables_requested.connect(self._save_tables)
         widget.schedule_requested.connect(
             lambda page_id: self.schedules.show(page=page_id))
         widget.set_schedule_shown(self.schedules.on)
@@ -3300,6 +3411,9 @@ class MainWindow(QMainWindow):
                          setup=page.setup, custom_css=page.custom_css,
                          web=page.web)
 
+    def _save_tables(self, page_id: str) -> None:
+        page_export.save_tables(self, page_id)
+
     @perf.timed('export: report pdf')
     def _export_report_pdf(self, page_id: str) -> None:
         page = self.graph.pages.get(page_id)
@@ -3345,15 +3459,16 @@ class MainWindow(QMainWindow):
         # the model is the source of truth for the mode, so undo/redo and a
         # project load drive the widget through here rather than separately
         widget = self._dashboard_pages.get(page.id)
+        locked, fits = self.app_view.locks(page), self.app_view.fits(page)
         if widget is not None and hasattr(widget, "set_view_mode") \
-                and widget.view_mode() != page.view_mode:
-            widget.set_view_mode(page.view_mode)
+                and widget.view_mode() != locked:
+            widget.set_view_mode(locked)
             # locking a page locks its zoom, and the indicator is the one
             # place that says so
             self._refresh_zoom_indicator()
         if widget is not None and hasattr(widget, "set_fit_to_window") \
-                and widget.fit_to_window() != page.fit_to_window:
-            widget.set_fit_to_window(page.fit_to_window)
+                and widget.fit_to_window() != fits:
+            widget.set_fit_to_window(fits)
             self._refresh_zoom_indicator()   # scaling holds the zoom too
 
     def _set_page_view_mode(self, page_id: str, view_mode: bool) -> None:
@@ -3390,6 +3505,8 @@ class MainWindow(QMainWindow):
         self._refresh_page_links()
 
     def _on_current_page_changed(self, page_id) -> None:
+        if not self.app_view.may_show(page_id):
+            return
         # read before the stack moves: choosing a page is also a way off the
         # start screen, and the docks need to know where they are coming from
         was_away = self._docks_away()
@@ -3407,16 +3524,19 @@ class MainWindow(QMainWindow):
         self._place_model_docks(was_away)
         self._sync_start_screen_chrome()
         self._refresh_zoom_indicator()
-        if self._project_path and not self._restoring_pages:
+        # where whoever works on the flow left off, so not where one reads
+        if self._project_path and not self._restoring_pages \
+                and not self.app_view.on:
             self.settings.setValue(f"active_page/{self._project_path}",
                                    page_id or "")
+        self.page_notice.look_soon()
 
     def _docks_away(self) -> bool:
         """Whether the model-only docks are put away for what is showing: a
         dashboard or report page has no node selection to configure, and the
         start screen has no canvas at all, so both free up the screen. A
         canvas tab, whole or one frame, is the canvas, so it keeps them."""
-        return not self._on_canvas_tab or self.start_screen_visible
+        return not self._on_canvas_tab or self.front_page_visible
 
     # ----------------------------------------------------- canvas tabs (G12)
     #
@@ -4378,7 +4498,7 @@ class MainWindow(QMainWindow):
         """Ctrl+double-click: this node's Properties and Code in a window of
         their own, so it can sit beside another node's. One window per node —
         see NodeWindow on why the same node twice is not offered."""
-        if node_id not in self.graph.nodes:
+        if node_id not in self.graph.nodes or self.app_view.on:
             return
         window = self._node_windows.get(node_id)
         if window is None:
@@ -4424,6 +4544,8 @@ class MainWindow(QMainWindow):
         alone isn't enough for a dock the user closed: it also has to be put
         back in the set a dashboard round trip restores, or the next page
         switch would close it again."""
+        if self.app_view.on:
+            return              # there are no panels there
         dock.show()
         dock.raise_()
         if dock not in self._docks_open_on_model_page:
@@ -4487,6 +4609,7 @@ class MainWindow(QMainWindow):
             self.graph.mark_behind(node_id)     # each once: that is all of them
             self.graph.set_lost(node_id, ())    # said of the result
         self.engine.cache.clear()
+        self.page_stack.renew()
         # Reset is "discard everything", not "pretend nothing happened": the
         # cards were displaying values that just got thrown away, and every
         # one still on show is pinning it — a table's model holds its frame,
@@ -4859,7 +4982,9 @@ class MainWindow(QMainWindow):
             return
         # "the whole flow" is Run All under another name, so a manual node
         # sits it out; a button that names a frame or a list of nodes is
-        # somebody aiming, and fires them.
+        # somebody aiming, and fires them. In the app view too it runs what
+        # writes and sends: whoever put the button there meant that, and
+        # pressing it is no pick.
         asked = None
         if action == "Run whole flow":
             targets = list(self.graph.nodes)
@@ -4871,8 +4996,7 @@ class MainWindow(QMainWindow):
         if not targets:
             self.show_status(f"{node.label}: nothing to run", 5000)
             return
-        if node.params.get("clear_cache", True):
-            self.engine.refresh(targets)
+        again = list(targets) if node.params.get("clear_cache", True) else []
         if asked is None and node.params.get("downstream", False):
             # what follows comes along, but only the named nodes count as
             # aimed at: a manual node below them still waits to be asked
@@ -4880,13 +5004,20 @@ class MainWindow(QMainWindow):
             for target_id in asked:
                 targets.extend(n for n in self.graph.downstream(target_id)
                                if n not in targets)
+        if self.app_view.on:
+            self.app_view.fresh.run(app_refresh.Press(
+                node.label, targets, targets if asked is None else asked,
+                again))
+            return
+        self.engine.refresh(again)
         self.engine.run_targets(targets, asked)
 
     def _app_state(self):
         """What a report's `flograph.` facts know about this window: the
         file it has open and the engine's last run (core.app_facts)."""
         from flograph.core.app_facts import of_engine
-        return of_engine(self.engine, self._project_path or "")
+        return replace(of_engine(self.engine, self._project_path or ""),
+                       model_tab=not self.app_view.on)
 
     def _button_input_ids(self, node) -> list[str]:
         """The input controls an Apply/Reset inputs button reaches."""
@@ -4914,7 +5045,7 @@ class MainWindow(QMainWindow):
 
         ids = self._button_input_ids(node)
         changed = (cb.reset_many if reset else cb.apply_many)(
-            self.graph, self.undo_stack, ids)
+            self.graph, self.page_stack, ids)
         if not reset and not changed:
             self.show_status(f"{node.label}: no changes waiting", 4000)
         self._rerun_controls(changed)
@@ -4925,7 +5056,7 @@ class MainWindow(QMainWindow):
         the panel and what it feeds re-run straight after."""
         from .panel_wizard import open_panel_wizard
         self._flush_pending_edits()
-        if open_panel_wizard(self, self.graph, self.undo_stack,
+        if open_panel_wizard(self, self.graph, self.page_stack,
                              self.engine.cache, node_id):
             self._rerun_controls([node_id])
 
@@ -4936,7 +5067,7 @@ class MainWindow(QMainWindow):
             for target in (node_id, *self.graph.downstream(node_id)):
                 if target not in targets:
                     targets.append(target)
-        if targets:
+        if targets := self.app_view.running_only(targets):
             self.engine.request_run(targets)
 
     def _go_to_page(self, node) -> None:
@@ -4949,7 +5080,7 @@ class MainWindow(QMainWindow):
             why = "its page was deleted" if page_id else "no page chosen"
             self.show_status(f"{node.label}: {why}", 5000)
             return
-        self.page_bar.select_page(page_id)
+        self._show_page(page_id)
 
     def _on_slicer_changed(self, node_id: str) -> None:
         """A Slicer's ticks changed: re-run it and the visuals that follow.
@@ -4959,7 +5090,14 @@ class MainWindow(QMainWindow):
         node = self.graph.nodes.get(node_id)
         if node is None or card_kind(node) != "slicer":
             return
-        self.engine.request_run([node_id, *self.graph.downstream(node_id)])
+        self._run_after(node_id)
+
+    def _run_after(self, *node_ids: str) -> None:
+        """Steps were changed from a page, or their card: run them again, and
+        what follows from them."""
+        self.engine.request_run(self.app_view.running_only(dict.fromkeys(
+            each for node_id in node_ids
+            for each in (node_id, *self.graph.downstream(node_id)))))
 
     def _on_control_changed(self, node_id: str) -> None:
         """A slider moved, a date was picked, a box was typed into: re-run
@@ -4970,7 +5108,7 @@ class MainWindow(QMainWindow):
         node = self.graph.nodes.get(node_id)
         if node is None or card_kind(node) not in ("control", "form"):
             return
-        self.engine.request_run([node_id, *self.graph.downstream(node_id)])
+        self._run_after(node_id)
 
     def _on_view_changed(self, node_id: str) -> None:
         """An interactive web view wrote one of its own params — a bar was
@@ -4982,7 +5120,7 @@ class MainWindow(QMainWindow):
         node = self.graph.nodes.get(node_id)
         if node is None or card_kind(node) not in ("webview", "table_viewer"):
             return
-        self.engine.request_run([node_id, *self.graph.downstream(node_id)])
+        self._run_after(node_id)
 
     def _on_view_error(self, node_id: str, message: str) -> None:
         """A page asked for something its node does not allow — an undeclared
@@ -5003,7 +5141,7 @@ class MainWindow(QMainWindow):
         node = self.graph.nodes.get(node_id)
         if node is None or card_kind(node) != "grid":
             return
-        self.engine.request_run([node_id, *self.graph.downstream(node_id)])
+        self._run_after(node_id)
 
     def _named_node_ids(self, text: str) -> list[str]:
         wanted = {line.strip().lower() for line in text.splitlines()
@@ -6219,6 +6357,8 @@ class MainWindow(QMainWindow):
             from .table_copy import COPY_TABLE_TIP
             copy_table_action = menu.addAction("Copy Table")
             copy_table_action.setToolTip(COPY_TABLE_TIP)
+        if not many:
+            table_save.add_for_card(menu, self, self.scene.node_items[node_id])
         copy_image_action = copy_base64_action = None
         if not many and self._node_picture(node_id) is not None:
             copy_image_action = menu.addAction("Copy Image")
@@ -6644,6 +6784,9 @@ class MainWindow(QMainWindow):
         target = store.get(ident)
         if target is None:
             return
+        if self.app_view.on:
+            self.app_view.show_step(ident)
+            return
         self._onto_canvas_of(target)
         if keyboard:
             # Before the step is selected: the link or the box that has the
@@ -6780,7 +6923,7 @@ class MainWindow(QMainWindow):
         from .canvas.shape_item import KIND_LABELS
         order = ("rect", "rounded", "ellipse", "diamond", "triangle",
                  "line", "arrow", "text")
-        shape_menu = edit_menu.addMenu("Insert Shape")
+        shape_menu = self._shape_menu = edit_menu.addMenu("Insert Shape")
         for kind in order:
             action = shape_menu.addAction(KIND_LABELS[kind])
             action.triggered.connect(
@@ -7160,13 +7303,13 @@ class MainWindow(QMainWindow):
     def _copy_selection(self) -> None:
         payload = self._selection_payload()
         if payload is not None:
-            QApplication.clipboard().setText(json.dumps(payload))
+            QApplication.clipboard().setText(json.dumps(allowed.mark(payload)))
 
     def _cut_selection(self) -> None:
         payload = self._selection_payload()
         if payload is None:
             return
-        QApplication.clipboard().setText(json.dumps(payload))
+        QApplication.clipboard().setText(json.dumps(allowed.mark(payload)))
         # What was put there and nothing else: an open frame is copied with
         # its steps, and they stayed behind to run beside their copies. What
         # is folded away or behind a box goes with that, which asks.
@@ -7274,6 +7417,8 @@ class MainWindow(QMainWindow):
     def _paste(self, scene_pos: Optional[QPointF] = None) -> None:
         payload = self._clipboard_payload()
         if payload is not None:
+            if not ask_first.may_paste(self, payload):
+                return
             # given a place (the mouse, or where the palette was opened) the
             # copy's top-left corner lands there; without one it is nudged
             # clear of what it was copied from
@@ -7550,15 +7695,21 @@ class MainWindow(QMainWindow):
         them included. The index alone doesn't tell: it stays the same then,
         and after an undo followed by something else."""
         self._edited_since_snapshot = True
+        self.edits += 1
 
-    def _mark_saved(self) -> None:
+    def _mark_saved(self, written: Optional[Stamp] = None) -> None:
         """A save is done. The flow counts as saved if it is still what the
         save wrote, and as changed if not, even where an undo has brought back
-        what the file held before."""
+        what the file held before. `written` is what the file is known by."""
         if self._edited_since_snapshot:
             self.undo_stack.resetClean()
         else:
             self.undo_stack.setClean()
+        self.keeping.saved(written)
+        if self.recovery_keeper is not None:
+            self.recovery_keeper.saved()
+        ask_first.saved(self, written)
+        self.app_view.saved()
         self.schedules.follow(saved=True)
 
     def _update_title(self) -> None:
@@ -7583,6 +7734,8 @@ class MainWindow(QMainWindow):
                 return False
             if not self._may_lose_typing():
                 return False
+            if self.app_view.on:
+                return self.keeping.ask()
             if self.undo_stack.isClean():
                 return True
             answer = QMessageBox.question(
@@ -7605,31 +7758,40 @@ class MainWindow(QMainWindow):
         return list(dict.fromkeys(
             node_id for panel in panels for node_id in panel.unapplied()))
 
+    def _cards_and_tiles(self) -> list:
+        """`(step, its card or a tile of it)`, all there are."""
+        return [*self.scene.node_items.items(),
+                *((tile.tile.node_id, tile) for page in self._canvas_pages()
+                  for tile in page.scene.tile_items.values())]
+
+    def forms_not_submitted(self) -> dict:
+        """`{step: its form}` of those that somebody has filled in."""
+        from .controls import FormControl
+        return {node_id: card._control_widget
+                for node_id, card in self._cards_and_tiles()
+                if isinstance(card._control_widget, FormControl)
+                and card._control_widget.unsubmitted()}
+
     def _may_lose_typing(self) -> bool:
         """Ask about what is typed and in no file, not even after a save:
         code that isn't applied, forms that aren't submitted, and wiki pages
-        still being edited."""
-        from .controls import FormControl
+        still being edited. In the app view forms are part of the question
+        that `keeping` asks."""
         lost = []
         if steps := self._unapplied_code():
             lost.append(f"The new code for {self._node_names(steps)} isn't "
                         f"applied, and saving the flow doesn't keep it. To "
                         f"keep it, choose Cancel and press Apply below the "
                         f"code.")
-        cards = [*self.scene.node_items.items(),
-                 *((tile.tile.node_id, tile) for page in self._canvas_pages()
-                   for tile in page.scene.tile_items.values())]
-        if forms := dict.fromkeys(
-                node_id for node_id, card in cards
-                if isinstance(card._control_widget, FormControl)
-                and card._control_widget.unsubmitted()):
+        if not self.app_view.on and (forms := self.forms_not_submitted()):
             lost.append(f"The entries in {self._node_names([*forms])} aren't "
                         f"submitted, and saving the flow doesn't keep them. "
                         f"To keep them, choose Cancel and press Submit on "
                         f"the form.")
         lost += [f"The wiki page “{title}” is still being edited. To keep the "
                  f"changes, choose Cancel and press Save on the page."
-                 for _id, card in cards if card._wiki_view is not None
+                 for _id, card in self._cards_and_tiles()
+                 if card._wiki_view is not None
                  and (title := card._wiki_view.unsaved_page())]
         return not lost or QMessageBox.question(
             self, "Not saved yet", "\n\n".join([*lost, "Go on without it?"]),
@@ -7642,6 +7804,10 @@ class MainWindow(QMainWindow):
             # "Save them first?" may just have started a background cache
             # write; see it out or the side-car it was writing is lost.
             if not self._wait_for_cache_save():
+                event.ignore()
+                return
+            # a table on its way into an Excel file
+            if self.confirm_close and not table_save.may_close(self):
                 event.ignore()
                 return
             self._save_window_state()
@@ -7706,6 +7872,8 @@ class MainWindow(QMainWindow):
         dotenv.bind(graph, dotenv.default_path())
         self._replace_graph(graph)
         self._project_path = None
+        self.keeping.opened(None)
+        self.app_view.opened("")
         self.engine.history.clear()      # a new project starts unmeasured
         self.resource_monitor.set_disk_watch_path(None)
         self._update_title()
@@ -7713,14 +7881,12 @@ class MainWindow(QMainWindow):
     def _open_dialog(self) -> None:
         if self._cache_still_loading():
             return
-        if not self._confirm_discard():
-            return
         path, _ = QFileDialog.getOpenFileName(
             self, "Open project", "",
             "flograph projects (*.flograph *.flowf);;"
             "flograph workflow (*.flowf);;All files (*)")
         if path:
-            self.open_path(path, confirm=False)
+            self.open_path(path)        # which asks what there is to ask
 
     def _build_examples_menu(self, file_menu: QMenu) -> None:
         # the start screen lists the same examples; one list feeds both
@@ -7756,6 +7922,13 @@ class MainWindow(QMainWindow):
         return (self._start_screen is not None
                 and self._canvas_stack.currentWidget() is self._start_screen)
 
+    @property
+    def front_page_visible(self) -> bool:
+        """Whether something stands in front of the flow, so that nobody sees
+        it: the start screen, or the question about a file. Nothing acts on
+        the flow meanwhile."""
+        return self.start_screen_visible or ask_first.is_up(self)
+
     def show_start_screen(self) -> None:
         """Put the start screen in front of the canvas (O1).
 
@@ -7779,8 +7952,9 @@ class MainWindow(QMainWindow):
 
     def leave_start_screen(self) -> None:
         """Back to whichever page the tab bar is on — the model canvas, or
-        a dashboard page if the screen was opened from one."""
-        if not self.start_screen_visible:
+        a dashboard page if the screen was opened from one. The question about
+        a file goes the same way."""
+        if not self.front_page_visible:
             return
         widget = (self._dashboard_pages.get(self._current_page_id)
                   if self._current_page_id else None)
@@ -7792,25 +7966,28 @@ class MainWindow(QMainWindow):
     def _sync_start_screen_chrome(self) -> None:
         """The page tabs, the run buttons, Edit and the dates' order belong
         to a flow, and the start screen has none on show: off while it is up,
-        back when it goes. The keys go with them, so F5 can't run a project
-        that sits hidden behind the screen, nor Ctrl+V paste into it."""
-        showing = self.start_screen_visible
+        back when it goes. The keys go with them, see AppView.sync."""
+        showing = self.front_page_visible
+        # the app view has a bar of its own for the pages
+        reading = self.app_view.on
+        self.app_view.bar.setVisible(reading and not showing)
+        editing = not showing and not reading
         # the host, so a second row goes with the bar it belongs to
-        self.page_bar_host.setVisible(not showing)
+        self.page_bar_host.setVisible(editing)
         title_bar = getattr(self, "_title_bar", None)
         if title_bar is not None:
-            title_bar.set_run_buttons_shown(not showing)
+            title_bar.set_run_buttons_shown(editing)
+            title_bar.set_reading(reading, not showing)
+        else:
+            self._menu_root.setVisible(not reading)
+        for name in ("_zoom_indicator", "resource_monitor"):
+            widget = getattr(self, name, None)
+            if widget is not None:
+                widget.setVisible(not reading)
         toolbar = getattr(self, "_run_toolbar", None)
         if toolbar is not None:
-            toolbar.setVisible(not showing)
-        idle = not self.engine.active
-        for action in (self.action_run, self.action_run_selected):
-            action.setEnabled(idle and not showing)
-        for action in (self.action_next_stopped, self.action_reset_caches,
-                       self.action_reset_selected_caches,
-                       *(action for menu in (self._edit_menu, self._dates_menu)
-                         for action in (menu.menuAction(), *menu.actions()))):
-            action.setEnabled(not showing)
+            toolbar.setVisible(editing)
+        self.app_view.sync()
 
     def _open_example(self, path: Path) -> None:
         if self._cache_still_loading():
@@ -7823,38 +8000,74 @@ class MainWindow(QMainWindow):
         except (GraphError, OSError, KeyError) as exc:
             QMessageBox.critical(self, "Open failed", str(exc))
             return
+        loaded.place = None     # it has no file of its own yet
         with busy(self):
             self._replace_graph(loaded)
         self._project_path = None
+        self.keeping.opened(None)
+        self.app_view.opened("")
         self.engine.history.clear()      # examples open unmeasured
         self.resource_monitor.set_disk_watch_path(None)
         self._update_title()
         self.show_status(
             f"Loaded example '{path.stem}' — use Save As to keep it", 4000)
 
+    def open_path(self, path: str, confirm: bool = True, *,
+                  view: str = "") -> bool:
+        """Open the project at `path`. False if it isn't open at the end, as
+        when there is a question about the file, which goes on from here once
+        it is answered. `confirm`: ask about unsaved work first. `view` is
+        "app" or "edit" for whoever says so, see AppView.opened."""
+        if self._cache_still_loading():
+            return False
+        # The file first and unsaved work after it: saving what is open is no
+        # use to somebody who then decides against the other.
+        return ask_first.may_open(
+            self, path, lambda: self._open_allowed(path, confirm, view))
+
     @perf.timed('open project')
-    def open_path(self, path: str, confirm: bool = True) -> bool:
+    def _open_allowed(self, path: str, confirm: bool, view: str) -> bool:
+        """The rest of `open_path`: this file may be opened."""
         if self._cache_still_loading():
             return False
         if confirm and not self._confirm_discard():
             return False
         try:
             with busy(self, f"Opening {Path(path).name}…"):
-                loaded = serialization.load(path, self.registry)
+                file = opening.read(path)
+        except (GraphError, OSError, MemoryError) as exc:
+            return self._say_not_opened(path, exc)
+        # Nothing of the flow has run yet: to load it is to run the code of
+        # its own steps, if only to learn what they are.
+        return ask_first.let_in(self, file, view,
+                                lambda: self._open_file(file, view))
+
+    def _say_not_opened(self, path: str, problem: Exception) -> bool:
+        self.show_status("")
+        QMessageBox.critical(self, "Open failed",
+                             opening.why_not(path, problem))
+        return False
+
+    def _open_file(self, file: ProjectFile, view: str = "") -> bool:
+        """Show the project in `file`, which is not read again for it."""
+        path = str(file)
+        try:
+            with busy(self):
+                loaded = serialization.load(file, self.registry)
         except serialization.DamagedProject as exc:
-            return self._offer_salvage(path, exc)
-        except (GraphError, OSError, KeyError) as exc:
-            QMessageBox.critical(self, "Open failed", str(exc))
-            return False
+            return self._offer_salvage(file, exc)
+        except (GraphError, OSError, KeyError, MemoryError) as exc:
+            return self._say_not_opened(path, exc)
+        self._stand_at(loaded, path)
         with busy(self):
             self._replace_graph(loaded)
         self._project_path = path
+        self.keeping.opened(stamp(file))
         self.resource_monitor.set_disk_watch_path(path)
         self._push_recent(path)
         self._update_title()
-        saved_page = self.settings.value(f"active_page/{path}", "")
-        if saved_page and saved_page in self.graph.pages:
-            self.page_bar.select_page(saved_page)
+        # the page first: it comes out of its folded group to be shown
+        self.app_view.opened(path, view)
         self._restore_view_state()
         broken = sum(1 for n in loaded.nodes.values() if n.spec.broken)
         dropped = loaded.dropped_connections
@@ -7870,20 +8083,21 @@ class MainWindow(QMainWindow):
                     f"were left off: " + "; ".join(dropped[:2])
                     + (" …" if len(dropped) > 2 else ""))
             self.show_status(f"Opened {path} — " + " · ".join(told), 12000)
-        elif path.endswith(".flowf"):
+        elif is_workflow_name(path):
             self.show_status(
                 f"Opened workflow {path} — Save writes a .flograph project; "
                 f"Export updates this file", 6000)
         else:
             self.show_status(f"Opened {path}", 4000)
         quiet = bool(broken or dropped or recovered)
-        self._restore_cache(path, quiet=quiet)
+        self._restore_cache(file, quiet=quiet)
         self.what_changed.opened(path, quiet=quiet)
         # The statistics window opens on this project's saved runs rather
         # than whatever the previous session had in memory.
         self.engine.history.clear()
-        for record in cache_persistence.load_run_history(path):
+        for record in cache_persistence.load_run_history(file):
             self.engine.history.add(record)
+        self.page_notice.opened(path)
         self._offer_requirements()
         return True
 
@@ -7897,43 +8111,46 @@ class MainWindow(QMainWindow):
         return ("part of this flow was on a canvas without a tab, out of "
                 f"reach; it is on the tab {' and '.join(tabs)} now")
 
-    def _offer_salvage(self, path: str, problem: Exception) -> bool:
+    def _offer_salvage(self, file: ProjectFile, problem: Exception) -> bool:
         """A project file that is damaged rather than wrong — cut short by a
         copy or a sync that never finished, usually. The graph is written
         first, so it often outlives the end of the file. True if the user
-        took what was left; the damaged file itself is never written to."""
-        name = Path(path).name
-        try:
+        took what was left; the damaged file itself is never written to.
+
+        Until they have, its steps are only counted. To load them is to run
+        code of theirs."""
+        name, flow = Path(file).name, flow_in(flow_to_open(file) or b"")
+        lost = serialization.what_is_lost(file)
+        if flow is not None and lost is not None:
+            count = len(flow["nodes"])
+            answer = QMessageBox.question(
+                self, "Damaged project",
+                f"{name} is damaged, but the flow inside it can still be read "
+                f"({count} node{'' if count == 1 else 's'})."
+                f"{ask_first.lost_files(lost)}\n\n"
+                f"Open it as a new copy? Its saved results are lost, so the "
+                f"nodes will need to run again. The damaged file is left as "
+                f"it is.",
+                QMessageBox.Open | QMessageBox.Cancel, QMessageBox.Open)
+            if answer != QMessageBox.Open:
+                self.show_status("")
+                return False
             with busy(self, f"Reading what is left of {name}…"):
-                loaded = serialization.salvage(path, self.registry)
-        except OSError:
-            loaded = None
-        if loaded is None:
-            self.show_status("")
-            QMessageBox.critical(
-                self, "Open failed",
-                f"{name} is damaged, and the flow inside it couldn't be "
-                f"read.\n\n{problem}")
-            return False
-        count = len(loaded.nodes)
-        answer = QMessageBox.question(
-            self, "Damaged project",
-            f"{name} is damaged, but the flow inside it can still be read "
-            f"({count} node{'' if count == 1 else 's'}).\n\n"
-            f"Open it as a new copy? Its saved results are lost, so the "
-            f"nodes will need to run again. The damaged file is left as "
-            f"it is.",
-            QMessageBox.Open | QMessageBox.Cancel, QMessageBox.Open)
-        if answer != QMessageBox.Open:
-            self.show_status("")
-            return False
-        self.show_unsaved_graph(
-            loaded, None, f"{Path(path).stem} (recovered).flograph",
-            f"Recovered the flow from {name} — use Save As to keep it")
-        return True
+                loaded = serialization.salvage(file, self.registry)
+            if loaded is not None:
+                self.show_unsaved_graph(
+                    loaded, None, f"{Path(file).stem} (recovered).flograph",
+                    f"Recovered the flow from {name} — use Save As to keep it")
+                return True
+        self.show_status("")
+        QMessageBox.critical(
+            self, "Open failed",
+            f"{name} is damaged, and the flow inside it couldn't be "
+            f"read.\n\n{problem}")
+        return False
 
     @perf.timed('open: restore cache')
-    def _restore_cache(self, path: str, quiet: bool = False,
+    def _restore_cache(self, path: "str | ProjectFile", quiet: bool = False,
                        unsaved: bool = False) -> None:
         """Register the just-opened project's cached results without reading
         any of them.
@@ -8125,6 +8342,9 @@ class MainWindow(QMainWindow):
         if self._warm_watch_active:
             self._warm_failed.append(node_id)
         self._tick_warm_watch()
+        if self.page_stack.is_to_run(node_id):
+            self.engine.request_run(
+                self.app_view.fresh.running_only([node_id]))
 
     def _tick_warm_watch(self) -> None:
         """Drop blobs that have arrived (or failed to); finish when the
@@ -8184,6 +8404,8 @@ class MainWindow(QMainWindow):
         control, linked Table or report shows what its wired inputs' entries
         say, so those nodes' sources come along too. Everything else — bulk
         intermediates nobody is looking at — stays on disk until asked."""
+        if self.app_view.on:
+            return self.app_view.to_read(registered)
         ids: list[str] = []
         sources: set[str] = set()
         for node_id in registered:
@@ -8211,6 +8433,9 @@ class MainWindow(QMainWindow):
         # and won't let go of the hand. Clear both before the graph churns.
         self.scene.cancel_active_drags()
         self.view.cancel_pan()
+        self.app_view.leave(quietly=True)
+        self.page_stack.forget()
+        self.page_notice.clear()
         if not self.view.search_bar.isHidden():
             self.view.search_bar.cancel()   # it lists what is in this one
         # A run, or one still waiting to hear about its files, was for the
@@ -8257,6 +8482,7 @@ class MainWindow(QMainWindow):
         for shape_id in list(self.graph.shapes):
             self.graph.remove_shape(shape_id)
         self.editor_panel.forget_unapplied()
+        self.graph.place = loaded.place     # their cards look for files
         for node in loaded.nodes.values():
             self.graph.add_node(node)
         for conn in loaded.connections.values():
@@ -8285,6 +8511,9 @@ class MainWindow(QMainWindow):
         self.graph.canvases_folded = loaded.canvases_folded
         self.graph.canvas_views = dict(loaded.canvas_views)
         self.graph.ai_privacy = dict(loaded.ai_privacy)
+        for name in ("open_page", "opens_as_app", "saved_in", "starts_from",
+                     "place", "made_with", "unknown"):
+            setattr(self.graph, name, getattr(loaded, name))
         for page in loaded.pages.values():
             self.graph.add_page(page)
         self._restoring_pages = False
@@ -8299,13 +8528,33 @@ class MainWindow(QMainWindow):
             self.view.frame_content()
 
     def _save(self, *, carry_from: "Optional[str]" = None) -> bool:
+        """False if the flow isn't in its file and not on its way there, and
+        then somebody has been told. So also after an error nobody expected:
+        a window that is being closed would go, and the work with it."""
+        try:
+            return self._save_there(carry_from)
+        except Exception as exc:
+            return self._not_saved(exc)
+
+    def _not_saved(self, problem: Exception) -> bool:
+        self._save_failed = True
+        if not isinstance(problem, OSError):    # a fault of flograph's own
+            sys.excepthook(type(problem), problem, problem.__traceback__)
+        QMessageBox.critical(self, "Save failed", save_failure_text(
+            f'"{self._project_path or "untitled"}"', problem))
+        return False
+
+    def _save_there(self, carry_from: "Optional[str]") -> bool:
         self._take_in_edits()
         if self._project_path is None:
             return self._save_as()
         # A .flowf that was opened is an imported workflow, not a project
         # file — Save makes a real .flograph for it (Export updates the
         # .flowf). Anything not ending .flograph goes the same way.
-        if not self._project_path.endswith(".flograph"):
+        if not is_project_name(self._project_path):
+            return self._save_as()
+        # not after Save As, where the user has just chosen this place
+        if carry_from is None and self.keeping.cannot_stay(self._project_path):
             return self._save_as()
         if self._cache_save_signals is not None:
             self.show_status(
@@ -8333,11 +8582,13 @@ class MainWindow(QMainWindow):
             self, "Export workflow", start, "flograph workflow (*.flowf)")
         if not path:
             return False
-        if not path.endswith(".flowf"):
+        if not is_workflow_name(path):
             path += ".flowf"
         self._capture_view_state()
+        self.graph.starts_from = places.start_to_note(self.graph)
         try:
-            serialization.save(self.graph, path)
+            serialization.save(self.page_stack.flow(), path)
+            allowed.saved(path, stamp(path))
         except OSError as exc:
             QMessageBox.critical(self, "Export failed", save_failure_text(
                 f'"{path}"', exc))
@@ -8359,30 +8610,34 @@ class MainWindow(QMainWindow):
         old path on Save As."""
         self._save_failed = False
         path = self._project_path
+        self.keeping.before_save()
         self._capture_view_state()
+        self.graph.saved_in = places.folders_to_note(self.graph, path)
+        self.graph.starts_from = places.start_to_note(self.graph)
         plan = cache_persistence.plan_project_save(
-            self.graph, self.engine.cache, self.engine.history)
+            *self.keeping.to_write(), self.engine.history)
+        self.keeping.add_to(plan)
         self._edited_since_snapshot = False
-        self._folded_sidecar = cache_persistence.has_sidecar(path)
 
-        if not plan.blobs:
+        if not plan.blobs and not self.keeping.is_far(path):
             # No blobs to pickle — the archive is just project.json and a
             # short manifest. Write it here and now, so a cache-free save
             # stays instant and starts no background thread.
             try:
-                cache_persistence.write_project(
+                saved = meanwhile.save(
                     path, plan, prev_path=carry_from,
-                    compress=self.cache_compression_enabled, patience=0)
+                    compress=self.cache_compression_enabled, patience=0,
+                    **self.keeping.may_replace(path))
             except FileInUse:
                 pass    # wait for whoever is reading it on a thread, below
-            except OSError as exc:
+            except (LeftAlone, OSError) as exc:
                 self._save_failed = True
-                QMessageBox.critical(self, "Save failed", save_failure_text(
-                    f'"{path}"', exc))
-                return False
+                going_on = self.keeping.go_on(exc)
+                return self._not_saved(exc) if going_on is None else going_on
             else:
-                self._mark_saved()
-                self._announce_saved()
+                self._mark_saved(saved.stamp)
+                self._announce_saved(saved)
+                self.keeping.after_save()
                 return True
 
         signals = CacheSaveSignals(parent=self)
@@ -8399,7 +8654,8 @@ class MainWindow(QMainWindow):
         QThreadPool.globalInstance().start(
             CacheSaveRunnable(path, plan, signals,
                               compress=self.cache_compression_enabled,
-                              prev_path=carry_from))
+                              prev_path=carry_from,
+                              **self.keeping.may_replace(path)))
         return True
 
     def _set_titlebar_saving(self, saving: bool) -> None:
@@ -8427,16 +8683,23 @@ class MainWindow(QMainWindow):
             signals.finished.disconnect()
         self._save_failed = bool(error)
         if error:
-            QMessageBox.critical(self, "Save failed", error)
+            try:
+                if signals is None or (
+                        self.keeping.go_on(signals.problem) is None):
+                    QMessageBox.critical(self, "Save failed", error)
+            except Exception as exc:
+                self._not_saved(exc)
             return
-        self._mark_saved()
+        saved = signals.saved if signals is not None else None
+        self._mark_saved(saved.stamp if saved is not None else None)
         self.what_changed.adopt()
         if self.engine.checking:
             # what Run is waiting for, which the saving was written over
             self.show_status(CHECKING_SOURCES)
         elif not self.engine.active or self._unapplied_code():
             # do not talk over the run line, unless something was left out
-            self._announce_saved()
+            self._announce_saved(saved)
+        self.keeping.after_save()
 
     def _on_cache_save_kept(self, node_ids: list) -> None:
         """Results that were only in the old file, and may not go into the new
@@ -8468,10 +8731,9 @@ class MainWindow(QMainWindow):
                               else ""),
             name="unsaved_results_toast").show_in_corner()
 
-    def _announce_saved(self) -> None:
+    def _announce_saved(self, saved: "Optional[meanwhile.Saved]") -> None:
         msg = f"Saved {self._project_path}"
-        if self._folded_sidecar:
-            self._folded_sidecar = False
+        if saved is not None and saved.folded:
             msg += (f" · folded {Path(self._project_path).name}.cache "
                     f"into the project file")
         self._say_written(msg, self.schedules.says_after_save())
@@ -8539,17 +8801,28 @@ class MainWindow(QMainWindow):
             suggested = str(Path(old_path).with_suffix(".flograph"))
         else:
             suggested = self._suggested_name or "untitled.flograph"
+        if folder := self.keeping.folder_for(old_path):
+            suggested = str(Path(folder) / Path(suggested).name)
         path, _ = QFileDialog.getSaveFileName(
-            self, "Save project", suggested,
+            self, self.keeping.title_for(old_path) or "Save project",
+            self.keeping.name_for(suggested),
             "flograph projects (*.flograph)")
         if not path:
             return False
-        if path.endswith(".flowf"):
+        if is_workflow_name(path):
             path = path[:-len(".flowf")] + ".flograph"
-        elif not path.endswith(".flograph"):
+        elif not is_project_name(path):
             path += ".flograph"
         self._project_path = path
+        self.keeping.now_at(path)
+        # before it stands there: the folder it leaves is one to note
+        self.graph.saved_in = places.folders_to_note(self.graph, path)
+        place = self.graph.place
+        self._stand_at(self.graph, path, before=place.base_now if place
+                       else str(Path.cwd()))
+        self.found_files.moved()
         self.schedules.saved_as(old_path)
+        self.app_view.saved_as(old_path)
         self.resource_monitor.set_disk_watch_path(path)
         # flograph issue #110: the title bar's name only refreshed on a
         # clean-state change, so a save that started (or stayed) clean —
@@ -8557,7 +8830,16 @@ class MainWindow(QMainWindow):
         self._update_title()
         # carry the cached results across from the old file rather than
         # re-pickling them (or dropping the ones not in memory)
-        return self._save(carry_from=old_path)
+        return self._save(carry_from=old_path or path)
+
+    @staticmethod
+    def _stand_at(graph: Graph, path: "str | None",
+                  before: "str | None" = None) -> None:
+        """A flow has another file. Where its names start from takes a look at
+        the disk, and is mostly known at once."""
+        graph.place = place = places.place_of(graph, path, before=before)
+        if place is not None:
+            in_time.ask(path, getattr, place, "base")
 
     # --------------------------------------------------------------- recent
 
@@ -8573,17 +8855,29 @@ class MainWindow(QMainWindow):
             recent.remove(path)
         recent.insert(0, path)
         self.settings.setValue("recent_files", recent[:MAX_RECENT])
+        self.recent_files.is_there(path)
         self._rebuild_recent_menu()
 
     def _rebuild_recent_menu(self) -> None:
         self._recent_menu.clear()
-        recent = [p for p in self._recent_files() if Path(p).exists()]
-        self._recent_menu.setEnabled(bool(recent))
-        for path in recent:
-            action = self._recent_menu.addAction(Path(path).name)
+        for path in self._recent_files_existing():
+            action = self._recent_menu.addAction("")
+            action.setData(path)
             action.setToolTip(path)
             action.triggered.connect(
                 lambda checked=False, p=path: self.open_path(p))
+        self._note_recent_menu()
+
+    def _note_recent_menu(self) -> None:
+        """Grey what isn't there. The menu may be open meanwhile."""
+        actions = self._recent_menu.actions()
+        for action in actions:
+            found = self.recent_files.found(action.data())
+            why_not = found.why_not if found else ""
+            action.setEnabled(not why_not)
+            action.setText(Path(action.data()).name.replace("&", "&&")
+                           + (f"  ({why_not})" if why_not else ""))
+        self._recent_menu.setEnabled(any(a.isEnabled() for a in actions))
 
     # ------------------------------------------------------------- favourites
 
@@ -8594,10 +8888,11 @@ class MainWindow(QMainWindow):
         return [p for p in (value or []) if p]
 
     def _favorite_workflows_existing(self) -> list[str]:
-        """Starred workflow paths that still exist — for the title bar's
-        project switcher. A path that no longer resolves is skipped, not
-        pruned: an offline move shouldn't drop the star for good."""
-        return [p for p in self._favorite_workflows() if Path(p).exists()]
+        """Starred workflow paths, without those known to be gone — for the
+        start screen and the title bar's project switcher. A path that no
+        longer resolves is skipped, not pruned: an offline move shouldn't drop
+        the star for good."""
+        return self.recent_files.listed(self._favorite_workflows())
 
     def is_favorite_workflow(self, path: str) -> bool:
         return path in self._favorite_workflows()

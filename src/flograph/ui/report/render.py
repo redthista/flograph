@@ -48,7 +48,7 @@ from flograph.core.report import (IMAGE_TOKEN, IMAGE_TOKEN_URL,
 from flograph.engine import data_read
 from flograph.engine.data_read import DataRead
 from flograph.ui.emoji_font import with_emoji
-from flograph.ui.stopped import STOPPED, WHERE, matter, stopped_step
+from flograph.ui.stopped import STOPPED, matter, stopped_step, where
 
 from . import settle
 from .export import READ_ANCHOR, READ_PROPERTY
@@ -819,14 +819,14 @@ def _no_result(graph, node, ref: str) -> str:
     where that would bring one: the reader may have just run the flow."""
     step = stopped_step(graph, node)
     if step is None:
-        return unrun_embed(ref)
+        return unrun_embed(ref, app_facts.state_for(graph).model_tab)
     why = matter(graph, step)
-    where = f" {WHERE}" * (why == STOPPED)
+    look = f" {where(graph)}".rstrip() * (why == STOPPED)
     if step is node:
         return (f"> **⚠ “{ref}” {why}**, so there is nothing to show "
-                f"here.{where}")
+                f"here.{look}")
     return (f"> **⚠ “{ref}” has nothing to show** — it waits for "
-            f"“{escape_markdown(step.label)}”, which {why}.{where}")
+            f"“{escape_markdown(step.label)}”, which {why}.{look}")
 
 
 def by_label(graph, cache):
@@ -1111,7 +1111,8 @@ class _Resolver:
         it stands now.
 
         A node that failed keeps its last result, and so does what is below
-        it, and one waiting to be asked. That is worth showing, but it must
+        it, one whose file is gone, and one waiting to be asked. That is worth
+        showing, but it must
         not pass for today's figure, and a saved page is read far from the
         light on the node. So the page itself says it: after a number in a
         sentence, over anything bigger.
@@ -1120,12 +1121,9 @@ class _Resolver:
         the web page and the Save Report node alike. A frozen node is not
         marked: its result is the one somebody chose to keep.
         """
-        if node is None or node.frozen:
+        if node is None or not app_facts.behind(self._graph, node):
             return shown
-        failed = app_facts.failed(node)
-        if not (failed or node.dirty):
-            return shown
-        if failed:
+        if app_facts.failed(node):
             self.out_of_date.append(f"“{node.label}” failed")
         elif not app_facts.held(self._graph, node):
             self.out_of_date.append(f"“{node.label}” is out of date")

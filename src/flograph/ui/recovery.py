@@ -15,9 +15,13 @@ from PySide6.QtWidgets import (QDialog, QHBoxLayout, QLabel, QListWidget,
                                QListWidgetItem, QMessageBox, QPushButton,
                                QVBoxLayout)
 
+from flograph import allowed
 from flograph.core import recovery, serialization
 from flograph.core.graph import GraphError
 from flograph.core.recovery import Leftover
+
+from .aside import Aside
+from .busy import busy
 
 
 class RecoveryKeeper(QObject):
@@ -61,6 +65,12 @@ class RecoveryKeeper(QObject):
         elif not self._timer.isActive():
             self._timer.start(int(self._wait_s * 1000))
 
+    def saved(self) -> None:
+        """The project's file is another one now. What was typed during the
+        save is a change to that one, and the copy still names the last."""
+        self._timer.stop()
+        self._take_snapshot()
+
     def _take_snapshot(self) -> None:
         if self._stack.isClean():
             return
@@ -76,13 +86,15 @@ class RecoveryKeeper(QObject):
         graph = self._window.graph
         # as a save does, or the copy would say what the frames held then
         graph.frame_holds = self._window.scene.flagged_frame_members()
-        project = serialization.graph_to_dict(graph)
+        # without what somebody only looked at, which no save would have either
+        project = serialization.graph_to_dict(self._window.page_stack.flow())
         here = time.perf_counter() - began
         turn, path = self._copy.next_turn(), self._window._project_path
+        stamp = self._window.keeping.expected(path)
 
         def write() -> bool:
             started = time.perf_counter()
-            written = self._copy.write(turn, project, path)
+            written = self._copy.write(turn, project, path, stamp)
             there = time.perf_counter() - started
             self._wait_s = min(self.LONGEST_WAIT_S,
                                max(self.WAIT_S, 50 * here, 20 * there))
@@ -137,6 +149,10 @@ class RecoverDialog(QDialog):
         self.setWindowTitle("Restore Unsaved Work")
         self.resize(560, 260)
         self.chosen: Optional[Leftover] = None
+        # Whether they can go back into their files is asked on a thread: one
+        # may be on a drive that isn't there.
+        self._separate: frozenset[Path] = frozenset()
+        self._asking = Aside(_not_of_their_files, self._note_separate, self)
 
         intro = QLabel("flograph closed before these changes were saved. "
                        "Restoring one doesn't touch any file until you "
@@ -178,6 +194,11 @@ class RecoverDialog(QDialog):
         layout.addLayout(buttons)
         self.list.setCurrentRow(0)
         self._sync()
+        self._asking.ask(items)
+
+    def _note_separate(self, paths: frozenset[Path]) -> None:
+        self._separate = paths
+        self._sync()
 
     def _add_row(self, item: Leftover) -> None:
         nodes = f"{item.nodes} node{'' if item.nodes == 1 else 's'}"
@@ -197,10 +218,9 @@ class RecoverDialog(QDialog):
         self.restore_btn.setEnabled(item is not None)
         self.delete_btn.setEnabled(item is not None)
         self._note.setText(
-            "" if item is None or not item.project_path
-            or item.belongs_to_file else
-            "The project file has been saved, moved or deleted since, so this "
-            "opens as a separate copy.")
+            "" if item is None or item.path not in self._separate else
+            "This opens as a separate copy: the project file has been saved, "
+            "moved or deleted since, or nobody can say whether it was.")
 
     def _restore(self) -> None:
         self.chosen = self._current()
@@ -222,6 +242,11 @@ class RecoverDialog(QDialog):
         self.list.takeItem(self.list.currentRow())
         if not self.list.count():
             self.reject()
+
+
+def _not_of_their_files(items: list[Leftover]) -> frozenset[Path]:
+    return frozenset(item.path for item in items
+                     if item.project_path and not item.belongs_to_file)
 
 
 def offer(window) -> bool:
@@ -251,7 +276,10 @@ def restore(window, item: Leftover) -> bool:
     # app may itself be unsaved: the graph out of a damaged file
     if not window._confirm_discard():
         return False
-    path = item.project_path if item.belongs_to_file else None
+    with busy(window):
+        path = item.project_path if item.belongs_to_file else None
+    if path:        # its steps can import what lies beside it, as before
+        allowed.find_beside(str(Path(path).absolute().parent))
     try:
         graph = serialization.bind_loaded(
             serialization.graph_from_dict(item.project(), window.registry),
@@ -265,6 +293,10 @@ def restore(window, item: Leftover) -> bool:
         graph, path, f"{Path(item.name).stem} (recovered).flograph",
         f"Restored unsaved changes to {item.name} from {_when(item.saved_at)}"
         f" — save to keep them")
+    known = window.keeping.stamp
+    if path and (known is None or not known.is_same(item.stamp)):
+        # Of the file as it was then, not as it is by now: a save compares.
+        window.keeping.opened(item.stamp)
     keeper = window.recovery_keeper
     if keeper is not None and keeper.keep_now():
         item.delete()

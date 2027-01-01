@@ -10,6 +10,8 @@ Documentation** or **F1**.
 
 ## Pages
 
+- **[[A Flow Somebody Sent You]]** — if you were given a flow and have never
+  seen flograph: open it, bring it up to date, take a table along.
 - **[[Getting Started]]** — install, launch, open an example, build and run
   your first flow.
 - **[[The Canvas]]** — nodes, wires, ports, frames, panning, the shortcuts
@@ -26,7 +28,7 @@ Documentation** or **F1**.
 - **[[Node Cookbook]]** — complete nodes to copy, what `run` may return, and
   a checklist and error table for when one won't load.
 - **[[Dashboards and Reports]]** — turning a flow into a dashboard for
-  someone else, or a report that prints to PDF.
+  someone else, or a report that prints to PDF, and giving it to them.
 - **[[Conditional Formatting]]** — the Show Table rule language: heatmaps,
   data bars, icons, highlights, and patterns.
 - **[[Flow Variables]]** — `${name}` settings, the Variables node, and

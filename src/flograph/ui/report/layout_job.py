@@ -75,8 +75,8 @@ class LayoutJob:
     outlive — `keep_for(document)` — or that it has nothing to outlive —
     `release()`.
 
-    `lays_out`: the work makes a document. Leaving flograph waits for those
-    (see `see_layouts_out`).
+    `lays_out`: the work makes a document, or a file somebody asked for.
+    Leaving flograph waits for those (see `see_layouts_out`).
     """
 
     def __init__(self, generation: int, staged, work: Callable,

@@ -113,6 +113,8 @@ class NotNumbers(ShowsCells):
         self.marked = by_hand or words
         self.column, self.look, self.fix = column, look, fix
         self.by_hand = unmarked(by_hand)
+        #: see `engine.errors.NodeError.about`
+        self.about = {"kind": "numbers", "name": str(column)}
         #: a `ByAlphabet`, for who can show some of the answers and not others
         self.compared: Any = None
 

@@ -352,7 +352,9 @@ class TestDiskWatchWiring:
         assert window.open_path(str(path)) is True
         # full path kept (the kernel resolves its mount), label non-empty
         assert window.resource_monitor._disk_path == str(path)
-        assert window.resource_monitor._disk_drive
+        qtbot.waitUntil(lambda: window.resource_monitor._disk is not None,
+                        timeout=20000)
+        assert window.resource_monitor._disk.drive
 
     def test_a_new_project_unwatches(self, qtbot, window, registry, tmp_path):
         path = tmp_path / "proj.flograph"
@@ -363,7 +365,7 @@ class TestDiskWatchWiring:
 
         window._new_project()
         assert window.resource_monitor._disk_path is None
-        assert window.resource_monitor._disk_drive is None
+        assert window.resource_monitor._disk is None
 
 class TestSaveBeforeProjectSwitch:
     """flograph issue #92: finish saving the outgoing graph first."""

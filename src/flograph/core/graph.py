@@ -289,6 +289,9 @@ class Page:
     # says otherwise. A report ignores both.
     background: Optional[str] = None
     tile_style: TileStyle = field(default_factory=TileStyle)
+    # What the file says of this page that this flograph doesn't know, from a
+    # newer one: kept as it is, and written back.
+    unknown: dict = field(default_factory=dict)
 
 
 #: `update_tile`'s "leave it as it is", for the one argument where None is
@@ -380,6 +383,28 @@ class Graph:
         # `core.ai_disclosure.Privacy.to_dict()`. In the file on purpose: a
         # flow handed to someone keeps its rules. Empty = defaults.
         self.ai_privacy: dict = {}
+        # The page others see first, by id, "" for none chosen. May dangle,
+        # as Tile.node_id may: the page was deleted.
+        self.open_page: str = ""
+        # Whether the flow opens on its pages alone, for whoever is to read
+        # and refresh it rather than change it (ui/app_view.py).
+        self.opens_as_app: bool = False
+        # The folders the flow stood in when it was saved, newest first, where
+        # a path in it begins with one: see places.py.
+        self.saved_in: list[str] = []
+        # The folder that names without one start from, for every step alike:
+        # "" for the flow's own, None if the file doesn't say, being from
+        # before (places.Start).
+        self.starts_from: Optional[str] = ""
+        # Where it stands on this PC, a places.Place. Runtime only. None for
+        # a flow that no file holds, and paths are then taken as they are.
+        self.place: Optional[Any] = None
+        # The flograph its file was written by. Never written: a save puts in
+        # its own.
+        self.made_with: str = ""
+        # What the file says of the flow that this flograph doesn't know, from
+        # a newer one: kept as it is, and written back.
+        self.unknown: dict = {}
         # Wires the file held that no longer fit the nodes they join — a
         # builtin's port renamed since it was saved, a node id the file does
         # not contain — one line each, for whoever opened it to be told.
@@ -798,6 +823,16 @@ class Graph:
         if order != self.date_order:
             self.date_order = order
             self.events.date_order_changed.emit(order)
+
+    def set_starts_from(self, folder: Optional[str]) -> None:
+        """Have names without a folder start from this one, "" for the flow's
+        own."""
+        from ..places import by_name, place_of
+        self.starts_from = folder
+        self.place = place_of(self, self.place and self.place.flow)
+        for node_id in by_name(self):
+            self.mark_dirty(node_id)
+        self.events.starts_from_changed.emit()
 
     # ------------------------------------------------------------ secrets
 
@@ -1591,6 +1626,17 @@ class Graph:
         page.maximized_tile = tile_id or None
         self.events.page_changed.emit(page)
         return page
+
+    def set_open_page(self, page_id: str) -> None:
+        """The page others see first, "" for none in particular."""
+        if page_id != self.open_page:
+            self.open_page = page_id
+            self.events.opening_changed.emit()
+
+    def set_opens_as_app(self, on: bool) -> None:
+        if bool(on) != self.opens_as_app:
+            self.opens_as_app = bool(on)
+            self.events.opening_changed.emit()
 
     def reorder_pages(self, order: Sequence[str]) -> list[str]:
         """Rearrange pages into `order`. Page order is the tab order and is

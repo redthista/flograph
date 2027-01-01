@@ -309,15 +309,36 @@ def merged_linked_sheet(graph: Graph, cache: OutputCache,
     Every host that displays a Table node's grid goes through here, so the
     canvas card and a dashboard tile of the same node never disagree about
     what a run produced."""
+    from flograph.core.sheet import sheet_to_dict
+    sheet = _merged_sheet(graph, cache, node_id)
+    if sheet is None:
+        return None
+    # why the step stops, for the cells that show #REF! for it
+    return sheet_to_dict(sheet) | (
+        {"stops": sheet.stops} if sheet.stops else {})
+
+
+def values_kept_out_of_sight(graph: Graph, cache: OutputCache,
+                             node_id: str) -> int:
+    """How many values typed in a Table are for rows that its input doesn't
+    have now."""
+    sheet = _merged_sheet(graph, cache, node_id)
+    return sum(sheet.moved.absent.values()) if sheet and sheet.moved else 0
+
+
+def _merged_sheet(graph: Graph, cache: OutputCache, node_id: str):
+    from flograph.core import dates
     from flograph.core.sheet import (merge_linked_sheet, parse_sheet,
-                                     sheet_from_dataframe, sheet_to_dict)
+                                     sheet_from_dataframe)
     from flograph.core.sheet.engine import MAX_LINKED_ROWS
     frame = linked_table_source(graph, cache, node_id)
     node = graph.nodes.get(node_id)
     if frame is None or node is None or len(frame) > MAX_LINKED_ROWS:
         return None
-    return sheet_to_dict(merge_linked_sheet(
-        sheet_from_dataframe(frame), parse_sheet(node.params.get("data"))))
+    with dates.using(graph.date_order):
+        return merge_linked_sheet(sheet_from_dataframe(frame),
+                                  parse_sheet(node.params.get("data")),
+                                  node.params.get("known_by"))
 
 
 def orphaned_table_sheets(graph: Graph, cache: OutputCache, *,

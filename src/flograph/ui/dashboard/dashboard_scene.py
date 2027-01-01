@@ -13,6 +13,7 @@ from typing import Optional
 
 from PySide6.QtCore import QRectF, Signal
 from PySide6.QtGui import QUndoStack
+from PySide6.QtWidgets import QGraphicsItem
 
 from flograph.core import Graph, Tile
 
@@ -64,6 +65,9 @@ class DashboardScene(CanvasScene, ContentFittedSceneRect):
         # Layout locked (view mode). Read by tiles built later, so a tile
         # added to a view-mode page arrives locked rather than movable.
         self.view_mode = False
+        # Being drawn into a file, for which a tile leaves out its grip, its
+        # maximize button and the mark of being selected (see draw_into).
+        self.on_paper = False
 
         self._install_rect_fit()
 
@@ -242,6 +246,29 @@ class DashboardScene(CanvasScene, ContentFittedSceneRect):
         item = self.tile_items[tile_id]
         return tier, away, lambda: self._catch_up(tile_id), item
 
+    def catch_up_all(self) -> None:
+        """Bring every tile up to date, also those out of sight: the whole page
+        is about to be taken along."""
+        for tile_id in list(self._stale_tiles):
+            self._catch_up(tile_id)
+
+    def draw_into(self, painter, target: QRectF, source: QRectF) -> None:
+        """`render`, for a file rather than the screen."""
+        # Qt keeps what an item with a cache looked like in the last file, and
+        # an update since then does not reach that: it would put old figures
+        # into this one.
+        kept = [(item, item.cacheMode()) for item in self.items()
+                if item.cacheMode() != QGraphicsItem.NoCache]
+        self.on_paper = True
+        try:
+            for item, _ in kept:
+                item.setCacheMode(QGraphicsItem.NoCache)
+            self.render(painter, target, source)
+        finally:
+            for item, mode in kept:
+                item.setCacheMode(mode)
+            self.on_paper = False
+
     def _catch_up(self, tile_id: str) -> None:
         self._stale_tiles.discard(tile_id)
         item = self.tile_items.get(tile_id)
@@ -302,6 +329,13 @@ class DashboardScene(CanvasScene, ContentFittedSceneRect):
         for item in self.tile_items.values():
             item.refresh_freshness()
 
+    def look_again(self) -> None:
+        """What a tile says beside its result is different: that it is old, or
+        why there is none."""
+        for item in self.tile_items.values():
+            item.refresh_freshness()
+            item.refresh_reason()
+
     def _on_label_changed(self, node_id: str) -> None:
         for item in self._tiles_for(node_id):
             item.refresh_content()
@@ -321,6 +355,15 @@ class DashboardScene(CanvasScene, ContentFittedSceneRect):
             item.on_param_changed()
 
     # ------------------------------------------------------------- helpers
+
+    def tiles_rect(self) -> QRectF:
+        """The whole page: what its tiles cover. Not `itemsBoundingRect`,
+        which counts what nobody sees as well: what a chart has folded away
+        may lie far outside its tile."""
+        whole = QRectF()
+        for item in self.tile_items.values():
+            whole = whole.united(item.sceneBoundingRect())
+        return whole
 
     def queue_view_fit(self) -> None:
         """Tell a page that scales itself that its contents moved. Not wired

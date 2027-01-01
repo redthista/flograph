@@ -15,7 +15,7 @@ Along the top of the grid is a ribbon, laid out like Excel's:
 | **Insert** | **PivotTable…**; **Charts**: Recommended, Column, Line, Area, Pie, Scatter, Histogram — a chart node wired to the table (on a canvas card, a dashboard tile and the full editor) |
 | **Rows & Columns** | Insert above/below/left/right, Delete, Move up/down/left/right, select whole rows or columns, use a row as the column names, rename; **Outline** (Group, Ungroup, Collapse All, Expand All) |
 | **Data** | Filter, Sort A → Z / Z → A, Custom Sort…, Clear Filters; Conditional formatting and its rules; the Total Row; the column's **Type** ▾, its **Dropdown List**, **Text to Columns** and **Remove Duplicates**; **Validation** and **Next Problem** |
-| **Review** | **New Note**, Delete Note, Next Note; Next Problem, select the problem cells or the cells with notes |
+| **Review** | **New Note**, Delete Note, Next Note; Next Problem, select the problem cells or the cells with notes; **Excel File**, which saves the table as one |
 | **View** | Freeze ▾ (panes, top row, first column, unfreeze), fit column widths, Row Height, Fit Rows, Show Formulas, the full editor; **Hide** ▾ (rows, columns, unhide) and Unhide All |
 | **Formulas** | **AutoSum** ▾, Insert Function ▾ (grouped Maths / Logic / Text), the function reference; **Names** (Define Name, Name Manager); **Formula Auditing** (Trace Precedents, Trace Dependents, Remove Arrows, Show Formulas) |
 
@@ -43,6 +43,26 @@ Every part of the grid has its own menu, grouped under small headings:
 Right-click outside the selection and the selection moves there first, as in
 Excel; inside it, the menu acts on all of it. The labels say how many: *Delete
 3 Rows*.
+
+## On a locked page
+
+On a [[Dashboards and Reports#Dashboard pages|locked dashboard page]], and for
+everybody who has a flow [[A Flow Somebody Sent You|open as an app]], a Table
+takes figures and nothing else. In place of the ribbon there is one line of
+buttons.
+
+- **You can** type over the cells that are there, clear them, paste into them
+  from Excel or Sheets, pick from a dropdown list, undo, and **Submit** or
+  **Discard** what is waiting. You can also find, filter, copy, and save the
+  table as Excel.
+- **You can't** add, delete, move or rename rows and columns, change formats,
+  type a formula, or change a cell that holds one. Text that begins with `=` is
+  refused. A small message says why, and what you typed is still there to put
+  right.
+- **A paste goes in as a whole or not at all.** If one of its cells would land
+  on a formula, or outside the table, nothing is changed.
+
+To change more than figures, unlock the page or use the Table on the canvas.
 
 ## Selecting
 
@@ -280,6 +300,9 @@ can be changed at any time without losing anything.
 - A formatted column takes what its format looks like: type `£1,200` into a
   currency column and it stores 1200, `25%` into a percent column stores
   0.25, `(40)` stores -40.
+- A number typed or pasted the way your computer writes it, such as `45,000`,
+  is stored as 45000 in a Number or Integer column, and in an Auto column that
+  holds only numbers. Anywhere else it stays the text you typed.
 
 Halves round away from zero, as in Excel: 2.5 at no decimals reads 3.
 
@@ -481,17 +504,71 @@ is one undo step; formulas and notes adjust as for any deleted row.
 
 ### In a table with an input
 
-The rows and columns of the input come in again with every run, and what you
-typed beside a row belongs to it by its place. So the grid doesn't let you
-sort, move or delete those rows, insert a row among them, or remove duplicates
-from them. Nor can you delete, rename or split the input's columns, or put one
-of your own in front of them. A note says so. Do that in a step before the
-Table, or sort and filter in one after it. Filtering in the grid and hiding
-still work.
+The rows and columns of the input come in again with every run, in the input's
+order. So the grid doesn't let you sort, move or delete those rows, insert a
+row among them, or remove duplicates from them. Nor can you delete, rename or
+split the input's columns, or put one of your own in front of them. A note says
+so. Do that in a step before the Table, or sort and filter in one after it.
+Filtering in the grid and hiding still work.
 
 Your own columns can be moved, renamed and deleted, and one that you add beside
 the input's stays even while it is blank. Rows that you add below the input's
-are gone after the next run.
+aren't shown after the next run.
+
+#### What you type stays with its row
+
+When you first type something beside a row, flograph picks the column that
+names each row, such as the invoice number, and marks it with a small key.
+What you type stays with that invoice from then on, wherever its row goes:
+values, formulas, notes, colours, row heights and groups.
+
+**Look at the key once.** If it is in the wrong column, choose a better one
+under **Rows are known by** in Properties. You can choose two or three
+together, such as building and room. From then on only those count.
+
+- flograph takes a code or a number such as that of an invoice, else a name,
+  else the number or date in the first column. If no column does it alone, it
+  takes two or three together. An amount or a status never has the key.
+- Choose another column if a date or a running number has the key, if two rows
+  can have the same name, or if a number belongs to something else after a
+  while, such as the berth of a boat.
+- Capitals and leading zeros make no difference: ACME is Acme, and 0816 is 816.
+
+**Rows that come and go.** A new row has nothing typed beside it. What you typed
+beside a row that isn't there now is kept, and comes back with the row. The Log
+says what is kept. To let go of it, right-click the step ▸ **Import input into
+table**.
+
+**An amber triangle** comes if flograph can't be sure of a row, and says what to
+check: two rows have the same name, a row that is gone may be there under
+another one, a machine is still there but with another job, or all rows belong
+to something else, such as another warehouse. If the value beside a row is
+right, type it again, which settles that row. If not, type the right one, or
+choose a column that tells the rows apart.
+
+If nothing names the rows, there is no key. What you typed then stands in the
+order you typed it, and an amber triangle says so once the rows change.
+
+A flow from before version 0.1.32 whose rows have moved may show the triangle
+when it runs. Check the rows: with your next entry flograph marks the column it
+goes by.
+
+#### Formulas beside the rows
+
+- A total of a whole column, such as `=SUM([Net])`, stays at the top of your
+  column. So do a few of them with their labels on the left.
+- In a formula that is filled down, a `$` on the first or the last row means
+  whichever row is first or last now, as for the gap to the leader. On any
+  other row it follows that row. If that row isn't in the input now, the Table
+  stops and names it.
+- A total over all rows, such as `=SUM(C$1:C$12)`, goes on taking in all of
+  them.
+- A list to look up in, such as steps and their rates, stays where it is if it
+  has two columns and only lookups such as VLOOKUP read it. If the input may
+  have fewer rows than the list, put the list in a Table of its own and bring
+  it in with a Join.
+
+#### When the input's columns change
 
 If the input brings a column more or a column fewer, or in another order, your
 formulas go on reading the columns they read before, with letters such as `B1`
@@ -515,9 +592,7 @@ and names it. It works again once the input has the column back.
 You can try a step in front of the Table and take it out again. Once the wire
 is back, the table goes on as you left it, with everything you typed, even if
 that step took out rows or columns. If you type in the table while nothing is
-connected, it goes on from there instead. The same goes for an input that has
-fewer rows for a while: what you typed beside the others isn't shown, but it
-stays in the table and comes back with them.
+connected, it goes on from there instead.
 
 If you unplug the input, its columns stay in the table. The columns of the next
 input take their place, unless you have typed in the table since. Then a column

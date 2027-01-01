@@ -202,6 +202,9 @@ class SheetDelegate(ConditionalFormatDelegate):
                 and isinstance(editor, CellEdit)):
             cycle_reference(editor)      # F4: B2 → $B$2 → B$2 → $B2
             return True
+        if event.type() == QEvent.KeyPress and event.text().strip() \
+                and isinstance(editor, QDateEdit):
+            editor.setProperty("typed", True)
         if event.type() == QEvent.KeyPress and event.key() in (
                 Qt.Key_Return, Qt.Key_Enter):
             if isinstance(editor, CellEdit):
@@ -284,7 +287,7 @@ class SheetDelegate(ConditionalFormatDelegate):
         view = self.parent()
         editor.grid = getattr(view, "_main", view)    # a pane edits for it
         editor.row = index.row()
-        if hasattr(model, "sheet"):
+        if hasattr(model, "sheet") and not model.values_only:
             from .completion import FormulaCompleter
             FormulaCompleter(editor, lambda m=model: m.sheet.column_names(),
                              lambda m=model: sorted(m.names))
@@ -312,10 +315,14 @@ class SheetDelegate(ConditionalFormatDelegate):
 
     def setModelData(self, editor, model, index):
         if isinstance(editor, CellEdit):
-            model.setData(index, editor.text(), Qt.EditRole)
+            text, typed = editor.text(), editor.document().isModified()
+        elif isinstance(editor, QDateEdit):
+            text = editor.date().toString("yyyy-MM-dd")
+            typed = bool(editor.property("typed"))
+        else:
+            super().setModelData(editor, model, index)
             return
-        if isinstance(editor, QDateEdit):
-            model.setData(index, editor.date().toString("yyyy-MM-dd"),
-                          Qt.EditRole)
-            return
-        super().setModelData(editor, model, index)
+        # to type the same again says something (Sheet.again), and to open a
+        # cell and leave it does not
+        if typed or text != str(index.data(Qt.EditRole) or ""):
+            model.setData(index, text, Qt.EditRole)

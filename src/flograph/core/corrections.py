@@ -760,6 +760,37 @@ CORRECTIONS: tuple[Correction, ...] = (
                "A value that a control of the child flow doesn't take, such "
                "as 120 for a slider that ends at 100, was changed without a "
                "word, where the step now stops."),
+    *(Correction(f"flograph.io.{step}", "1.2", "0.1.32",
+                 "A whole number with more than 15 digits, such as an order "
+                 "number, had other last digits in the Excel file, where it "
+                 "is now text and in full, and text stays text unless the "
+                 "step is set to write formulas.")
+      for step in ("write_excel", "write_excel_sheets")),
+    *(Correction(f"flograph.io.{step}", "1.2", "0.1.32",
+                 "A moment just before midnight, such as the end of a month "
+                 "from a database, was shown as the next day in the Excel "
+                 "file, where it now keeps its day.")
+      for step in ("write_excel", "write_excel_sheets")),
+    *(Correction(f"flograph.transform.{step}", version, "0.1.32", says)
+      for step, version in (("filter_rows", "1.4"), ("expression", "1.3"))
+      for says in (
+          "A variable in quotes whose value has a quote or a backslash in it, "
+          "such as O'Brien, stopped the step or was compared as another text, "
+          "where it is now taken as it is, so a quote or a backslash that was "
+          "doubled, or a backslash that was put before a quote, has to come "
+          "out of the value again.",
+          'A value that was to end the quotes itself, such as North", "South, '
+          "is one text now, so use a list for that.")),
+    Correction("flograph.io.table", "1.9", "0.1.32",
+               "What was typed beside a row of the input stood beside another "
+               "one after the input got new rows, lost some or had another "
+               "order, where it now goes with its row."),
+    Correction("flograph.io.table", "1.9", "0.1.32",
+               "After the input got more rows, a formula over all of them, "
+               "such as a total for shares, or one filled down that reads the "
+               "last one, went on reading those there were when it was typed, "
+               "and one typed in the last row alone was copied into the new "
+               "ones."),
     Correction("flograph.viz.show_plotly", "2.8", "0.1.32",
                "When a Plotly Style, layout or chart rule changed an axis "
                "to or from a log scale, Min and Max still used the old scale."),

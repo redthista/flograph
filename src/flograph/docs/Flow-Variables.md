@@ -43,9 +43,12 @@ price > ${threshold}            a Filter's query
 ${data_dir}/${region}.csv       a Read CSV path, two variables at once
 ```
 
-The value is written in as text, so quote a string where the box expects
-one: `region == "${region}"`. A list (from a control that picks several)
-is written as a list: `region in ${regions}`.
+In a formula, put quotes round a variable that stands for a text:
+`region == "${region}"`. The value is taken as it is, so it can have quotes or a
+backslash in it, such as *O'Brien*. Without quotes the value is a part of the
+formula, as if you had typed it. A list (from a control that picks several) is
+written as a list and needs no quotes: `region in ${regions}`. To type one
+yourself, give the variable the value `["North", "South"]`.
 
 In a setting for a file or a folder, anything in the value that a name can't
 hold becomes a dash: on Windows, `out/${customer}.csv` with *Beta: West* is

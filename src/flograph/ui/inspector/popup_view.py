@@ -77,6 +77,12 @@ class PopupView(QDialog):
             f"{node.label if node else '?'} — {self._port_name}"
             + ("  [STALE]" if stale else ""))
 
+    def whose_table(self) -> tuple:
+        """What the table in here is called in a file, whose it is, and the
+        page it is on."""
+        node = self._graph.nodes.get(self._node_id)
+        return node.label if node else self._port_name, node, ""
+
     def _on_node_ran(self, node_id: str, *_args) -> None:
         if node_id == self._node_id:
             self._refresh()

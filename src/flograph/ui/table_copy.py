@@ -411,6 +411,20 @@ def holds_cells(data: Optional[QMimeData]) -> bool:
         "\t" in data.text() or "<table" in data.html().lower())
 
 
+def resting(stopped: Callable[[], bool]) -> Callable[[], bool]:
+    """`stopped`, for a thread that asks it over and over: it rests a moment
+    then, when it has worked long enough."""
+    rested = 0.0
+
+    def asked() -> bool:
+        nonlocal rested
+        if time.perf_counter() - rested > WORK_S:
+            time.sleep(REST_S)
+            rested = time.perf_counter()
+        return stopped()
+    return asked
+
+
 class CopyJob:
     """A copy too big to wait for, made on a thread of its own.
 
@@ -427,7 +441,6 @@ class CopyJob:
         self.window = main_window(view) or view
         self.note = f"Copying {len(cells):,} cells…"
         self.overtaken = False
-        self._rested = 0.0
         CopyJob.latest = self
 
         # Only the latest: a later big copy has its own note and its own last
@@ -446,13 +459,7 @@ class CopyJob:
         return self.overtaken or CopyJob.latest is not self
 
     def _work(self, cells: Cells):
-        return build(cells, self._is_over_after_a_rest)
-
-    def _is_over_after_a_rest(self) -> bool:
-        if time.perf_counter() - self._rested > WORK_S:
-            time.sleep(REST_S)
-            self._rested = time.perf_counter()
-        return self.is_over()
+        return build(cells, resting(self.is_over))
 
     def _done(self, job) -> None:
         made, error = job.result, job.error

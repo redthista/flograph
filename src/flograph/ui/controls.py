@@ -393,6 +393,7 @@ class ControlWidget(QWidget):
         # what Reset puts back; the host sets it from the node's spec. A
         # widget with no node behind it (a test) never offers a reset.
         self.value_default = _NO_DEFAULT
+        self.graph_of = lambda: None    # as connect_control has it
         self.setObjectName("control_root")
         self._accent = QColor(CHECK_ON)
         _theme.set_qss(self, _stylesheet(self._accent))
@@ -462,6 +463,10 @@ class ControlWidget(QWidget):
     def _read(self):
         """The editor's current value, as it should be stored."""
         raise NotImplementedError
+
+    def set_on_locked_page(self, locked: bool) -> None:
+        """Whether it stands on a page that is for reading. Nothing to see of
+        it, but for a control that offers to be changed itself."""
 
     def _in_boxes(self) -> list[str]:
         """What the boxes say that somebody types in."""
@@ -1864,7 +1869,8 @@ class FileControl(ControlWidget):
         from .file_start import remember, start_path
 
         folder = self._params.get("mode") == "folder"
-        start = start_path(self._path, folder=folder)
+        start = start_path(self._path, folder=folder,
+                           place=getattr(self.graph_of(), "place", None))
         if folder:
             path = QFileDialog.getExistingDirectory(
                 self.window(), "Choose a folder", start)
@@ -2030,6 +2036,13 @@ class ListControl(ControlWidget):
         self._list.setFocus()
 
 
+_NO_FIELDS = ("No fields yet. Wire a table into data, run it, then set the "
+              "panel up — or write one field per line in Properties ▸ Fields.")
+_NO_FORM = "Set up fields in Properties or connect a fields source."
+#: the same for whoever only uses the page
+_NONE_YET = "No fields yet."
+
+
 class PanelControl(ControlWidget):
     """An Input Panel: one card of fields, each drawn by the widget its
     shape's own control uses — build_control("slider") for a slider field —
@@ -2059,9 +2072,7 @@ class PanelControl(ControlWidget):
         hint = QVBoxLayout(self._hint)
         hint.setContentsMargins(0, 6, 0, 0)
         hint.setSpacing(6)
-        words = QLabel("No fields yet. Wire a table into data, run it, then "
-                       "set the panel up — or write one field per line in "
-                       "Properties ▸ Fields.")
+        words = self._hint_words = QLabel(_NO_FIELDS)
         words.setObjectName("bound")
         words.setWordWrap(True)
         self._setup = QPushButton("Set Up Fields…")
@@ -2113,6 +2124,10 @@ class PanelControl(ControlWidget):
         self._subs: dict[str, ControlWidget] = {}
         self._stored: dict = {}
         self._shape_key: tuple = ()
+
+    def set_on_locked_page(self, locked: bool) -> None:
+        self._setup.setVisible(not locked)
+        self._hint_words.setText(_NONE_YET if locked else _NO_FIELDS)
 
     def _apply(self, params: dict) -> None:
         from flograph.core.input_panel import (parse_fields, parse_values,
@@ -2254,6 +2269,9 @@ class FormControl(ControlWidget):
 
     load_requested = Signal()
 
+    def set_on_locked_page(self, locked: bool) -> None:
+        self._empty_hint.setText(_NONE_YET if locked else _NO_FORM)
+
     def _build(self) -> None:
         from PySide6.QtWidgets import QFrame
 
@@ -2264,8 +2282,7 @@ class FormControl(ControlWidget):
         self._problem.hide()
         self._layout.addWidget(self._problem)
 
-        self._empty_hint = QLabel("Set up fields in Properties or connect a "
-                                  "fields source.")
+        self._empty_hint = QLabel(_NO_FORM)
         self._empty_hint.setObjectName("bound")
         self._empty_hint.setWordWrap(True)
         self._layout.addWidget(self._empty_hint)
@@ -2642,6 +2659,7 @@ def connect_control(widget: ControlWidget, graph_of, stack_of, node_id_of,
         if op(graph, stack, node_id, *args):
             changed(node_id)
 
+    widget.graph_of = graph_of
     widget.value_committed.connect(lambda value: run(cb.commit_value, value))
     # Apply re-runs from here whether or not a change was waiting: pressing
     # a node's own Apply is asking it to run, and request_run on a clean

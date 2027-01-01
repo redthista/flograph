@@ -6,9 +6,10 @@ small file under ``<user dir>/recovery/``. Saving, undoing back to the saved
 state, or closing the window removes it, so a file still there when flograph
 starts belongs to a session that ended without any of those.
 
-It holds the graph and nothing else. Results are left to the project file:
-restoring reads whichever of them still match the recovered graph, the way
-opening does. The undo history is not kept.
+It holds the graph, and in its first line what the project's file was when it
+was opened (`container.Stamp`). Results are left to that file: restoring reads
+whichever of them still match the recovered graph, the way opening does. The
+undo history is not kept.
 
 Never the project file: a recovery copy is only ever offered, and nothing
 here writes to anything the user saved.
@@ -26,6 +27,7 @@ import threading
 import time
 import uuid
 from dataclasses import dataclass
+from functools import cached_property
 from pathlib import Path
 from typing import Any, Optional
 
@@ -92,16 +94,21 @@ class RecoveryCopy:
             return self._turn
 
     def write(self, turn: int, project: dict[str, Any],
-              project_path: Optional[str]) -> bool:
+              project_path: Optional[str],
+              stamp: Optional[container.Stamp] = None) -> bool:
         """Put this snapshot in the file. False if it was overtaken.
 
         The first line describes it, so the list shown at the next start
-        need not read a whole flow to name it. ``json.dump`` to a file, not
+        need not read a whole flow to name it. `stamp` is the state the file
+        at `project_path` was opened in. ``json.dump`` to a file, not
         ``dumps``: that one encodes in a single call that lets no other
         thread run, and a flow with files kept inside it would hold the
         window still for as long as it took."""
         about = {"flograph_recovery": FORMAT, "project_path": project_path,
                  "saved_at": time.time(),
+                 "file": None if stamp is None else {
+                     name: value for name, value in vars(stamp).items()
+                     if name != "flow"},     # there is one below
                  "nodes": len(project.get("graph", {}).get("nodes", []))}
         self.path.parent.mkdir(parents=True, exist_ok=True)
         tmp = self.path.with_name(self.path.name + ".tmp")
@@ -138,21 +145,26 @@ class Leftover:
     project_path: Optional[str]
     saved_at: float
     nodes: int
+    #: what the project's file was when the lost changes were begun, None in
+    #: a copy from before 0.1.32
+    stamp: Optional[container.Stamp] = None
 
     @property
     def name(self) -> str:
         return (Path(self.project_path).name if self.project_path
                 else "Untitled flow")
 
-    @property
+    @cached_property
     def belongs_to_file(self) -> bool:
         """Whether this is still that file plus some unsaved changes. Not
         once the file has gone, or been saved again since: then Save must
-        not put these older changes over it."""
-        if not self.project_path:
+        not put these older changes over it. By what is in the file, since
+        the clocks of two PCs don't agree. Reads it, so the window asks this
+        on a thread first."""
+        if not self.project_path or self.stamp is None:
             return False
         try:
-            return os.stat(self.project_path).st_mtime <= self.saved_at
+            return container.stamp(self.project_path).is_same(self.stamp)
         except OSError:
             return False
 
@@ -170,6 +182,13 @@ class Leftover:
             self.path.unlink(missing_ok=True)
         except OSError:
             pass
+
+
+def _stamp_of(told: Any) -> Optional[container.Stamp]:
+    try:
+        return container.Stamp(**told) if told else None
+    except TypeError:
+        return None         # another flograph's: it opens as a separate copy
 
 
 def leftovers(folder: Optional[Path] = None) -> list[Leftover]:
@@ -198,7 +217,8 @@ def leftovers(folder: Optional[Path] = None) -> list[Leftover]:
                 continue
             found.append(Leftover(path, about.get("project_path") or None,
                                   float(about["saved_at"]),
-                                  int(about.get("nodes", 0))))
+                                  int(about.get("nodes", 0)),
+                                  _stamp_of(about.get("file"))))
         except (OSError, ValueError, KeyError, TypeError):
             continue
     return sorted(found, key=lambda item: item.saved_at, reverse=True)

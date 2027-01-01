@@ -271,8 +271,8 @@ SAID = "The rows follow the table's input"
 
 
 class TestTheInputsRows:
-    """What was typed beside the input's rows is joined to them by place
-    with every run: moved here, it would end up beside other rows."""
+    """They come in the input's order with every run, and what was typed
+    beside them with them, so they can't be moved here."""
 
     @pytest.fixture
     def rows(self, qtbot, env):

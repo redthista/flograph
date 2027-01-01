@@ -35,11 +35,15 @@ from typing import Callable, Optional
 from PySide6.QtCore import QPointF, QRectF, QSize, Qt
 from PySide6.QtGui import QColor, QImage, QPainter, QPainterPath, QPen, QPixmap
 
+from flograph import places
 from flograph.core.pdfsource import resolve_source
 from flograph.pdfdoc import MAX_RENDER_PIXELS, PdfDocument, PdfError, budgeted
 
 from .. import theme
-from .image_card import DEFAULT_FIT, FIT_MODES, SCALE_MAX, SCALE_MIN, target_size
+from .image_card import (
+    DEFAULT_FIT, FIT_MODES, NO_ANSWER, SCALE_MAX, SCALE_MIN, look_up,
+    target_size,
+)
 
 # What a card shows before anything has been picked.
 EMPTY_HINT = ("Drop a PDF here, or pick a file in the properties panel.")
@@ -194,6 +198,10 @@ def stepped_page(card, step: int) -> int:
     return min(card.page_count(), max(1, card.shown_page() + step))
 
 
+def _header(source: str) -> tuple:
+    return resolve_source(source, need_bytes=False)
+
+
 class CardPdf:
     """The page behind one PDF card: opens, renders, paints.
 
@@ -206,6 +214,7 @@ class CardPdf:
     def __init__(self, on_frame: Callable[[], None]) -> None:
         self._on_frame = on_frame
         self._source = ""
+        self._place: Optional[places.Place] = None
         self._password = ""
         self._key = ""
         self._fit = DEFAULT_FIT
@@ -221,8 +230,10 @@ class CardPdf:
 
     def set_source(self, source: str, fit: str = DEFAULT_FIT,
                    scale: float = 1.0, page: int = 1,
-                   password: str = "") -> None:
-        """Point the card at a path, a `data:` URI or a base64 blob.
+                   password: str = "",
+                   place: Optional[places.Place] = None) -> None:
+        """Point the card at a path, a `data:` URI or a base64 blob. `place`
+        is where the flow stands, as the step finds the file by it.
 
         Cheap and idempotent: an unchanged source does nothing at all, and
         re-rendering is deferred to the next paint. Opening happens here
@@ -233,13 +244,14 @@ class CardPdf:
         password = str(password or "")
         scale = min(SCALE_MAX, max(SCALE_MIN, scale))
         page = max(1, int(page or 1)) - 1
-        if (source == self._source and password == self._password
-                and fit == self._fit and scale == self._scale
+        same = (source, place, password) == (self._source, self._place,
+                                             self._password)
+        if (same and fit == self._fit and scale == self._scale
                 and page == self._page):
             return
-        if source != self._source or password != self._password:
+        if not same:
             self._release()
-            self._source = source
+            self._source, self._place = source, place
             self._password = password
             self._open()
         self._fit = fit if fit in FIT_MODES else DEFAULT_FIT
@@ -253,10 +265,29 @@ class CardPdf:
         self._key = ""
         if not self._source:
             return
+        self.error = NO_ANSWER
+        for found in look_up(_header, self._source, self._place,
+                             self._take_late):
+            self._take(found)
+
+    def _take_late(self, found: tuple) -> None:
+        if self.error == NO_ANSWER and self._take(found):
+            self._rendered_key = ()
+            self._on_frame()
+
+    def _take(self, found: tuple) -> bool:
+        source, place, resolved, why = found
+        if (source, place) != (self._source, self._place):
+            return False        # it shows another by now
+        self.error = why
+        if resolved is not None:
+            self._show(*resolved)
+        return True
+
+    def _show(self, data: bytes, path: Optional[str]) -> None:
         try:
-            data, path = resolve_source(self._source, need_bytes=False)
             self._doc = PdfDocument.open(data, path, self._password)
-        except (ValueError, FileNotFoundError, OSError, PdfError) as exc:
+        except (ValueError, OSError, PdfError) as exc:
             self.error = str(exc)
             return
         self._key = (f"file:{path}" if path

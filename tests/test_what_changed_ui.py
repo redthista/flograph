@@ -865,7 +865,7 @@ def test_own_code_runs_when_it_is_asked_for(window, monkeypatch):
     button(dialog, "changed_own_code_button").click()
     # and the next check runs it as well
     button(feed(window, mine, own_code=True), "changed_check_button").click()
-    assert asked == [["--own-code"], ["--own-code"]]
+    assert asked == [["--allow", "--own-code"]] * 2
 
 
 @pytest.mark.parametrize("quick, some, says", [

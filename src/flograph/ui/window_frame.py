@@ -36,6 +36,7 @@ from PySide6.QtWidgets import (
 
 from . import theme
 from . import toolbar as toolbar_style
+from .recent_files import Found
 from .resource_monitor import format_bytes
 
 BAR_HEIGHT = 34
@@ -531,7 +532,9 @@ def _recent_qss() -> str:
     return """
 QWidget#recent_row { background: transparent; }
 QWidget#recent_row:hover { background: #34363f; }
+QWidget#recent_row[off="true"]:hover { background: transparent; }
 QLabel#recent_name { color: #f3f4f6; }
+QLabel#recent_name[off="true"] { color: #8b8f99; }
 QLabel#recent_path { color: #8b8f99; }
 QLabel#recent_path[light="red"] { color: #ef4444; }
 QToolButton#star_btn { background: transparent; border: none;
@@ -586,12 +589,12 @@ class _RecentRow(QWidget):
     """One workflow in the project switcher: its initials tile, its name, and
     the folder it lives in — the shape PyCharm's recent-projects list uses.
     When ``on_toggle_fav`` is given it also carries a star that adds or
-    removes the workflow from the Favourites section, and ``detail`` is a
-    quiet note at the end of the name's line — the start screen's "edited
-    3 days ago" — which leaves the folder the row's whole width."""
+    removes the workflow from the Favourites section. At the end of the name's
+    line is room for a quiet note — the start screen's "edited 3 days ago" —
+    which leaves the folder the row's whole width."""
 
     def __init__(self, path: str, on_open, *, is_fav: bool = False,
-                 on_toggle_fav=None, detail: str = "", parent=None) -> None:
+                 on_toggle_fav=None, parent=None) -> None:
         super().__init__(parent)
         self.setObjectName("recent_row")
         self.setAttribute(Qt.WA_StyledBackground, True)
@@ -601,18 +604,19 @@ class _RecentRow(QWidget):
         self._on_open = on_open
         self._on_toggle_fav = on_toggle_fav
         self._fav = bool(is_fav)
+        self._off = False       # its file isn't there, see show_file
 
         row = QHBoxLayout(self)
         row.setContentsMargins(10, 5, 8, 5)
         row.setSpacing(9)
 
-        tile = QLabel()
+        tile = self._tile = QLabel()
         tile.setPixmap(initials_pixmap(project_display_name(path), 30))
         row.addWidget(tile, 0, Qt.AlignVCenter)
 
         text = QVBoxLayout()
         text.setSpacing(0)
-        name = QLabel(project_display_name(path))
+        name = self._name = QLabel(project_display_name(path))
         name.setObjectName("recent_name")
         folder = str(Path(path).parent)
         home = str(Path.home())
@@ -622,21 +626,18 @@ class _RecentRow(QWidget):
         path_label.setObjectName("recent_path")
         path_label.setFont(_smaller(path_label.font()))
         self.path_label = path_label
-        if detail:
-            # On the name's line, not in a column of its own at the right:
-            # there it took its width out of the folder's line as well
-            # (AA8). Pushed to the end of the line, so the notes of a list
-            # of rows still read down as one column.
-            top = QHBoxLayout()
-            top.setSpacing(9)
-            top.addWidget(name, 1)
-            self.detail_label = QLabel(detail)
-            self.detail_label.setObjectName("recent_path")
-            self.detail_label.setFont(_smaller(self.detail_label.font()))
-            top.addWidget(self.detail_label, 0, Qt.AlignVCenter)
-            text.addLayout(top)
-        else:
-            text.addWidget(name)
+        # On the name's line, not in a column of its own at the right: there it
+        # took its width out of the folder's line as well (AA8). Pushed to the
+        # end of the line, so the notes of a list of rows still read down as
+        # one column.
+        top = QHBoxLayout()
+        top.setSpacing(9)
+        top.addWidget(name, 1)
+        self.detail_label = QLabel()
+        self.detail_label.setObjectName("recent_path")
+        self.detail_label.setFont(_smaller(self.detail_label.font()))
+        top.addWidget(self.detail_label, 0, Qt.AlignVCenter)
+        text.addLayout(top)
         text.addWidget(path_label)
         row.addLayout(text, 1)
 
@@ -648,6 +649,21 @@ class _RecentRow(QWidget):
             self._star_btn.clicked.connect(self._toggle_star)
             self._sync_star()
             row.addWidget(self._star_btn, 0, Qt.AlignVCenter)
+
+    def show_file(self, found: "Found | None", note: str = "") -> None:
+        """What a look at its file said (recent_files). One that isn't there
+        goes grey, says so in place of `note`, and can't be opened."""
+        why_not = found.why_not if found else ""
+        self.detail_label.setText(why_not or note)
+        self.detail_label.setVisible(bool(why_not or note))
+        if self._off == bool(why_not):
+            return
+        self._off = bool(why_not)
+        self._tile.setEnabled(not self._off)
+        self.setCursor(Qt.ArrowCursor if self._off else Qt.PointingHandCursor)
+        for widget in (self, self._name):
+            widget.setProperty("off", self._off)
+            widget.style().polish(widget)
 
     def _sync_star(self) -> None:
         self._star_btn.setIcon(frame_icon(
@@ -661,8 +677,8 @@ class _RecentRow(QWidget):
         self._sync_star()
 
     def mouseReleaseEvent(self, event) -> None:
-        if event.button() == Qt.LeftButton and self.rect().contains(
-                event.position().toPoint()):
+        if (event.button() == Qt.LeftButton and not self._off
+                and self.rect().contains(event.position().toPoint())):
             self._on_open(self._path)
         super().mouseReleaseEvent(event)
 
@@ -871,7 +887,8 @@ class _ProjectPanel(QWidget):
         state.setObjectName("pp_stat")
         block.addWidget(state)
 
-        meta = QLabel(self._meta_line(path, stats))
+        meta = QLabel(self._meta_line(
+            path, window.resource_monitor.project_file(), stats))
         meta.setObjectName("pp_meta")
         meta.setFont(_smaller(meta.font()))
         block.addWidget(meta)
@@ -913,13 +930,15 @@ class _ProjectPanel(QWidget):
         return "&nbsp;&nbsp; ".join(bits)
 
     @staticmethod
-    def _meta_line(path, s: dict) -> str:
+    def _meta_line(path, file, s: dict) -> str:
+        """`file` is the size and the time of the project's, if it is known:
+        its drive isn't asked for this."""
         parts = []
-        if path and Path(path).exists():
-            st = Path(path).stat()
-            parts.append(f"{format_bytes(st.st_size)} on disk")
-            parts.append(f"saved {_humanize_age(time.time() - st.st_mtime)}")
-        else:
+        if file:
+            size, written = file
+            parts.append(f"{format_bytes(size)} on disk")
+            parts.append(f"saved {_humanize_age(time.time() - written / 1e9)}")
+        elif not path:
             parts.append("not saved yet")
         if s["memory"]:
             parts.append(f"{format_bytes(s['memory'])} in memory")
@@ -935,13 +954,17 @@ class TitleBar(QWidget):
         self._window = window
         self._press_pos = None
         self._compact = False
+        self._reading = False       # see set_reading
+        #: what the app view has here, see take_in
+        self._switch = None
+        self._for_reading: tuple = ()
         self.setObjectName("title_bar")
         self.setFixedHeight(BAR_HEIGHT)
         self.setAttribute(Qt.WA_StyledBackground, True)
         self._apply_bar_style()
         theme.on_change(self._on_theme_changed)
 
-        row = QHBoxLayout(self)
+        row = self._row = QHBoxLayout(self)
         row.setContentsMargins(6, 0, 0, 0)
         row.setSpacing(2)
 
@@ -967,6 +990,7 @@ class TitleBar(QWidget):
         self._project_btn.setToolTip("Current workflow — switch or open another")
         self._project_menu = QMenu(self._project_btn)
         self._project_menu.aboutToShow.connect(self._rebuild_project_menu)
+        window.recent_files.changed.connect(self._note_file)
         self._project_btn.setMenu(self._project_menu)
         row.addSpacing(4)
         row.addWidget(self._project_btn)
@@ -989,7 +1013,7 @@ class TitleBar(QWidget):
         self._save_btn.setIcon(frame_icon("save", _UNSAVED))
         self._save_btn.setText("Save Changes")
         self._save_btn.setToolTip("Save the workflow  (Ctrl+S)")
-        self._save_btn.clicked.connect(window._save)
+        self._save_btn.clicked.connect(window.keeping.save)
         self._save_btn.hide()
         # While a save is being written the same button says so, with a
         # turning arc in place of the disk and fills as it goes (see
@@ -1230,13 +1254,49 @@ class TitleBar(QWidget):
         self._flo_wanted = bool(shown)
         self._flo_btn.setVisible(self._run_shown and self._flo_wanted)
 
+    def take_in(self, menu_btn: QToolButton, switch: QWidget,
+                buttons: "tuple[QToolButton, ...]") -> QToolButton:
+        """The buttons of the app view (ui/app_bar.py), each where the one for
+        editing stands. Saving has the same one in both, which is given
+        back."""
+        row = self._row
+        row.insertWidget(row.indexOf(self._menu_btn), menu_btn)
+        # right of the name, which is as wide in either view
+        at = row.indexOf(self._project_btn) + 1
+        row.insertWidget(at, switch, 0, Qt.AlignVCenter)
+        row.insertSpacing(at, 6)
+        for button in buttons:
+            row.insertWidget(row.indexOf(self._run_btn), button)
+        self._labelled += buttons
+        self._switch, self._for_reading = switch, (menu_btn, *buttons)
+        self.set_reading(False)
+        return self._save_btn
+
+    def set_reading(self, reading: bool, there: bool = True) -> None:
+        """In the app view: the flow's name to read, not to open another one
+        by, and the buttons of that view for those of editing. `there`:
+        whether there is a flow on screen, and so two views of one."""
+        self._reading = bool(reading)
+        if self._switch is not None:
+            self._switch.setVisible(there)
+        for button in self._for_reading:
+            button.setVisible(reading and there)
+        self._menu_btn.setVisible(not reading)
+        self._project_btn.setAttribute(Qt.WA_TransparentForMouseEvents,
+                                       reading)
+        self._project_btn.setFocusPolicy(
+            Qt.NoFocus if reading else Qt.TabFocus)
+        self._schedule_btn.setVisible(
+            bool(self._schedule_light) and not reading)
+        self.refresh_title()
+
     # -- schedule --------------------------------------------------
 
     def set_schedule(self, light: str, tip: str) -> None:
         """The clock beside the name of a flow that has a schedule: `light` is
         how its last run went, and without one there is no clock."""
         self._schedule_light = light
-        self._schedule_btn.setVisible(bool(light))
+        self._schedule_btn.setVisible(bool(light) and not self._reading)
         if light:
             self._schedule_btn.setIcon(schedule_icon(light))
             self._schedule_btn.setToolTip(tip)
@@ -1268,7 +1328,8 @@ class TitleBar(QWidget):
         return menu
 
     def contextMenuEvent(self, event) -> None:
-        self.context_menu().exec(event.globalPos())
+        if not self._reading:
+            self.context_menu().exec(event.globalPos())
 
     # -- project switcher --------------------------------------------
 
@@ -1277,8 +1338,13 @@ class TitleBar(QWidget):
         name = project_display_name(path)
         self._project_btn.setText(name)
         self._project_btn.setIcon(initials_icon(name, pad_right=_SWITCHER_GAP))
+        self.show_save()
+
+    def show_save(self) -> None:
+        window = self._window
         self._save_btn.setVisible(
-            self._saving or not self._window.undo_stack.isClean())
+            self._saving or (window.app_view.unsaved() if self._reading
+                             else not window.undo_stack.isClean()))
 
     def set_saving(self, saving: bool) -> None:
         """"Saving Changes…" with a spinner while a save is being written;
@@ -1342,11 +1408,20 @@ class TitleBar(QWidget):
         header.setEnabled(False)
         for p in paths:
             item = QWidgetAction(m)
-            item.setDefaultWidget(_RecentRow(
-                p, self._open_recent,
-                is_fav=self._window.is_favorite_workflow(p),
-                on_toggle_fav=self._toggle_favorite))
+            row = _RecentRow(p, self._open_recent,
+                             is_fav=self._window.is_favorite_workflow(p),
+                             on_toggle_fav=self._toggle_favorite)
+            row.show_file(self._window.recent_files.found(p))
+            item.setDefaultWidget(row)
             m.addAction(item)
+
+    def _note_file(self, path: str) -> None:
+        """The menu may be open while its files are looked for."""
+        for action in self._project_menu.actions():
+            row = (action.defaultWidget()
+                   if isinstance(action, QWidgetAction) else None)
+            if isinstance(row, _RecentRow) and row._path == path:
+                row.show_file(self._window.recent_files.found(path))
 
     def _toggle_favorite(self, path: str) -> bool:
         now = self._window.toggle_favorite_workflow(path)

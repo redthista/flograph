@@ -137,9 +137,14 @@ class PageTabBar(QTabBar):
                                                   # ("" = automatic)
     set_view_mode_requested = Signal(str, bool)   # page_id, locked
     set_fit_to_window_requested = Signal(str, bool)   # page_id, scaling
+    set_open_page_requested = Signal(str)         # page_id ("" = none)
+    set_opens_as_app_requested = Signal(bool)
     export_page_requested = Signal(str)           # page_id (locked reports)
     page_setup_requested = Signal(str)            # page_id (locked reports)
     export_html_requested = Signal(str)           # page_id (locked reports)
+    export_tables_requested = Signal(str)         # page_id (locked reports)
+    # a dashboard's Export menu, to be filled: (QMenu, page_id)
+    export_menu_wanted = Signal(object, str)
     current_page_changed = Signal(object)      # page_id, or None for Model
     model_tab_double_clicked = Signal()        # collapse/restore every panel
     # the bar's own contents changed (tabs, titles, colours, which group is
@@ -198,6 +203,13 @@ class PageTabBar(QTabBar):
         # the window answers; the default knows only about fenced tabs.
         self.canvas_tab_is_view = lambda page_id: self._fenced.get(
             page_id, False)
+        # The app view shows no canvas, so it can't be gone to there: the
+        # window says which pages can (None is the model canvas)
+        self.may_select = lambda page_id: True
+        # Of the flow, mirrored for the ticks: the page it opens on, and
+        # whether others see only its pages
+        self.open_page = ""
+        self.opens_as_app = False
         # Canvas tabs (G12/G13) are the Model tab's own group: it is the
         # header, so they fold away under it rather than under a header tab
         # repeating a name the bar already carries. Bar state, not saved —
@@ -684,6 +696,9 @@ class PageTabBar(QTabBar):
         # tab a project always has, so it is the one place a right-click
         # can always be relied on to offer a page
         menu.addMenu(self._new_page_submenu(menu))
+        menu.addSeparator()
+        menu.setToolTipsVisible(True)
+        self._add_app_tick(menu)
         self._add_row_toggle(menu)
         return menu
 
@@ -947,6 +962,8 @@ class PageTabBar(QTabBar):
     def select_page(self, page_id: Optional[str]) -> None:
         if page_id == MODEL_PAGE:
             page_id = None      # the row's name for "the model canvas"
+        if not self.may_select(page_id):
+            return
         if self._second_row:
             # reached from a Go to page button, the tab list or the row
             # itself: open the group it is in, so the bar shows where the
@@ -1853,6 +1870,17 @@ class PageTabBar(QTabBar):
                 lambda checked: self.set_fit_to_window_requested.emit(
                     page_id, bool(checked)))
             menu.addAction(fit_action)
+        if not canvas_tab:
+            open_action = menu.addAction("Open on This Page")
+            open_action.setCheckable(True)
+            open_action.setChecked(page_id == self.open_page)
+            open_action.setToolTip(
+                "Show this page first when the flow is opened. On this PC "
+                "it goes on opening where you left it.")
+            open_action.triggered.connect(
+                lambda checked: self.set_open_page_requested.emit(
+                    page_id if checked else ""))
+            self._add_app_tick(menu)
         # A locked report has no toolbar left to export from, so the one
         # surface that is always reachable carries it instead — and the
         # same goes for the setup behind the export, since changing the
@@ -1870,6 +1898,15 @@ class PageTabBar(QTabBar):
             html_action.triggered.connect(
                 lambda: self.export_html_requested.emit(page_id))
             menu.addAction(html_action)
+            tables_action = QAction("Tables as Excel…", self)
+            tables_action.triggered.connect(
+                lambda: self.export_tables_requested.emit(page_id))
+            menu.addAction(tables_action)
+        if self._kinds.get(page_id) not in ("report", "canvas"):
+            export = QMenu("Export", menu)
+            self.export_menu_wanted.emit(export, page_id)
+            if export.actions():
+                menu.addMenu(export)
         menu.addSeparator()
         rename_action = QAction("Rename", self)
         dup_action = QAction("Duplicate", self)
@@ -1910,6 +1947,23 @@ class PageTabBar(QTabBar):
         menu.addMenu(self._group_submenu(page_id, menu))
         menu.addAction(del_action)
         return menu
+
+    def _add_app_tick(self, menu: QMenu) -> None:
+        """Opens as an App: about the whole flow, so on every page's menu and
+        the Model tab's. Grey until there is a page to show."""
+        action = menu.addAction("Opens as an App")
+        action.setCheckable(True)
+        action.setChecked(self.opens_as_app)
+        pages = any(kind != "canvas" for kind in self._kinds.values())
+        action.setEnabled(pages or self.opens_as_app)
+        action.setToolTip(
+            "Whoever opens this flow sees only its dashboards and reports, "
+            "with a Refresh button. On the PC where you tick this it goes on "
+            "opening for editing." if pages else
+            "This flow has no dashboard or report to show yet.")
+        action.triggered.connect(
+            lambda checked: self.set_opens_as_app_requested.emit(
+                bool(checked)))
 
     def _group_submenu(self, page_id: str, parent: QMenu) -> QMenu:
         """Group ▸ No group / the groups in use / New group… (AB4).

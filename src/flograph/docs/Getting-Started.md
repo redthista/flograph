@@ -20,7 +20,7 @@ pip install "flograph[matplotlib,plotly,excel]"
 | --- | --- |
 | `matplotlib` | Show Plot, Chart per Value |
 | `plotly` | Show Plotly, Plotly Style, Plotly Table, Gantt Chart |
-| `excel` | Read/Write Excel |
+| `excel` | a faster reader for Excel files, which flograph reads and writes without it as well |
 | `parquet` | Read/Write Parquet |
 | `polars` | the fast polars engine on Read File |
 | `geo` | folium / geopandas maps in a web-view node |
@@ -43,10 +43,14 @@ search them — and **New Workflow**, **Open…** and the examples on the left.
 Click a workflow to open it, or **Start on an Empty Canvas**. The panels,
 the page tabs and the run buttons step aside while it shows and come back
 as you left them. The star on a
-row is the same one as in the title bar's project switcher. Opening a file
-directly (`flograph sales.flograph`, or double-clicking it) skips the start
+row is the same one as in the title bar's project switcher. A workflow that
+isn't there now, or whose drive can't be reached, is grey and says so. Opening a
+file directly (`flograph sales.flograph`) skips the start
 screen; **File ▸ Start Screen** brings it back at any time, and Settings ▸
 General turns it off.
+
+Did somebody send you a flow to read? [[A Flow Somebody Sent You]] is all you
+need.
 
 ## Open an example
 
@@ -92,6 +96,43 @@ in: open one, click a node to see the data on it, press **F5** to re-run.
    the file: the large tables are missing there, and saving there can take
    them out of the file.
 
+## Flows from elsewhere
+
+A flow is a program: once it is open, it can do whatever you can on this PC. So
+flograph asks before it opens one that was not saved here: **Do you know who
+this flow is from?** The page says which steps run code of their own, what the
+flow sends, asks and writes, and which of your secrets it uses and where they
+go. **See What It Runs** has the whole list, and **Show the Code** the code
+itself. Nothing runs while you read. flograph can't tell whether the code does
+harm, so press **Open It** only if you know who made the flow.
+
+- You are asked once for each flow, or once for each download. Flows you have
+  saved or opened here open straight away, and so does a copy of one, unless
+  Python files lie beside the copy.
+- **Settings ▸ General ▸ Opening flows** has the folders that need no question.
+  Add one only if you trust everybody who can put a flow there. You can switch
+  the question off there as well.
+- A flow on a slow network drive doesn't hold you up: a line says *Opening
+  Sales.flograph…* until the drive has answered.
+
+## When somebody else saves the same file
+
+Several people can use one file on a shared drive. If somebody has saved it
+since you opened it, a line says *This file was saved again at 14:32*, and
+**Open the Newer One** shows theirs. When you save:
+
+- **If they only ran the flow**, there is no question. Your changes go into the
+  file, and of each result the newest is kept, yours or theirs. A line says
+  *Newer figures that were saved at 14:32 are in this window now.*
+- **If they changed something in it**, flograph names the steps and asks. **Save
+  Mine as a Copy…** keeps both. **Replace Theirs with Mine** puts yours into the
+  file, and what they changed is gone. **Cancel** changes nothing.
+- flograph goes by the clocks of both PCs to tell which figure is newer. If one
+  is wrong by some minutes, an older figure can stay. A Run puts that right.
+
+**If the folder can't be reached** when you save, nothing is lost. **Try Again**
+when the drive is back, or **Save a Copy on This PC…**.
+
 ## If something goes wrong
 
 - **A run ends with errors.** The line at the bottom says how many steps
@@ -113,12 +154,15 @@ in: open one, click a node to see the data on it, press **F5** to re-run.
   **Not Now** asks again next time. Restoring changes no file until you save.
   It brings back the flow and any saved results that still match it, but not
   the undo history, code you had not applied, nor results from runs since your
-  last save. If the project file has been saved again since, the restored flow
-  opens as a separate copy.
+  last save. If the project file has been saved, moved or deleted since, the
+  restored flow opens as a separate copy.
 - **A project file is damaged**, by a copy or sync that never finished, say.
   If the flow inside can still be read, flograph offers to open it as a new
   copy. The saved results are lost, so run it again. The damaged file is left
-  as it is.
+  as it is. If only a file that was kept in the flow can't be read any more,
+  flograph says which one and offers to open the rest as a new copy.
+- **"Made with a newer flograph"** over a page means that some of the flow may
+  look or work differently in yours. Update yours to be sure.
 - **"Another program is using" the project file.** On Windows a save waits a
   few seconds for a sync tool or virus scanner to let go of the file. If it
   doesn't, the save is stopped and your last save is untouched. Wait a moment

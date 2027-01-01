@@ -127,6 +127,12 @@ class _Pane(QTableView):
     def wheelEvent(self, event) -> None:
         self._main.wheelEvent(event)
 
+    def edit(self, index, trigger=None, event=None):
+        if trigger == QAbstractItemView.DoubleClicked \
+                and self._main._says_why_not(index):
+            return True
+        return super().edit(index, trigger, event)
+
     def closeEditor(self, editor, hint) -> None:
         QTimer.singleShot(0, self._main, self._main._editor_closed)
         if hint == QAbstractItemDelegate.SubmitModelCache:
@@ -505,7 +511,10 @@ class FrozenPanes(QObject):
         if pane is None:
             return 0
         pane.resizeColumnToContents(col)
-        return pane.columnWidth(col)
+        width = pane.columnWidth(col)
+        if "corner" in self._panes:
+            self._panes["corner"].setColumnWidth(col, width)
+        return width
 
     def repaint_panes(self) -> None:
         for pane in self._panes.values():

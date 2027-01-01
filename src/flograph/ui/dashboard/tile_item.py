@@ -17,8 +17,11 @@ from PySide6.QtWidgets import (
     QTableView, QTextBrowser, QToolButton, QVBoxLayout, QWidget,
 )
 
+from flograph import sources
 from flograph.core import perf
 from flograph.core import NodeStatus, Tile
+from flograph.core.app_facts import state_for
+from flograph.core.reportlinks import card_text
 from flograph.core.tile_style import (CARD_LOOK, NOTE_LOOK, TRANSPARENT,
                                       resolve)
 
@@ -120,6 +123,7 @@ NOTE_MIN_W, NOTE_MIN_H = 80.0, 36.0
 PAGE_LINKS_MIN_W, PAGE_LINKS_MIN_H = 80.0, 32.0
 
 RUN_PROMPT = "Run the flow to populate this tile."
+REFRESH_PROMPT = "Nothing to show here yet. Press Refresh."
 MISSING_NODE = ("The node behind this tile was deleted.\n"
                 "Select the tile and press Delete to remove it.")
 NOTHING_TO_SHOW = "The node behind this tile has nothing to show here."
@@ -256,6 +260,8 @@ class TileItem(QGraphicsObject):
         self._wiki_view = None       # WikiView (Markdown Wiki card tiles)
         self._generic_host: Optional[QWidget] = None
         self._generic_child: Optional[QWidget] = None
+        # a second view of the table, over the page while it is maximized
+        self._big_table: Optional[DataTableView] = None
         self._kpi_value: object = None  # kpi tiles paint, they hold no widget
         self._kpi_has_value = False
         # image tiles paint too — see _card_image; built on first use so a
@@ -284,6 +290,8 @@ class TileItem(QGraphicsObject):
         self._hovered = False
         #: the label that says why there is no content, while there is none
         self._waits = None
+        #: what is on show goes back to a source file that is gone
+        self._on_old_file = False
         self._built = False   # itemChange can arrive before __init__ is done
 
         self._build_host()
@@ -349,6 +357,11 @@ class TileItem(QGraphicsObject):
                       max(0.0, h - top - bottom))
 
     def _layout_proxy(self) -> None:
+        if self._sheet_model is not None:
+            # never wider than the tile on a locked page: Submit is at the
+            # right edge
+            least = 0 if self._layout_locked else -1
+            self._proxy.setMinimumSize(least, least)
         self._proxy.setGeometry(self._content_rect())
 
     # ----------------------------------------------------------- fullscreen
@@ -364,7 +377,7 @@ class TileItem(QGraphicsObject):
         if self._fullscreen:
             return True
         return (self._kind() not in NO_FULLSCREEN_KINDS
-                and bool(self.look().maximize))
+                and bool(self.look().maximize) and not self._on_paper())
 
     def apply_stacking(self) -> None:
         """Take the tile's place in the page's stacking order — except while
@@ -499,6 +512,16 @@ class TileItem(QGraphicsObject):
         return (self.grip_active() and not self._layout_locked
                 and not self._fullscreen)
 
+    def _on_paper(self) -> bool:
+        """Being drawn into a file, where nothing is there for the mouse."""
+        return getattr(self.scene(), "on_paper", False)
+
+    def _shows_handle(self) -> bool:
+        return not self._layout_locked and not self._on_paper()
+
+    def _looks_selected(self) -> bool:
+        return self.isSelected() and not self._on_paper()
+
     def _grip_rect(self) -> QRectF:
         return QRectF(0.0, 0.0, self._size[0], GRIP_H)
 
@@ -598,9 +621,13 @@ class TileItem(QGraphicsObject):
             model = self._table_view.model()
             if model is None:
                 return None
-            view = DataTableView()
+            view = self._big_table = DataTableView()
             theme.style_scroll_area(view, theme.grid_stylesheet())
+            view.picks_committed.connect(self._commit_table_picks)
             view.setModel(model)
+            view.verticalHeader().setVisible(
+                not self._table_view.verticalHeader().isHidden())
+            self._sync_table_picks()
             return view
         if kind == "report" and self._report_view is not None:
             view = MaximizedReport()
@@ -786,6 +813,7 @@ class TileItem(QGraphicsObject):
             self._on_control_changed,
             setup=lambda node_id: self.scene() is not None
             and self.scene().panel_setup_requested.emit(node_id))
+        widget.set_on_locked_page(self._layout_locked)
         self._control_widget = widget
         return widget
 
@@ -830,6 +858,7 @@ class TileItem(QGraphicsObject):
         model = SheetModel(self._sheet_source())
         node = self._node()
         model.set_rules(node.params.get("rules", "") if node else "")
+        model.set_values_only(self._layout_locked)
         workbench = SheetWorkbench(model, host=self._sheet_host())
         model.setParent(workbench)
         workbench.view.verticalHeader().setFixedWidth(28)
@@ -878,6 +907,7 @@ class TileItem(QGraphicsObject):
         from flograph.engine.introspect import wiki_folder
         node = self._node()
         return (wiki_folder(self._graph, self._engine.cache, node)
+                ._replace(place=self._place())
                 if node is not None else WikiFolder())
 
     def _render_wiki(self, name: str | None = None) -> None:
@@ -988,7 +1018,9 @@ class TileItem(QGraphicsObject):
                 scene.sheet_edited.emit(node_id)
 
         def registry():
-            return getattr(self.scene(), "registry", None)
+            # Insert Chart and PivotTable would add a tile to the page
+            return (None if self._layout_locked
+                    else getattr(self.scene(), "registry", None))
 
         def tile_place():
             # Insert Chart puts the chart's tile beside this one
@@ -1057,8 +1089,9 @@ class TileItem(QGraphicsObject):
         if self._waits:
             step = stopped_step(self._graph, self._node())
             self._waits.setText(
-                RUN_PROMPT if step is None else
-                nothing_to_show(self._graph, step))
+                nothing_to_show(self._graph, step) if step is not None else
+                RUN_PROMPT if state_for(self._graph).model_tab else
+                REFRESH_PROMPT)
 
     @perf.timed('tile')
     def refresh_content(self) -> None:
@@ -1073,6 +1106,7 @@ class TileItem(QGraphicsObject):
         self._look_cache = None
         self._layout_proxy()
         self._waits = None
+        self._on_old_file = self.tile.node_id in state_for(self._graph).old()
         kind = self._kind()
         node = self._node()
         if kind == "missing":
@@ -1224,7 +1258,8 @@ class TileItem(QGraphicsObject):
             pd = sys.modules.get("pandas")
             previous = self._table_view.model()
             if value is None or pd is None or not isinstance(value, pd.DataFrame):
-                self._table_view.setModel(None)
+                for view in self._table_views():
+                    view.setModel(None)
                 widget.hide()
                 self._nothing_yet()
             else:
@@ -1244,9 +1279,9 @@ class TileItem(QGraphicsObject):
                 model = styled_model(value, style, parent=self._table_view)
                 # a re-run keeps the groups the reader had folded
                 model.carry_folds(previous)
-                self._table_view.setModel(model)
-                self._table_view.verticalHeader().setVisible(
-                    index_shown(style))
+                for view in self._table_views():
+                    view.setModel(model)
+                    view.verticalHeader().setVisible(index_shown(style))
                 self._placeholder.hide()
                 widget.show()
             if previous is not None:
@@ -1281,7 +1316,8 @@ class TileItem(QGraphicsObject):
         sliders, spreadsheets, web views and buttons all keep working. What
         goes away is the furniture — the drag, the resize grip, the
         selection outline — because on a page being read those are only
-        ways to break the layout by accident.
+        ways to break the layout by accident. A spreadsheet goes on taking
+        figures, and nothing else of it can be changed.
         """
         self._layout_locked = bool(locked)
         if self._layout_locked:
@@ -1296,6 +1332,11 @@ class TileItem(QGraphicsObject):
             self._resizing = False
             self._dragging = False
             self.unsetCursor()
+        if self._control_widget is not None:
+            self._control_widget.set_on_locked_page(self._layout_locked)
+        if self._sheet_model is not None:
+            self._sheet_model.set_values_only(self._layout_locked)
+            self._layout_proxy()
         self.update()
 
     def layout_locked(self) -> bool:
@@ -1331,16 +1372,21 @@ class TileItem(QGraphicsObject):
             image.set_source(
                 pdf_source(node, payload), fit, self._image_scale(node),
                 int(node.params.get("page", 1) or 1),
-                str(node.params.get("password", "") or ""),
+                str(node.params.get("password", "") or ""), self._place(),
             )
             return
         from ..canvas.image_card import image_source
         image.set_source(
             image_source(node, payload), fit,
             bool(node.params.get("animate", True)),
-            self._image_scale(node),
+            self._image_scale(node), self._place(),
         )
         image.set_playing(self.isVisible())
+
+    def _place(self):
+        """As `NodeItem._place`."""
+        return sources.as_read(self._graph.place, self._engine.cache.reads.get(
+            self.tile.node_id))
 
     def copyable_picture(self):
         """What Copy Image takes from this tile — ("source", str) for an
@@ -1354,7 +1400,8 @@ class TileItem(QGraphicsObject):
             entry = self._engine.cache.get(self.tile.node_id)
             payload = (entry.outputs.get(self.tile.port)
                        if entry is not None and self.tile.port else None)
-            source = image_source(node, payload)
+            source = (self._image.picture if self._image is not None else ""
+                      ) or image_source(node, payload)
             return ("source", source) if source.strip() else None
         if self._kind() == "figure" and self._figure_view is not None:
             figures = self._figure_view.shown_figures()
@@ -1363,8 +1410,41 @@ class TileItem(QGraphicsObject):
 
     def copyable_table(self):
         """The table view Copy Table copies, or None for any other tile."""
-        view = self._table_view if self._kind() == "table" else None
-        return view if view is not None and view.model() is not None else None
+        view = self._table_view if self._kind() == "table" \
+            else self._generic_child
+        return view if isinstance(view, DataTableView) \
+            and view.model() is not None else None
+
+    def table_view(self):
+        """The view of the table on this tile, a Table's sheet as well, or
+        None."""
+        return self._sheet_view.view if self._sheet_view is not None \
+            else self._table_view or self.copyable_table()
+
+    def web_view(self):
+        """What shows a web page on this tile, or None."""
+        return self._plotly_widget
+
+    def shown_value(self):
+        """The number or text on a card, or None for any other tile."""
+        return self._kpi_value if self._kind() == "kpi" \
+            and self._kpi_has_value else None
+
+    def tables(self) -> list:
+        """The tables on this tile, for an Excel file (table_save.Table): one,
+        or each of a list or of a report card."""
+        from ..table_save import in_result, in_view
+        from .page_export import report_tables
+        node, title, kind = self._node(), self._title(), self._kind()
+        view = self.table_view()
+        if kind in ("sheet", "table") or \
+                kind == "generic" and view is not None:
+            return [in_view(view, title, node)]
+        cache = self._engine.cache
+        if kind == "report":
+            return report_tables(self._graph, cache, card_text(node), node)
+        return in_result(cache.outputs_for(node.id).get(self.tile.port),
+                         title, node) if kind == "generic" else []
 
     @staticmethod
     def _image_scale(node) -> float:
@@ -1476,9 +1556,17 @@ class TileItem(QGraphicsObject):
         if self._table_view is None or node is None:
             return
         from flograph.core.table_picks import pick_by, pick_mode
-        self._table_view.set_pick_by(pick_by(node.params))
-        self._table_view.set_pick_mode(pick_mode(node.params))
-        self._table_view.set_picks(str(node.params.get("selected", "") or ""))
+        for view in self._table_views():
+            view.set_pick_by(pick_by(node.params))
+            view.set_pick_mode(pick_mode(node.params))
+            view.set_picks(str(node.params.get("selected", "") or ""))
+
+    def _table_views(self) -> list:
+        """The table on the tile, and the one over the page if it is
+        maximized: they show the same."""
+        import shiboken6
+        return [view for view in (self._table_view, self._big_table)
+                if view is not None and shiboken6.isValid(view)]
 
     def _commit_table_picks(self, text: str) -> None:
         """A pick on a table tile: commit it and re-run what it feeds —
@@ -1512,7 +1600,8 @@ class TileItem(QGraphicsObject):
         """Dirty node while the tile still shows the previous output: an
         edit evicts it from the cache, but our content widgets hold the
         last-rendered data by reference until the next run, and a refresh
-        that could not be done leaves it there to go on with."""
+        that could not be done leaves it there to go on with. Or a clean one,
+        with what it had before a source file went (`refresh_freshness`)."""
         node = self._node()
         # a control tile shows the value being set, and a Table node tile
         # the cells the user is typing — both are input, not a rendered
@@ -1520,7 +1609,7 @@ class TileItem(QGraphicsObject):
         # wire into it, which shows what came down the wire.
         # an image tile draws the node's own source, not a computed output,
         # so a dirty node does not make the picture out of date either
-        if node is None or not node.dirty \
+        if node is None or not (node.dirty or self._on_old_file) \
                 or self._kind() in ("button", "control", "image", "pdf"):
             return False
         if self._kind() == "sheet" and self._graph.input_connection(
@@ -1560,6 +1649,7 @@ class TileItem(QGraphicsObject):
         this yet, without throwing away what is there — blanking it would
         lose the comparison the user is usually mid-way through making.
         """
+        self._on_old_file = self.tile.node_id in state_for(self._graph).old()
         dim = self._is_stale() and self._is_updating()
         self._proxy.setOpacity(0.45 if dim else 1.0)
         self.update()
@@ -1613,7 +1703,7 @@ class TileItem(QGraphicsObject):
         if title_h:
             self._paint_title(painter, look, title_h)
 
-        if not self._layout_locked and not self._fullscreen:
+        if self._shows_handle() and not self._fullscreen:
             # the grip is an invitation to resize; on a locked page, and on a
             # maximized tile sized by the viewport rather than by dragging
             # (see _edge_at, which already refuses both), it would be an
@@ -1641,7 +1731,7 @@ class TileItem(QGraphicsObject):
         always, and under the pointer the grip strip (while the page is
         being arranged) and the maximize glyph."""
         self.paint_stale_pill(painter)
-        if not self._hovered:
+        if not self._hovered or self._on_paper():
             return
         width = self._size[0]
         if self.grip_live():
@@ -1747,14 +1837,14 @@ class TileItem(QGraphicsObject):
         is meant to look frameless while it is being built, not covered in
         dashed boxes. A locked page draws none."""
         look = self.look()
-        if self.isSelected():
+        if self._looks_selected():
             return QPen(theme.SELECTION_OUTLINE,
                         max(1.5, look.frame_width if look.frame else 1.5))
         if look.frame:
             return QPen(QColor(look.frame_color) if look.frame_color
                         else (default_colour or theme.NODE_BORDER),
                         look.frame_width)
-        if self._hovered and not self._layout_locked and not self._fullscreen:
+        if self._hovered and self._shows_handle() and not self._fullscreen:
             faint = QColor(theme.NODE_SUBTEXT)
             faint.setAlphaF(0.55)
             return QPen(faint, 1.0, Qt.DashLine)
@@ -1872,9 +1962,9 @@ class TileItem(QGraphicsObject):
         body = QPainterPath()
         body.addRoundedRect(rect, 10, 10)
         painter.fillPath(body, theme.BUTTON_ACCENT)
-        outline = QPen(theme.SELECTION_OUTLINE if self.isSelected()
-                       else theme.NODE_BORDER,
-                       2.0 if self.isSelected() else 1.2)
+        chosen = self._looks_selected()
+        outline = QPen(theme.SELECTION_OUTLINE if chosen
+                       else theme.NODE_BORDER, 2.0 if chosen else 1.2)
         painter.setPen(outline)
         painter.drawPath(body)
 
@@ -1959,7 +2049,7 @@ class TileItem(QGraphicsObject):
         self._note_document().documentLayout().draw(painter, context)
         painter.restore()
 
-        if not self._layout_locked:
+        if self._shows_handle():
             painter.setPen(QPen(theme.NODE_SUBTEXT, 1.2))
             hr = self._handle_rect()
             for i in (4.0, 8.0):
@@ -2022,12 +2112,12 @@ class TileItem(QGraphicsObject):
         node = self._node()
         paint_links(painter, QRectF(0, 0, w, h), self._linked_pages(),
                     self._host_page(), self._page_links_vertical(),
-                    selected=self.isSelected(),
+                    selected=self._looks_selected(),
                     tint=node.color if node is not None else None)
         outline = QPainterPath()
         outline.addRoundedRect(QRectF(0, 0, w, h), 8, 8)
         self._paint_edit_mode(painter, outline)
-        if not self._layout_locked:
+        if self._shows_handle():
             painter.setPen(QPen(theme.NODE_SUBTEXT, 1.2))
             hr = self._handle_rect()
             for i in (4.0, 8.0):
@@ -2343,7 +2433,14 @@ class TileItem(QGraphicsObject):
     def mouseDoubleClickEvent(self, event) -> None:
         """Double-clicking the title bar maximizes/restores, the way a window
         title bar does. The body belongs to the embedded widget (the proxy
-        sits on top of it), so its double-clicks never reach us."""
+        sits on top of it), so its double-clicks never reach us. On a button
+        it is one click: Qt would hand us the second half as another press,
+        and what the button sends would go twice."""
+        if self._kind() == "button" and not self._edit \
+                and event.button() == Qt.LeftButton:
+            self._fired = True      # and the release has nothing to do
+            event.accept()
+            return
         if event.button() == Qt.LeftButton and self.can_fullscreen() \
                 and event.pos().y() < self._grab_h():
             # same gesture ownership as the button: the release that follows

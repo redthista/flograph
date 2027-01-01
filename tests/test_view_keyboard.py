@@ -198,11 +198,13 @@ class TestEscDuringARun:
     @pytest.mark.parametrize("what", [
         "a_note", "a_pick", "a_painter", "a_fill", "a_tile",
         "a_tile_with_cells"])
-    def test_it_ends_what_has_the_keyboard_first(self, window, qtbot, what):
+    def test_it_ends_what_has_the_keyboard_first(self, window, qtbot, what,
+                                                 monkeypatch):
         going_on = getattr(self, what)(window, qtbot)
         stopped = []
         window.action_cancel.triggered.connect(lambda: stopped.append(1))
-        window.action_cancel.setEnabled(True)
+        monkeypatch.setattr(window.engine, "_active", True)
+        window.app_view.sync()
         assert going_on()                                       # setup
         QTest.keyClick(window.windowHandle(), Qt.Key_Escape)
         assert not going_on() and not stopped

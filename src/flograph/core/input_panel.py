@@ -363,7 +363,9 @@ def emitted(field: dict, params: dict) -> Any:
         return sorted([a, b])
     if shape == "date":
         day = c.date_value(value)
-        low, high = params.get("minimum") or "", params.get("maximum") or ""
+        # as the picker has them: what is typed for one can be no date
+        low, high = (c.as_iso_date(params.get(end))
+                     for end in ("minimum", "maximum"))
         if low and day < low:
             day = low
         if high and day > high:

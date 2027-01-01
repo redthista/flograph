@@ -244,6 +244,8 @@ class TestTheWebPreviewRoutesAppLinks:
         assert [app_link_of(h) for h in hrefs] == [
             "flograph-button:n1", "page:Sales%20North", ""]
         assert 'href="https://example.com"' in out
+        # the second half of a double click asks for nothing
+        assert out.count("event.detail < 2") == 2
 
     def test_an_ordinary_address_is_not_an_app_link(self):
         from flograph.ui.report.web_preview import APP_LINK, app_link_of

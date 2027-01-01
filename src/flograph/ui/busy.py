@@ -32,3 +32,7 @@ def busy(window, text: str = ""):
         yield
     finally:
         QGuiApplication.restoreOverrideCursor()
+        # it is over, and how it went may be said in a box and not here
+        if text and hasattr(window, "status_message") \
+                and window.status_message() == text:
+            window.show_status("")

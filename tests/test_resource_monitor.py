@@ -1,6 +1,7 @@
 """Status bar resource monitor: the layered memory bar, the last run's cost,
 and the selected node's — plus the drive watch that says when the project's
 disk is running out."""
+import threading
 from types import SimpleNamespace
 
 import pandas as pd
@@ -247,13 +248,21 @@ class TestDiskIsLow:
 
 class TestDiskWatch:
     """The widget's drive watch: announce once on entering low space, clear
-    on leaving it, stay silent when nothing is watched."""
+    on leaving it, stay silent when nothing is watched. The drive is asked on
+    a thread of its own, and the project's file only when it has changed."""
 
     def _widget(self, qtbot):
         engine = ExecutionEngine(Graph())
         widget = ResourceMonitorWidget(engine)
+        widget._timer.stop()        # it looks when the test says so
         qtbot.addWidget(widget)
         return widget
+
+    def _look(self, qtbot, widget):
+        """A whole look at the drive, from the next refresh on."""
+        qtbot.waitUntil(lambda: not widget._at_disk.looking, timeout=20000)
+        widget._refresh()
+        qtbot.waitUntil(lambda: not widget._at_disk.looking, timeout=20000)
 
     def _watch(self, monkeypatch, usage_box):
         import flograph.ui.resource_monitor as rm
@@ -270,17 +279,17 @@ class TestDiskWatch:
         widget.disk_changed.connect(seen.append)
 
         # watching a drive that is already low announces immediately
-        with qtbot.waitSignal(widget.disk_changed) as got:
+        with qtbot.waitSignal(widget.disk_changed, timeout=20000) as got:
             widget.set_disk_watch_path("/somewhere/proj.flograph")
         assert "running out of space" in got.args[0]
         assert "Reset Caches" in got.args[0]
 
         # still low: no repeat — nagging gets ignored
         before = len(seen)
-        widget._refresh()
+        self._look(qtbot, widget)
         assert len(seen) == before
 
-        with qtbot.waitSignal(widget.disk_changed) as gone:
+        with qtbot.waitSignal(widget.disk_changed, timeout=20000) as gone:
             usage_box["free"] = LOW_DISK_FREE * 4
             widget._refresh()
         assert gone.args[0] == ""
@@ -294,6 +303,7 @@ class TestDiskWatch:
 
         widget.set_disk_watch_path(None)
         widget._refresh()
+        assert not widget._at_disk.looking
         assert seen == []
 
     def test_the_tooltip_reports_free_space_when_watching(
@@ -302,6 +312,7 @@ class TestDiskWatch:
         self._watch(monkeypatch, usage_box)
         widget = self._widget(qtbot)
         widget.set_disk_watch_path("/somewhere/proj.flograph")
+        self._look(qtbot, widget)
         assert "free" in widget.toolTip()
 
         widget.set_disk_watch_path(None)
@@ -329,11 +340,63 @@ class TestDiskWatch:
         self._watch(monkeypatch, usage_box)
         widget = self._widget(qtbot)
         widget.set_disk_watch_path(str(project))
+        self._look(qtbot, widget)
 
         tip = widget.toolTip()
         assert "Cache on disk" in tip
         assert "uncompressed" in tip
         assert "%" in tip
+
+    def test_the_file_is_read_only_when_it_has_changed(
+            self, qtbot, monkeypatch, tmp_path):
+        import flograph.ui.resource_monitor as rm
+        read = []
+
+        def stats(path):
+            read.append(threading.current_thread())
+            return 2048 * len(read), 0
+
+        monkeypatch.setattr(rm, "sidecar_stats", stats)
+        project = tmp_path / "proj.flograph"
+        project.write_text("one")
+        widget = self._widget(qtbot)
+        widget.set_disk_watch_path(str(project))
+        for _ in range(3):
+            self._look(qtbot, widget)
+        assert len(read) == 1
+        assert read[0] is not threading.main_thread()
+        assert "2.0 KB" in widget.toolTip()
+
+        project.write_text("one and two")
+        self._look(qtbot, widget)
+        assert len(read) == 2
+        assert "4.0 KB" in widget.toolTip()
+
+    def test_a_drive_that_does_not_answer_holds_nothing_up(
+            self, qtbot, monkeypatch):
+        """Nor the next project, which is on another one."""
+        import flograph.ui.resource_monitor as rm
+        answer, asked = threading.Event(), []
+
+        def usage(folder):
+            asked.append(folder)
+            if "dead" in folder:
+                answer.wait(60)
+            return SimpleNamespace(free=LOW_DISK_FREE * 3, total=10 ** 12)
+
+        monkeypatch.setattr(rm.shutil, "disk_usage", usage)
+        widget = self._widget(qtbot)
+        try:
+            widget.set_disk_watch_path("/dead/proj.flograph")
+            qtbot.waitUntil(lambda: bool(asked), timeout=20000)
+            for _ in range(5):
+                widget._refresh()
+            assert len(asked) == 1 and "free" not in widget.toolTip()
+            widget.set_disk_watch_path("/alive/proj.flograph")
+            qtbot.waitUntil(lambda: "free" in widget.toolTip(), timeout=20000)
+        finally:
+            answer.set()
+        assert len(asked) == 2
 
 
 class TestEstimateSizeOnBigValues:

@@ -2,6 +2,9 @@
 
     flograph                             open the GUI
     flograph path/to/flow.flograph       open the GUI with that project loaded
+    flograph open path/to/flow.flograph  the same, and says so if it can't
+    flograph open flow.flograph --app    ... showing only its pages
+    flograph open flow.flograph --edit   ... for changing how it is made
     flograph run flow.flograph           run the flow to completion, no GUI
     flograph run flow.flograph --var region=North   ... with a Variables override
     flograph run flow.flograph --unattended   ... with nobody there: keeps a
@@ -22,12 +25,14 @@ uses Qt signals and an event loop; it does not need a screen.
 beside it that sees to the end of the run (see `flograph.unattended`).
 `--timeout` alone asks for it too.
 
+`open` takes a .flograph or a .flowf, in small letters or capitals. A file
+that isn't there, or that is no flow, is told in the window.
+
 Anything that is not a recognised subcommand or flag opens the GUI, so
 `flograph` and `flograph some.flograph` behave exactly as before.
 """
 from __future__ import annotations
 
-import contextlib
 import os
 import sys
 
@@ -49,19 +54,26 @@ def _schedule_in(args: list[str]) -> str:
     return ""
 
 
-def _find_what_lies_here() -> None:
-    """flograph starts itself with -P, so that a random.py beside a flow is not
-    taken for Python's own. The folder it is started in then comes last instead
-    of first: a step can still import the prices.py there."""
-    if sys.flags.safe_path:
-        with contextlib.suppress(OSError):      # the folder is gone
-            here = os.getcwd()
-            if here not in sys.path:
-                sys.path.append(here)
+def _find_what_lies_here(args: list[str]) -> None:
+    """The folder flograph is started in comes last on Python's path (see
+    `allowed.find_here`). Not where a flow lies that is to be opened: nobody
+    may have said yes to it yet, and its own folder comes there once it is
+    open."""
+    from flograph import allowed
+    command, *names = args or [""]
+    if command == "open":
+        names = [name for name in names if name not in ("--app", "--edit")]
+    else:
+        names = [name for name in args
+                 if name.lower().endswith((".flograph", ".flowf"))]
+    allowed.find_here(but=[] if command == "run" else [
+        os.path.dirname(os.path.abspath(name)) for name in names])
 
 
 def main(argv: list[str] | None = None) -> int:
-    _find_what_lies_here()
+    args = list(sys.argv[1:] if argv is None else argv)
+    if args[:1] != ["run"]:         # there it may fail, and somebody is told
+        _find_what_lies_here(args)
     # A crash inside Qt — an abort, a segfault — leaves nothing behind but an
     # exit code, and a coredump too truncated to walk. faulthandler catches
     # those signals and prints the Python stack of every thread to stderr on
@@ -79,10 +91,9 @@ def main(argv: list[str] | None = None) -> int:
     except (ValueError, OSError, RuntimeError):
         pass
 
-    args = list(sys.argv[1:] if argv is None else argv)
-
     if args and args[0] == "run":
         try:
+            _find_what_lies_here(args)
             from flograph import unattended
             if unattended.is_asked_for(args[1:]):
                 return unattended.main(args[1:])
@@ -111,8 +122,17 @@ def main(argv: list[str] | None = None) -> int:
         print(__doc__.strip())
         return 0
 
+    named = [arg for arg in args[1:] if arg not in ("--app", "--edit")]
+    if args and args[0] == "open" and (len(named) != 1
+                                       or named[0][:1] == "-"):
+        helped = named in (["-h"], ["--help"])
+        print("Usage: flograph open FILE [--app | --edit]",
+              file=sys.stdout if helped else sys.stderr)
+        return 0 if helped else 2
+
     # Not a subcommand — open the GUI. app.main() reads the real sys.argv
     # itself (Qt wants argv[0] to be the program name), so hand it nothing.
+    # It finds the file in there as well: `opening.asked_for`.
     from flograph.app import main as gui_main
     return gui_main()
 

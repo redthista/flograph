@@ -26,8 +26,8 @@ from typing import Optional
 
 import shiboken6
 from PySide6.QtCore import (QEvent, QItemSelection, QItemSelectionModel,
-                            QMimeData, QPoint, QRect, QSettings, Qt, QTimer,
-                            Signal)
+                            QLocale, QMimeData, QPoint, QRect, QSettings, Qt,
+                            QTimer, Signal)
 from PySide6.QtGui import QColor, QKeySequence, QPainter, QPen
 from PySide6.QtWidgets import (QAbstractItemDelegate, QAbstractItemView,
                                QApplication, QStyle, QTableView,
@@ -35,6 +35,7 @@ from PySide6.QtWidgets import (QAbstractItemDelegate, QAbstractItemView,
 
 from flograph.core.sheet import (COLUMN_TYPES, is_formula,
                                  set_extra_date_formats)
+from flograph.core.sheet.schema import set_number_marks
 from flograph.core.sheet.paste import arrange_block, special_block
 
 from .. import table_copy
@@ -42,7 +43,7 @@ from .clipboard import (MIME_CELLS, block_to_html, block_to_tsv, decode_cells,
                         decode_places, decode_text_columns, encode_cells,
                         is_plain, mark_codes, parse_paste_text, text_columns)
 from .delegates import CellEdit, SheetDelegate
-from .model import SheetModel
+from .model import LOCKED, SheetModel
 
 _ORG = "flograph"
 _APP = "flograph"
@@ -50,6 +51,9 @@ AUTOSIZE_SETTING = "table_node/autosize_columns"
 DATE_FORMATS_SETTING = "table_node/date_formats"
 _OUT_OF_SIGHT = ("What is selected is out of sight. Select cells that are on "
                  "show.")
+# How somebody asks for a cell's editor. Qt asks at every click as well
+_TRIES = (None, QAbstractItemView.DoubleClicked,
+          QAbstractItemView.EditKeyPressed, QAbstractItemView.AnyKeyPressed)
 
 # How long after the last change the automatic column fit runs. Short enough
 # to feel immediate when you stop typing, long enough that a burst of edits
@@ -84,6 +88,8 @@ def _apply_date_formats(text: str) -> None:
 # custom formats saved in a previous session take effect as soon as any
 # spreadsheet UI loads: they are for typing and pasting, so nowhere else
 _apply_date_formats(date_formats_setting())
+set_number_marks(QLocale.system().groupSeparator(),
+                 QLocale.system().decimalPoint())
 
 
 def _flow_of(host):
@@ -132,6 +138,23 @@ def paint_hidden_mark(painter, rect, before: bool, after: bool,
     painter.restore()
 
 
+def paint_key(painter, rect, color) -> None:
+    """A small key in the middle of `rect`, for a column that names the rows
+    of the input."""
+    painter.save()
+    painter.setRenderHint(QPainter.Antialiasing, True)
+    pen = QPen(color, 1.5)
+    pen.setCapStyle(Qt.RoundCap)
+    painter.setPen(pen)
+    painter.setBrush(Qt.NoBrush)
+    x, y = rect.center().x() - 4, rect.center().y() + 1
+    painter.drawEllipse(QPoint(x, y), 2, 2)
+    painter.drawLine(QPoint(x + 3, y), QPoint(x + 9, y))
+    for tooth in (6, 9):
+        painter.drawLine(QPoint(x + tooth, y), QPoint(x + tooth, y + 3))
+    painter.restore()
+
+
 def _sheet_header_class():
     """SheetHeader, built on first use: data_table is the older module and
     must not depend on this package loading."""
@@ -145,10 +168,12 @@ def _sheet_header_class():
         filter button, always there, so sorting and filtering a column is
         one click on the column itself. The button lights blue while the
         column is filtered. A click anywhere else on a header selects the
-        column, as a spreadsheet's does."""
+        column, as a spreadsheet's does. A key marks the columns that say
+        which row is which (SpreadsheetView.key_columns)."""
 
         menu_button_clicked = Signal(int)
         BUTTON_W = 15
+        KEY_W = 17
         # The height of the band holding the names. Taller than that while
         # rows are frozen — the panes cover the rest (see freeze.py).
         band_height = None
@@ -200,10 +225,11 @@ def _sheet_header_class():
                 if before or after:
                     paint_hidden_mark(painter, rect, before, after,
                                       vertical=False)
-            if not getattr(self._view, "show_column_buttons", True):
-                return
             button = self.button_rect(section)
-            if button.width() < 8:
+            buttons = getattr(self._view, "show_column_buttons", True)
+            if section in self._view.key:
+                self._paint_key(painter, rect, button, buttons)
+            if not buttons or button.width() < 8:
                 return
             painter.save()
             # a name long enough to reach the button stops short of it,
@@ -238,8 +264,22 @@ def _sheet_header_class():
                 painter.drawLine(QPoint(cx, cy + 2), QPoint(cx + 3, cy - 1))
             painter.restore()
 
+        def _paint_key(self, painter, rect, button, buttons) -> None:
+            """Beside the â–¾, or in its place. A long name stops short of it."""
+            from .. import theme
+            right = button.left() - 2 if buttons else button.right()
+            place = QRect(right - self.KEY_W + 1, button.top(), self.KEY_W,
+                          button.height()).intersected(
+                              rect.adjusted(1, 1, -1, -1))
+            if place.width() < self.KEY_W - 2:
+                return
+            painter.fillRect(place, theme.NODE_HEADER)
+            paint_key(painter, place, theme.color("surface", "accent_text"))
+
         def sectionSizeFromContents(self, section):
             size = super().sectionSizeFromContents(section)
+            if section in self._view.key:
+                size.setWidth(size.width() + self.KEY_W)
             if getattr(self._view, "show_column_buttons", True):
                 size.setWidth(size.width() + self.BUTTON_W + self._grip() + 2)
             return size
@@ -270,8 +310,18 @@ def _sheet_header_class():
             if (event.type() == QEvent.ToolTip
                     and self._button_at(event.pos()) >= 0):
                 from ..data_table import show_tooltip
+                show_tooltip(event.globalPos(), "Filter this column"
+                             if self._view.values_only
+                             else "Sort and filter this column", self)
+                return True
+            if event.type() == QEvent.ToolTip \
+                    and (at := self.logicalIndexAt(event.pos())) \
+                    in self._view.key:
+                from ..data_table import show_tooltip
+                about = self.model().headerData(at, Qt.Horizontal,
+                                                Qt.ToolTipRole)
                 show_tooltip(event.globalPos(),
-                             "Sort and filter this column", self)
+                             f"{about}\n\n{self._view.key_text()}", self)
                 return True
             return super().viewportEvent(event)
 
@@ -294,6 +344,8 @@ class SpreadsheetView(QTableView):
     _host = None
     _flow = None
     _show_formulas = False
+    key: frozenset = frozenset()        # the columns marked with one
+    _first_entry = False
     _filters: dict = {}
     _filter_names: list = []        # the columns, as the filters count them
     _filtered_rows: frozenset = frozenset()
@@ -434,6 +486,10 @@ class SpreadsheetView(QTableView):
             old.dataChanged.disconnect(self._reapply_filter)
             old.freeze_changed.disconnect(self._apply_freeze)
             old.edit_refused.disconnect(self._edit_refused)
+            old.lock_changed.disconnect(self._lock_changed)
+            old.sheet_edited.disconnect(self.entry_made)
+            old.dataChanged.disconnect(self.follow_key)
+            old.modelReset.disconnect(self.follow_key)
         super().setModel(model)
         self._filters = {}
         self._filtered_rows = set()
@@ -462,6 +518,12 @@ class SpreadsheetView(QTableView):
             model.freeze_changed.connect(self._apply_freeze)
             self.follow_date_order()
             model.edit_refused.connect(self._edit_refused)
+            model.lock_changed.connect(self._lock_changed)
+            # before the owner of the grid hears of the edit and stores it
+            model.sheet_edited.connect(self.entry_made)
+            model.dataChanged.connect(self.follow_key)
+            model.modelReset.connect(self.follow_key)
+            self.key = self.key_columns()
             self._sync_column_widths()
             self._folded_rows = frozenset()
             self._apply_outline()
@@ -681,7 +743,15 @@ class SpreadsheetView(QTableView):
         pasted into an empty column of type Auto makes it a Text column,
         where 007 stays 007."""
         model = self.sheet_model()
-        if model.read_only:
+        if model.values_only:
+            why = model.why_not((r, c, cell) for r, line in zip(rows, block)
+                                for c, cell in zip(cols, line)
+                                if cell is not None)
+            if why:
+                self.say(f"{why} Nothing was pasted.")
+                return
+            text = ()       # the columns' types stay
+        elif model.read_only:
             return
         known, every = model.columnCount(), range(model.rowCount())
         text = [cols[i] for i in text
@@ -791,6 +861,16 @@ class SpreadsheetView(QTableView):
         mime.setHtml(block_to_html(values, marks))
         return mime
 
+    def table_on_show(self, title: str):
+        """The grid as its reader sees it, for an Excel file."""
+        return self.sheet_model().on_show(title, filtered=self._filtered_rows)
+
+    def save_as_excel(self) -> None:
+        """The whole grid, the way it looks here, as an Excel file."""
+        from ..table_save import save_table
+        node = self.host.source_node()
+        save_table(self, node.label if node is not None else "Table", node)
+
     def copy_selection_with_headers(self) -> None:
         """Like copy_selection, but with a column-header row on top — for
         pasting into a spreadsheet outside the app. With nothing selected,
@@ -821,13 +901,23 @@ class SpreadsheetView(QTableView):
 
     def delete_selection(self) -> None:
         model = self.sheet_model()
-        if model is not None and self.selected_block() is not None:
-            model.clear_cells(self.picked_cells())
+        if model is None or self.selected_block() is None:
+            return
+        cells = self.picked_cells()
+        why = model.why_not((r, c, "") for r, c in cells)
+        if why:
+            self.say(f"{why} Nothing was cleared.")
+            return
+        model.clear_cells(cells)
 
     def paste_clipboard(self) -> None:
         """Ctrl+V. Cells copied in this app bring their formulas and their
-        formats, a plain cell's "none" too, as Excel's do."""
-        self.paste_special()
+        formats, a plain cell's "none" too, as Excel's do. On a locked page
+        they bring what they show."""
+        if self.values_only:
+            self.paste_values()
+        else:
+            self.paste_special()
 
     def _text_columns(self, values, width: int) -> list[int]:
         """Which of the `width` columns that `values` from the clipboard go
@@ -873,7 +963,9 @@ class SpreadsheetView(QTableView):
         """Ctrl+D: fill the selection from its top row; with a single row
         selected, fill from the row above (like Excel)."""
         model = self.sheet_model()
-        block = self.selected_block() if model is not None else None
+        if not self.may_change():
+            return
+        block = self.selected_block()
         if block is None:
             return
         rows, cols = block
@@ -980,7 +1072,7 @@ class SpreadsheetView(QTableView):
     def _row_handle_double_clicked(self, section: int) -> None:
         run = self._hidden_run_after(section, rows=True)
         model = self.sheet_model()
-        if model is None or not self.editable:
+        if not (self.may_change() if run else self.editable):
             return
         if run:
             model.unhide_rows(run)
@@ -992,7 +1084,7 @@ class SpreadsheetView(QTableView):
     def _autosize_from_handle(self, section: int) -> None:
         run = self._hidden_run_after(section, rows=False)
         model = self.sheet_model()
-        if run and model is not None and self.editable:
+        if run and self.may_change():
             # the edge where columns are hidden: bring them back, as Excel
             model.unhide_columns(run)
             return
@@ -1379,6 +1471,8 @@ class SpreadsheetView(QTableView):
         if action is not None:
             if action.isEnabled():
                 action.trigger()
+            elif not self.actions.offers(action):
+                self.say(LOCKED)
             event.accept()
             return
         if event.matches(QKeySequence.Copy):
@@ -1566,6 +1660,64 @@ class SpreadsheetView(QTableView):
         self.follow_date_order()
         self.actions.refresh()
 
+    def key_columns(self) -> frozenset:
+        """The columns by which the input's rows are known: the ones set
+        under "Rows are known by", or else those that flograph chose
+        (core/sheet/naming.py)."""
+        model = self.sheet_model()
+        sheet = model.sheet if model is not None else None
+        if sheet is None or not sheet.wired or sheet.unplugged:
+            return frozenset()
+        from flograph.core.sheet.same_rows import known_by
+        wired = {*sheet.wired}
+        at = {name: c for c, name in enumerate(sheet.column_names())
+              if name in wired}
+        names = known_by(self.host.known_by(), [*at]) or sheet.known
+        if not names or self.host.input_rows() == 0:        # the wire is cut
+            return frozenset()
+        return frozenset(at[name] for name in names if name in at)
+
+    def key_text(self) -> str:
+        """What the key in a heading means, and how to have it in another
+        one, where that can be done."""
+        names = self.sheet_model().sheet.column_names()
+        *first, last = [names[c] for c in sorted(self.key)]
+        return (f"What you type beside these rows stays with its "
+                f"{', '.join(first)}{' and ' if first else ''}{last}." + (
+                    "" if self.values_only else
+                    " To go by another column, choose it in Properties, under "
+                    "Rows are known by."))
+
+    def entry_made(self, _data=None) -> None:
+        """Something is about to be stored that was typed in this grid."""
+        self._first_entry = not self.key
+
+    def follow_key(self, *_) -> None:
+        """Mark other columns as the ones that name the rows. When flograph
+        has just chosen them, with the first thing typed, say so once."""
+        had, self.key = self.key, self.key_columns()
+        if self.key == had:
+            return
+        self._sync_column_widths()
+        self.updateGeometries()         # frozen columns may be wider now
+        panes = self._frozen.panes().values() if self._frozen else ()
+        for table in (self, *panes):
+            table.horizontalHeader().viewport().update()
+        if self._first_entry and self.key and not self.host.known_by():
+            self._tell(self.key_text())
+        self._first_entry = False
+
+    def _tell(self, text: str) -> None:
+        """On the window's status line, or by the cell where there is none."""
+        from .menus import real_window
+        window = real_window(self)
+        while window is not None and not hasattr(window, "show_status"):
+            window = window.parentWidget()
+        if window is None:
+            self.say(text)
+        else:
+            window.show_status(text, 12000)
+
     def follow_date_order(self) -> None:
         """Read dates as this table's flow does (Graph.date_order), now and
         whenever that is changed. A card's grid is made before the card is
@@ -1595,8 +1747,39 @@ class SpreadsheetView(QTableView):
 
     @property
     def editable(self) -> bool:
+        """Whether everything of the table can be changed here."""
         model = self.sheet_model()
         return model is not None and not model.read_only
+
+    @property
+    def values_only(self) -> bool:
+        """Whether it is on a locked page: figures can be typed in, and
+        nothing else of the table changes (SheetModel.set_values_only)."""
+        model = self.sheet_model()
+        return model is not None and model.values_only
+
+    def may_change(self) -> bool:
+        """`editable`, for a way in that a locked page shows as well: there
+        it says why not."""
+        if self.values_only:
+            self.say(LOCKED)
+        return self.editable
+
+    def _lock_changed(self) -> None:
+        """The page was locked or unlocked. What only a command takes away
+        that isn't there now goes, and a column made wider to read it is as
+        wide as the table has it again."""
+        if self.values_only:
+            self.stop_painter()
+            self.remove_arrows()
+            self.set_show_formulas(False)
+            dialog = getattr(self, "_find_dialog", None)
+            if dialog is not None and shiboken6.isValid(dialog):
+                dialog.set_replace_mode(False)
+        else:
+            self._sync_column_widths()
+            self.apply_row_heights()
+        self.actions.refresh()
 
     def commit_open_editor(self) -> None:
         """Commit a cell still being typed into, before a command reads the
@@ -1854,8 +2037,7 @@ class SpreadsheetView(QTableView):
         """Whether the rows from `first` on are the user's own to sort, move
         or take out; says so where they aren't. Those of the table's input
         come back in its order with every run, and what was typed beside
-        them is joined to them by place (engine.merge_linked_sheet): moved
-        here, it would end up beside other rows."""
+        them with them (engine.merge_linked_sheet), so it can't be moved."""
         shown, known = self.sheet_model().rowCount(), self.host.input_rows()
         if first >= (shown if known is None else min(shown, known)):
             return True
@@ -2210,7 +2392,7 @@ class SpreadsheetView(QTableView):
 
     def rename_column(self, col: int) -> None:
         model = self.sheet_model()
-        if model is None or not 0 <= col < model.columnCount() or model.read_only:
+        if not self.may_change() or not 0 <= col < model.columnCount():
             return
         if not self.own_columns([col], "Rename it in a step before this one."):
             return
@@ -2569,20 +2751,26 @@ class SpreadsheetView(QTableView):
             self.cell_note(current, f"<b>{name}</b><br>{rule['hint']}")
 
     def _edit_refused(self, row: int, col: int, text: str, why: str) -> None:
-        """A Stop rule turned a typed value away: back into the cell with
-        the text still there to fix, and the reason beside it."""
+        """A Stop rule or a locked page turned a typed value away: back into
+        the cell with the text still there to fix, and the reason beside
+        it."""
         model = self.sheet_model()
         if model is None:
             return
+        if model.values_only and not self.isVisible():
+            return      # typed into the other grid of this table
         index = model.index(row, col)
 
         def again() -> None:
             if self.model() is not model:
                 return
             self.setCurrentIndex(index)
+            # not the widget with the focus: on a card or a tile that is the
+            # canvas, and what was typed was lost
+            SheetDelegate.last_editor = None
             self.edit(index)
-            from PySide6.QtWidgets import QApplication, QLineEdit
-            editor = QApplication.focusWidget()
+            from PySide6.QtWidgets import QLineEdit
+            editor = SheetDelegate.last_editor
             if isinstance(editor, (QLineEdit, CellEdit)):
                 editor.setText(text)
                 editor.selectAll()
@@ -2927,7 +3115,10 @@ class SpreadsheetView(QTableView):
         """Alt+Down, or a click on the ▾: the column's list, to pick from."""
         model = self.sheet_model()
         current = self.currentIndex()
-        if model is None or not current.isValid() or not self.editable:
+        if model is None or not current.isValid() \
+                or not (self.editable or self.values_only):
+            return
+        if self._says_why_not(current):
             return
         if model.column_choices(current.column())[0]:
             from .dropdown import open_choice_list
@@ -3381,6 +3572,8 @@ class SpreadsheetView(QTableView):
                 self.on_show([index.row()], [index.column()])):
             self.say(_OUT_OF_SIGHT)
             return True        # not False: Qt would look up what was typed
+        if trigger in _TRIES and self._says_why_not(index):
+            return True
         if trigger is None:
             return super().edit(index)
         if self._frozen is not None:
@@ -3388,6 +3581,15 @@ class SpreadsheetView(QTableView):
             if pane is not None:
                 return pane.edit(index, trigger, event)
         return super().edit(index, trigger, event)
+
+    def _says_why_not(self, index) -> bool:
+        """Whether a locked page keeps this cell as it is; says so."""
+        model = self.sheet_model()
+        why = (model.why_not([(index.row(), index.column(), "")])
+               if model is not None and index.isValid() else "")
+        if why:
+            self.say(why)
+        return bool(why)
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)

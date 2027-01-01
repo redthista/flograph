@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import string
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -41,6 +42,16 @@ def set_extra_date_formats(formats) -> None:
 
 def extra_date_formats() -> tuple[str, ...]:
     return _extra_date_formats
+
+
+# This PC's marks in a number: between the thousands and before the decimals.
+# For what is typed or pasted here as well, and for nothing that is stored.
+_number_marks: tuple[str, str] = ("", "")
+
+
+def set_number_marks(thousands: str, decimals: str) -> None:
+    global _number_marks
+    _number_marks = (thousands, decimals)
 
 
 def _iso(moment: "Optional[datetime]") -> Optional[str]:
@@ -89,6 +100,27 @@ def typed_date(text: str, copied: bool = False) -> str:
         except ValueError:
             continue
     return (date_cell(word) or text) if word.isdigit() else text
+
+
+def typed_number(text: str) -> str:
+    """What to store when `text` is typed or pasted among numbers: 45,000 as
+    this PC writes it becomes 45000. What reads as a number already stays, and
+    so does what isn't one here, such as 45,00 where a comma goes between the
+    thousands."""
+    thousands, decimals = _number_marks
+    word = text.strip()
+    if not decimals or is_formula(text) or read_number(word) is not None:
+        return text
+    if thousands.isspace():             # a thin one that no key types
+        word, thousands = re.sub(r"(?<=\d)\s(?=\d)", " ", word), " "
+    groups = (rf"\d{{1,3}}(?:{re.escape(thousands)}\d{{3}})+|"
+              if thousands else "")
+    if not re.fullmatch(rf"[+-]?(?:{groups}\d+)(?:{re.escape(decimals)}\d+)?",
+                        word):
+        return text
+    if thousands:
+        word = word.replace(thousands, "")
+    return word.replace(decimals, ".")
 
 
 _TRUEISH = {"true", "1", "yes", "y", "t"}
@@ -243,6 +275,21 @@ class Sheet:
     # The sheet as the user left it, if the wire was cut with nothing typed
     # since the input got other columns or rows (engine.cut_off).
     before: Optional["Sheet"] = None
+    # What the input had in its cells that the user typed over: {(row, its
+    # column): text}. It goes back there when the edit is stored, as the next
+    # run would do: by those cells the input's rows are known.
+    over: dict = field(default_factory=dict)
+    # The input's columns that name its rows, as flograph chose them when the
+    # first thing was typed beside one (naming.choose): what is typed there
+    # goes with that name (rows.py). Empty as long as nothing is chosen.
+    known: list = field(default_factory=list)
+    # The rows that have been out of the grid since something was typed beside
+    # them, the first one to go first: if two rows turn out to be one, the
+    # value typed last counts (same_rows.Found.twins).
+    away: list = field(default_factory=list)
+    # The user's cells in which the same was typed again, {(row, column)}: he
+    # says by it that the row is the right one. Not stored with the edit.
+    again: set = field(default_factory=set)
     # Found by the merge with the input, never saved. {a column that the input
     # has no more: the user's one whose formulas read it}: such a column stays,
     # with #REF! in its cells, and the node stops. And {a column that formulas
@@ -251,6 +298,12 @@ class Sheet:
     gone: dict = field(default_factory=dict)
     instead: dict = field(default_factory=dict)
     kept: list = field(default_factory=list)
+    # A formula before and after the input's columns moved, what there is to
+    # say of the user's rows (rows.Moved), and why the step stops for them: the
+    # grid says so at each #REF!. Never saved either.
+    reworded: tuple = ()
+    moved: Optional[object] = None
+    stops: str = ""
     # The helper tables wired into the node, for the Dropdown List dialog:
     # [{"input": "in2", "label": "Regions", "columns": [...]}]. Runtime
     # only — filled in when a grid is shown, never saved.
@@ -271,7 +324,27 @@ class Sheet:
         return self.rows[row][col]
 
     def set_cell(self, row: int, col: int, text) -> None:
-        self.rows[row][col] = "" if text is None else str(text)
+        text, name = "" if text is None else str(text), self.columns[col].name
+        if name in (self.wired or ()) and text != self.rows[row][col] \
+                and not self.unplugged:
+            self.over.setdefault((row, name), self.rows[row][col])
+        self.rows[row][col] = text
+
+    def type_cell(self, row: int, col: int, text: str) -> None:
+        """`set_cell` for what somebody has typed or pasted there."""
+        name = self.columns[col].name
+        if text.strip() and text == self.rows[row][col] and self.wired \
+                and name not in self.wired:
+            self.again.add((row, name))
+        self.set_cell(row, col, text)
+
+    def give_back(self) -> None:
+        """Put the input's own text back in the cells it was typed over in."""
+        at = {name: i for i, name in enumerate(self.column_names())}
+        for (row, name), text in self.over.items():
+            if row < self.n_rows and name in at:
+                self.rows[row][at[name]] = text
+        self.over = {}
 
     # --------------------------------------------------------------- notes
 
@@ -621,6 +694,9 @@ class Sheet:
             wired=None if self.wired is None else list(self.wired),
             unplugged=self.unplugged, gone=dict(self.gone),
             instead=dict(self.instead), kept=list(self.kept),
+            reworded=self.reworded, moved=self.moved, stops=self.stops,
+            over=dict(self.over), known=list(self.known),
+            away=list(self.away), again=set(self.again),
             before=self.before.copy() if self.before else None,
             helpers=[dict(h) for h in self.helpers],
         )
@@ -742,6 +818,21 @@ def parse_sheet(raw) -> Sheet:
 
     wired = parsed.get("wired")
     wired = [str(name) for name in wired] if isinstance(wired, list) else None
+    over = parsed.get("over")
+    over = {(entry[0], str(entry[1])): str(entry[2])
+            for entry in (over if isinstance(over, list) else ())
+            if isinstance(entry, list) and len(entry) == 3
+            and isinstance(entry[0], int)}
+    known = parsed.get("known")
+    known = [str(name) for name in known] if isinstance(known, list) else []
+    away = parsed.get("away")
+    away = [r for r in dict.fromkeys(away if isinstance(away, list) else ())
+            if type(r) is int and 0 <= r < len(rows)]
+    again = parsed.get("again")
+    again = {(entry[0], str(entry[1]))
+             for entry in (again if isinstance(again, list) else ())
+             if isinstance(entry, list) and len(entry) == 2
+             and type(entry[0]) is int}
     before = parsed.get("before")
     before = parse_sheet(before) if isinstance(before, dict) else None
 
@@ -769,7 +860,9 @@ def parse_sheet(raw) -> Sheet:
                  row_heights=_parse_row_heights(parsed.get("row_heights"),
                                                 len(rows)),
                  names=_parse_names(parsed.get("names")), wired=wired,
-                 unplugged=parsed.get("unplugged") is True, before=before)
+                 unplugged=parsed.get("unplugged") is True, before=before,
+                 over=over, known=known, away=away, again=again,
+                 stops=str(parsed.get("stops") or ""))
 
 
 def sheet_to_dict(sheet: Sheet) -> dict:
@@ -816,10 +909,19 @@ def sheet_to_dict(sheet: Sheet) -> dict:
                                    key=lambda kv: kv[0].casefold()))
     if sheet.wired is not None:
         out["wired"] = list(sheet.wired)
+    if sheet.known:
+        out["known"] = list(sheet.known)
+    if sheet.away:
+        out["away"] = list(sheet.away)
+    if sheet.again:
+        out["again"] = [[r, name] for r, name in sorted(sheet.again)]
     if sheet.unplugged:
         out["unplugged"] = True
     if sheet.before:
         out["before"] = sheet_to_dict(sheet.before)
+    if sheet.over:
+        out["over"] = [[r, name, text]
+                       for (r, name), text in sheet.over.items()]
     if sheet.row_heights:
         out["row_heights"] = [[r, int(h)] for r, h in
                               sorted(sheet.row_heights.items())]

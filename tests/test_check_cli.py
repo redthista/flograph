@@ -4,6 +4,7 @@ Run as a process of its own, as the window runs it. The update is played by
 saving a flow with an older Constant step than the one that is here.
 """
 import json
+import os
 import subprocess
 import sys
 import threading
@@ -11,7 +12,7 @@ import time
 
 import pytest
 
-from flograph import check_cli, cli
+from flograph import allowed, check_cli, cli
 from flograph.core import NodeRegistry, parse_spec
 from flograph.engine.check import (
     ALL_CURRENT, NO_RESULTS, SAVED_OVER, TOO_LATE, Finding, Report)
@@ -120,6 +121,68 @@ def test_a_bad_file_does_not_hide_the_good_one(make, tmp_path):
     done = run("bad.flograph", good)
     assert done.returncode == 2
     assert f"{good}: The update makes no difference" in done.stdout
+
+
+#: `flograph` with settings of its own: it looks into them for what was open
+#: before it began to ask.
+WITH_SETTINGS = """
+import os, sys
+from PySide6 import QtCore
+class Settings(QtCore.QSettings):
+    def __init__(self, *args):
+        super().__init__(os.path.join(os.environ["FLOGRAPH_USER_DIR"], "s.ini"),
+                         QtCore.QSettings.IniFormat)
+QtCore.QSettings = Settings
+from flograph.cli import main
+sys.exit(main())
+"""
+
+
+@pytest.fixture
+def asks(monkeypatch, tmp_path):
+    """Run the check of a flograph that asks before it opens a flow, and was
+    never used here."""
+    monkeypatch.setenv("FLOGRAPH_USER_DIR", str(tmp_path / "user"))
+    monkeypatch.delenv("FLOGRAPH_ASK")
+
+    def run(*args):
+        done = subprocess.run(
+            [sys.executable, "-c", WITH_SETTINGS, "check", *args], timeout=120,
+            capture_output=True, text=True, encoding="utf-8")
+        assert allowed._noted().since in (None, 0)
+        return done
+    return run
+
+
+def test_a_flow_that_is_not_known_here_is_not_checked(make, asks, tmp_path):
+    ran = tmp_path / "ran"
+    path = make("theirs", line=f"open({str(ran)!r}, 'w').close()")
+    ran.unlink(missing_ok=True)     # it ran here, to have a result
+    for options in ((), ("--own-code",)):
+        done = asks(path, *options)
+        assert done.returncode == 2, done.stderr
+        assert done.stdout.strip() == (
+            f"{path}: It was not saved on this PC and has not been opened "
+            f"here, so it was not checked. Open it in flograph once, or add "
+            f"--allow.")
+        assert not ran.exists()
+    assert "Budget: 150 is now 250" in asks(path, "--allow").stdout
+    # for that one time
+    assert asks(path).returncode == 2
+
+
+def test_one_that_was_opened_here_is(make, asks):
+    theirs, mine = make("theirs"), make("mine")
+    allowed.saved(mine, None)
+    done = asks(theirs, mine)
+    assert "Budget: 150 is now 250" in done.stdout
+    assert done.stdout.count("so it was not checked") == 1
+    assert done.returncode == 1
+
+
+def test_a_file_that_is_not_there_is_not_called_unknown(asks, tmp_path):
+    done = asks(str(tmp_path / "gone.flograph"))
+    assert "Can't open it." in done.stdout and "not saved" not in done.stdout
 
 
 def test_help_says_what_the_module_does():

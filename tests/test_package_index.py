@@ -117,12 +117,12 @@ class TestInstallingFromIt:
             "install", ["requests"],
             index=PackageIndex(MIRROR, "mirror.example.com"),
             environ={}, files=[])
-        assert argv[3:] == ["install", "--index-url", MIRROR,
+        assert argv[4:] == ["install", "--index-url", MIRROR,
                             "--trusted-host", "mirror.example.com", "requests"]
         upgrade = packages.build_command("upgrade", ["requests"],
                                          index=PackageIndex(MIRROR),
                                          environ={}, files=[])
-        assert upgrade[3:] == ["install", "--upgrade", "--index-url", MIRROR,
+        assert upgrade[4:] == ["install", "--upgrade", "--index-url", MIRROR,
                                "requests"]
 
     def test_pip_without_a_setting_reads_its_own(self, pip):
@@ -130,7 +130,7 @@ class TestInstallingFromIt:
         argv = packages.build_command("install", ["requests"],
                                       environ={"PIP_INDEX_URL": MIRROR},
                                       files=[])
-        assert argv[3:] == ["install", "requests"]
+        assert argv[4:] == ["install", "requests"]
 
     def test_uv_is_handed_what_pip_would_use(self, uv):
         argv = packages.build_command("install", ["requests"],

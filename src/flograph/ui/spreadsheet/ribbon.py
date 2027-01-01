@@ -22,6 +22,9 @@ the tab strip of a full ribbon and in the amber strip of a compact one.
 
 Double-click a tab, or press the chevron, to fold the ribbon down to its
 tabs (remembered per size); click a tab to open it again.
+
+On a locked page there are no tabs: the strip they are on has the few buttons
+for typing figures and looking, and Submit.
 """
 from __future__ import annotations
 
@@ -30,8 +33,8 @@ from typing import Callable, Optional
 from PySide6.QtCore import QPoint, QSettings, QSize, Qt, Signal
 from PySide6.QtGui import QColor, QPainter, QPolygon
 from PySide6.QtWidgets import (QButtonGroup, QFrame, QHBoxLayout, QLabel,
-                               QSizePolicy, QStackedWidget, QToolButton,
-                               QToolTip, QVBoxLayout, QWidget)
+                               QLayout, QSizePolicy, QStackedWidget,
+                               QToolButton, QToolTip, QVBoxLayout, QWidget)
 
 from .icons import AMBER, sheet_icon
 from flograph.ui import theme as _theme  # noqa: E402
@@ -85,6 +88,7 @@ QWidget#ribbon_pending {{ background: rgba(234,179,8,0.13);
     border-top: 1px solid rgba(234,179,8,0.45);
     border-bottom: 1px solid rgba(234,179,8,0.45); }}
 QLabel#ribbon_pending_text {{ color: #fde68a; font-size: {size}; }}
+#ribbon_few, #ribbon_few > QWidget {{ background: transparent; }}
 """
 
 
@@ -315,6 +319,18 @@ class SheetRibbon(QWidget):
         self._tab_group.idClicked.connect(self._tab_clicked)
         for button in self._tab_buttons:
             button.installEventFilter(self)
+        few = self._icon_row([
+            ("copy", ""), ("paste", ""), ("clear", ""), ("undo", ""),
+            ("redo", ""), ("find", "", self._fill_select_menu),
+            ("filter", ""), ("filter_clear", ""), ("save_excel", "")])
+        # in a tile too narrow for them the last are cut off, not Submit
+        few.layout().setSizeConstraint(QLayout.SetFixedSize)
+        self._few = _LooseStack()
+        self._few.setObjectName("ribbon_few")
+        self._few.addWidget(few)
+        self._few.hide()
+        self._locked = False
+        tabs.addWidget(self._few)
         tabs.addStretch(1)
 
         # Auto-apply always sits on the tab strip. Submit sits there too on
@@ -483,6 +499,7 @@ class SheetRibbon(QWidget):
             ("Check", [("next_problem", "Next Problem"),
                        ("select_problems", "Problem Cells"),
                        ("select_notes", "Cells with Notes")]),
+            ("Save", [("save_excel", "Excel File")]),
         ]
         view = [
             ("Freeze", [m("freeze_menu", "freeze", "Freeze"),
@@ -722,7 +739,8 @@ class SheetRibbon(QWidget):
 
     def _apply_collapsed(self) -> None:
         for kind, stack in self._stacks.items():
-            stack.setVisible(kind == self._active and not self._collapsed)
+            stack.setVisible(kind == self._active and not self._collapsed
+                             and not self._locked)
         self._fold.setIcon(sheet_icon(
             "chevron_down" if self._collapsed else "chevron_up"))
         self._fold.setToolTip("Show the ribbon" if self._collapsed
@@ -732,20 +750,29 @@ class SheetRibbon(QWidget):
         self._tab_buttons[index].setChecked(True)
         self._tab_clicked(index)
 
+    def _show_locked(self, locked: bool) -> None:
+        self._locked = locked
+        for part in (*self._tab_buttons, self._fold):
+            part.setVisible(not locked)
+        self._few.setVisible(locked)
+        self._apply_collapsed()
+
     def sync(self) -> None:
         """Re-read the host: held or live, and what is waiting."""
+        if self._view.values_only != self._locked:
+            self._show_locked(not self._locked)
         host = self._view.host
         can_hold = host.can_hold()
         held = can_hold and host.mode() == "submit"
         pending = host.pending_text() if held else ""
-        self._auto.setVisible(can_hold)
+        self._auto.setVisible(can_hold and not self._locked)
         self._submit.setVisible(held and (bool(pending)
                                           or not self._compact))
         self._discard.setVisible(bool(pending))
         self._pending.setVisible(bool(pending))
         if pending:
             self._pending_text.setText(
-                pending if self._compact else
+                pending if self._compact or self._locked else
                 f"{pending} — the flow is still using the table as it was "
                 "last submitted. Submit (F9) sends your edits on.")
             self._pending.setToolTip(

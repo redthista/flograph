@@ -225,6 +225,18 @@ def _copy_headers(p, r, c):
                       box.width() - 1.4, 3), _fill(BLUE, 200))
 
 
+def _save_excel(p, r, c):
+    p.setPen(_pen(c))
+    p.setBrush(Qt.NoBrush)
+    p.drawRoundedRect(QRectF(3, 2.5, 14, 9.5), 1.5, 1.5)
+    p.drawLine(QPointF(3, 6), QPointF(17, 6))
+    p.drawLine(QPointF(8, 2.5), QPointF(8, 9))
+    p.setPen(_pen(GREEN, 1.8))
+    p.drawLine(QPointF(12, 8.5), QPointF(12, 17))
+    p.drawLine(QPointF(9, 14), QPointF(12, 17))
+    p.drawLine(QPointF(15, 14), QPointF(12, 17))
+
+
 def _undo(p, r, c, flip=False):
     path = QPainterPath()
     path.moveTo(5, 9)
@@ -1247,7 +1259,7 @@ GLYPHS = {
     "select_problems": (_select_problems, FG),
     "paste_transpose": (_paste_transpose, FG),
     "cut": (_cut, FG), "copy": (_copy, FG),
-    "copy_headers": (_copy_headers, FG),
+    "copy_headers": (_copy_headers, FG), "save_excel": (_save_excel, FG),
     "undo": (_undo, FG), "redo": (_redo, FG),
     "row_above": (_row_above, FG), "row_below": (_row_below, FG),
     "row_delete": (_row_delete, FG),

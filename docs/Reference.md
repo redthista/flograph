@@ -19,7 +19,7 @@ work. Optional extras pull in what individual nodes need:
 | --- | --- | --- |
 | `matplotlib` | matplotlib | Show Plot, Chart per Value |
 | `plotly` | plotly | Show Plotly, Chart per Value (Plotly), Plotly Style, Plotly Table, Gantt Chart |
-| `excel` | openpyxl, python-calamine | Read File (Excel), Write Excel |
+| `excel` | python-calamine | a faster reader for Read File (Excel); Excel files can be read and written without it |
 | `parquet` | pyarrow, fastparquet | Read File (Parquet), Write Parquet |
 | `polars` | polars, fastexcel | the fast **polars** engine on Read File |
 | `geo` | geopandas, folium | maps in a web-view node |
@@ -287,10 +287,11 @@ duplicated.
 A finished page can be **locked** from its tab menu, and locked it *is* the
 dashboard: the tiles stop moving and resizing, the arranging chrome goes, and
 the page stops behaving like a canvas — no zoom, no wheel, no panning, no
-rubber band, no context menu. What stays is everything inside the tiles,
-which is the whole point of the distinction: slicers still filter, sliders
-still move, spreadsheets still take typing, a PDF still turns its pages, and
-any tile still maximises. **Scale to fit the window** sits beside the lock
+rubber band, and no menu but one to copy or save what a tile shows. What stays
+is everything inside the tiles, which is the whole point of the distinction:
+slicers still filter, sliders still move, a Table still takes figures (but its
+columns, rows and formulas can't be changed there), a PDF still turns its
+pages, and any tile still maximises. **Scale to fit the window** sits beside the lock
 and is independent of it: the page zooms as the window changes size so the
 same tiles stay framed, for when the screen a dashboard is opened on is not
 the screen it was built on. Both travel with the project.

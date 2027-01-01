@@ -235,18 +235,22 @@ def copy_picture(source: str) -> bool:
     as an Image node holds it — on the clipboard. False if it names no
     picture."""
     from PySide6.QtWidgets import QApplication
-    from flograph.core.images import resolve_source
-    if not str(source or "").strip():
-        return False
-    try:
-        data, _kind, _path = resolve_source(str(source))
-    except (OSError, ValueError):
-        return False
-    mime = picture_mime(data)
+    data, _kind = _picture_of(source)
+    mime = picture_mime(data) if data else None
     if mime is None:
         return False
     QApplication.clipboard().setMimeData(mime)
     return True
+
+
+def _picture_of(source) -> tuple[bytes, str]:
+    """`(the picture's own bytes, its kind)`, empty if it can't be read."""
+    from flograph.core.images import resolve_source
+    from .canvas.image_card import look_up
+    for _, _, found, _ in look_up(resolve_source, str(source or ""), None):
+        if found:
+            return found[:2]
+    return b"", ""
 
 
 def _figure_image(figure) -> Optional[QImage]:
@@ -314,12 +318,8 @@ def picture_as_base64(kind: str, value) -> Optional[str]:
     pasting into HTML, CSS, a Plotly layout or another Image node. A
     picture's own bytes as they are (a GIF stays animated); a chart as a
     PNG. None when there is no picture to give."""
-    from flograph.core.images import resolve_source
     if kind == "source":
-        try:
-            data, mime, _path = resolve_source(str(value or ""))
-        except (OSError, ValueError):
-            return None
+        data, mime = _picture_of(value)
         return to_data_uri(data, mime) if data else None
     picture = figure_picture(value)
     if picture is None:

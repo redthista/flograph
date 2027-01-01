@@ -16,7 +16,7 @@ import types
 from pathlib import Path
 
 import pytest
-from PySide6.QtWidgets import QMessageBox
+from PySide6.QtWidgets import QMenu, QMessageBox
 
 from flograph.core import NodeRegistry
 from flograph.ui import desktop_shortcut as ds
@@ -500,11 +500,12 @@ def window(qtbot, registry):
 
 class TestDialog:
     def test_the_file_menu_offers_it(self, window):
-        # the QAction has to stay referenced or PySide takes its menu with it
-        menu_actions = window._menu_root.actions()
-        file_action = next(a for a in menu_actions if a.text() == "&File")
+        # never action.menu(): PySide may take the menu down with it, and the
+        # window still has something to put in this one
+        menu = next(m for m in window.findChildren(QMenu)
+                    if m.title() == "&File")
 
-        entries = [a.text() for a in file_action.menu().actions()]
+        entries = [a.text() for a in menu.actions()]
 
         assert any("Desktop Shortcut" in text for text in entries)
 

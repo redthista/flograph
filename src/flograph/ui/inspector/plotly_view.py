@@ -19,6 +19,7 @@ import uuid
 import weakref
 
 from PySide6.QtCore import QUrl, Qt, Signal
+from PySide6.QtGui import QImage
 from PySide6.QtWidgets import QLabel, QVBoxLayout, QWidget
 
 from flograph.core import html as core_html
@@ -171,6 +172,7 @@ class PlotlyView(QWidget):
         # died can be reloaded without waiting for the next run
         self._path = None
         self._retried = False
+        self._loaded = False    # that file, by the view (see has_drawn)
         # (columns, rows, direction) for a stacked list — see
         # core.chart_grid. The host sets it from the node's own params.
         self._grid = (0, 0, DEFAULT_DIRECTION)
@@ -307,6 +309,7 @@ class PlotlyView(QWidget):
         # new content gets its own retry: one bad chart having killed the
         # renderer must not spend the next one's second chance
         self._retried = False
+        self._loaded = False
         view.load(QUrl.fromLocalFile(str(path)))
         self.placeholder.hide()
         view.show()
@@ -331,6 +334,18 @@ class PlotlyView(QWidget):
         view.hide()
         view.deleteLater()
 
+    def has_drawn(self) -> bool:
+        """Whether there is something to see: a page is loaded before what is
+        on it has been drawn, and until then it is one colour all over."""
+        if self.view is None or self.view.isHidden():
+            return True                 # words stand in its place
+        if not self._loaded:
+            return False
+        picture = self.view.grab().toImage().convertToFormat(
+            QImage.Format_RGB32)
+        pixels = bytes(picture.constBits())
+        return pixels != pixels[:4] * (len(pixels) // 4)
+
     def _fail(self, message: str) -> None:
         """Put a reason where the page should have been."""
         if self.view is not None:
@@ -339,6 +354,7 @@ class PlotlyView(QWidget):
         self.placeholder.show()
 
     def _on_load_finished(self, ok: bool) -> None:
+        self._loaded = True
         if not ok:
             self._fail(LOAD_FAILED)
             return
@@ -352,6 +368,7 @@ class PlotlyView(QWidget):
         view = self._ensure_view()
         if view is None:
             return
+        self._loaded = False
         view.load(QUrl.fromLocalFile(str(self._path)))
         self.placeholder.hide()
         view.show()

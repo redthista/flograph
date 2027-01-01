@@ -73,11 +73,19 @@ _HEADING_RE = re.compile(r"(<h[1-6][^>]*>)(.*?)(</h[1-6]>)", re.DOTALL)
 _TAGS_RE = re.compile(r"<[^>]+>|&[#0-9a-zA-Z]+;")
 
 
+#: What is known of a folder on a drive that hasn't answered.
+NO_ANSWER = "no answer"
+
+
 def nothing_to_show(folder: WikiFolder, state: str) -> str:
     """The page that stands in for a wiki whose folder can't be shown, or ""
-    if it can. `state` is what `docpages.folder_state` says of it."""
+    if it can. `state` is what `docpages.folder_state` says of it, or
+    `NO_ANSWER`."""
     if folder.why:
         return _NOT_YET.format(why=folder.why)
+    if state == NO_ANSWER:
+        return _NOT_YET.format(why=f"The drive or server with "
+                                   f"`{folder.path.strip()}` doesn't answer.")
     where = (f"in the step **{folder.giver}**, which gives it"
              if folder.giver else "under **Notes folder** in Properties")
     text = {"missing": _NO_FOLDER, "file": _A_FILE}.get(state, "")

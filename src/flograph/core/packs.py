@@ -175,7 +175,7 @@ class Pack:
         if not self.examples_dir.is_dir():
             return []
         return sorted(p for p in self.examples_dir.iterdir()
-                      if p.suffix in (".flograph", ".flowf"))
+                      if p.suffix.lower() in (".flograph", ".flowf"))
 
 
 def type_id_for(pack_id: str, stem: str, sub: Optional[str] = None) -> str:

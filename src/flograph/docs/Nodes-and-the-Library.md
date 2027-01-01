@@ -103,6 +103,13 @@ held until you Submit — see [[The Table Spreadsheet]].
   *append*, Write Excel with *add sheet* and Write SQLite take turns with it.
   Which branch comes first can differ from run to run. To fix the order, wire the steps'
   flow pins one after another.
+- **Write Excel** and **Write Excel (Sheets)** write text as text, also if it
+  begins with `=`. Tick **Text that begins with = is a formula** for a column of
+  formulas. Excel keeps 15 digits of a number, so a column of whole numbers with
+  a longer one, such as account numbers, goes in as text and in full. Excel
+  doesn't add up text: divide very large measurements first, for example to
+  millions, and they stay numbers. If the step fails or you stop it, the
+  workbook that was there stays as it was.
 - **Codes in a workbook:** a column with a code typed as text in it, such as
   `007` or `1E5`, stays text in every Excel step, and the Log says so. Other
   text that looks like a number, such as `1234`, is taken for a number by Read
@@ -242,7 +249,8 @@ files live.
 **Tools ▸ Manage Packages** installs, upgrades and uninstalls pip packages in
 flograph's own environment. Nodes run in-process, so a new install is
 importable from `run()` immediately — no restart. flograph's own core
-dependencies are protected from uninstall.
+dependencies are protected from uninstall. To install a package from a file, type
+its full path.
 
 **A private index.** Settings ▸ Packages takes an **Index URL** — a JFrog,
 Artifactory, Nexus or devpi mirror's `simple/` address — and any **Trusted
@@ -299,6 +307,8 @@ you install — `import sklearn` is `scikit-learn` — so the common mismatches
 are known, and anything else is marked as a guess. An import with a fallback
 (inside `try … except ImportError`) is listed as optional. Opening a flow
 that needs something missing shows a small notice in the corner that goes
-away by itself; Settings ▸ Packages turns it off. One limit: a package that
-pandas loads for itself, like openpyxl behind Read Excel, is never imported
-by the node, so it isn't listed.
+away by itself; Settings ▸ Packages turns it off. What one of flograph's own
+steps needs for the settings you chose is listed as well: openpyxl or
+python-calamine for a workbook, pyarrow or fastparquet for Parquet, the driver
+of a database whose address is written out. Where any one of several will do,
+one you have is enough. A flow that a **Run Flow** step starts isn't looked into.

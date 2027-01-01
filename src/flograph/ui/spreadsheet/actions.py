@@ -39,6 +39,27 @@ TYPE_HELP = {
 }
 
 
+#: What there is on a locked page: figures typed, pasted and cleared, handed in
+#: or taken back, and looking. A command that isn't named here is off there,
+#: and tests/test_table_locked_page.py asks whoever adds one which it is.
+ON_A_LOCKED_PAGE = frozenset("""
+    cut copy paste paste_values clear open_dropdown copy_headers save_excel
+    undo redo submit discard
+    find goto goto_special next_problem note_next
+    select_row select_col select_all select_formulas select_constants
+    select_blanks select_errors select_problems select_notes
+    filter filter_value filter_clear
+    hide_detail show_detail collapse_all expand_all fit fit_all
+""".split())
+
+#: What these do there, which is less than elsewhere
+_DOES_THERE = {
+    "copy": "Copy the selected cells, as the figures they show.",
+    "paste": "Paste figures at the selected cell, from Excel or Sheets too. "
+             "They go into cells that are there and hold no formula.",
+}
+
+
 def currency_format() -> dict:
     """Currency in the machine's own money: £ in the UK, € in France."""
     from PySide6.QtCore import QLocale
@@ -139,6 +160,7 @@ class SheetActions(QObject):
         self._rules: dict[str, Callable[[], bool]] = {}
         self._checks: dict[str, Callable[[], bool]] = {}
         self._watched_stack = None
+        self._locked = False
         self._build()
         self.refresh()
 
@@ -152,6 +174,11 @@ class SheetActions(QObject):
 
     def names(self) -> list[str]:
         return list(self._actions)
+
+    def offers(self, action: QAction) -> bool:
+        """Whether this command is there at all, which on a locked page few
+        are."""
+        return action.isVisible()
 
     def for_key(self, event) -> Optional[QAction]:
         """The action a key press triggers, or None. Matches the way a key
@@ -231,6 +258,9 @@ class SheetActions(QObject):
         def edit() -> bool:
             return v.editable
 
+        def typing() -> bool:       # on a locked page as well
+            return v.editable or v.values_only
+
         def picked() -> bool:
             return v.editable and bool(v.selected_rows())
 
@@ -241,7 +271,7 @@ class SheetActions(QObject):
         self._add("cut", "Cut", "cut",
                   "Copy the selected cells and clear them.",
                   v.cut_selection, keys=["Ctrl+X"], keyed=False,
-                  enabled=picked)
+                  enabled=lambda: typing() and bool(v.selected_rows()))
         self._add("copy", "Copy", "copy",
                   "Copy the selected cells. Pasted back into this grid, "
                   "formulas come with them and adjust to where they land; "
@@ -252,12 +282,12 @@ class SheetActions(QObject):
                   "Paste at the selected cell. Paste from Excel or Sheets "
                   "too; the grid grows to fit.",
                   v.paste_clipboard, keys=["Ctrl+V"], keyed=False,
-                  enabled=edit)
+                  enabled=typing)
         self._add("paste_values", "Paste Values", "paste_values",
                   "Paste what the copied cells show, not their formulas — "
                   "the numbers stay put when the cells they came from "
                   "change.",
-                  v.paste_values, keys=["Ctrl+Shift+V"], enabled=edit,
+                  v.paste_values, keys=["Ctrl+Shift+V"], enabled=typing,
                   short="Values")
         self._add("paste_special", "Paste Special…", "paste_special",
                   "Paste with choices: values or formulas, add, subtract, "
@@ -331,6 +361,13 @@ class SheetActions(QObject):
                   "copies the whole table.",
                   v.copy_selection_with_headers, keys=["Ctrl+Shift+C"],
                   short="With Headers")
+        self._add("save_excel", "Save as Excel…", "save_excel",
+                  "Save the whole table as an Excel file, the way it looks "
+                  "here. The cells have what the formulas come to; rows and "
+                  "columns that are hidden or filtered out are left out.",
+                  v.save_as_excel,
+                  enabled=lambda: bool(model()) and model().columnCount() > 0,
+                  short="Excel File")
 
         # ---- undo (the host's stack: the app's on a card, the dialog's own)
         self._add("undo", "Undo", "undo",
@@ -470,7 +507,7 @@ class SheetActions(QObject):
                   short="Problems")
         self._add("open_dropdown", "Open Cell's List", None,
                   "Open the dropdown of a cell in a column with a list.",
-                  v.open_cell_dropdown, keys=["Alt+Down"], enabled=edit)
+                  v.open_cell_dropdown, keys=["Alt+Down"], enabled=typing)
 
         # ---- smart insert/delete (the keys Excel puts on Ctrl++ / Ctrl+-)
         self._add("insert_smart", "Insert", None,
@@ -487,7 +524,8 @@ class SheetActions(QObject):
                   "Empty the selected cells. Rows and columns stay where "
                   "they are.",
                   v.delete_selection, keys=["Delete"], keyed=False,
-                  enabled=picked, short="Clear")
+                  enabled=lambda: typing() and bool(v.selected_rows()),
+                  short="Clear")
         self._add("fill_down", "Fill Down", "fill_down",
                   "Copy the top cell of the selection into the cells below "
                   "it, adjusting formulas row by row (=A1 becomes =A2, =A3…). "
@@ -1018,19 +1056,39 @@ class SheetActions(QObject):
 
     def refresh(self) -> None:
         """Re-read which commands apply right now."""
+        self._view.follow_key()
         self._view._answers = {}        # see view._once_a_refresh
         try:
             self._read_again()
         finally:
             self._view._answers = None
 
+    def _follow_lock(self) -> None:
+        """Few commands are there on a locked page."""
+        locked = self._view.values_only
+        if locked == self._locked:
+            return
+        self._locked = locked
+        for name, action in self._actions.items():
+            action.setVisible(not locked or name in ON_A_LOCKED_PAGE)
+        for name, body in _DOES_THERE.items():
+            action = self._actions[name]
+            if not locked:
+                body = action.property("explanation")
+            action.setToolTip(tip(action.text(), body, action.shortcut()
+                                  .toString(QKeySequence.NativeText)))
+            action.setStatusTip(body)
+
     def _read_again(self) -> None:
         self._watch_stack()
-        for name, rule in self._rules.items():
+        self._follow_lock()
+        for name, action in self._actions.items():
+            rule = self._rules.get(name)
             try:
-                self._actions[name].setEnabled(bool(rule()))
+                action.setEnabled(self.offers(action)
+                                  and (rule is None or bool(rule())))
             except (IndexError, RuntimeError):
-                self._actions[name].setEnabled(False)
+                action.setEnabled(False)
         # say how many: "Delete 3 Rows" is what will happen, "Delete Rows"
         # leaves the user to count
         rows = len(self._view.target_rows()) or 1

@@ -17,6 +17,7 @@ No Qt, and pandas only inside the functions that are handed a column.
 from __future__ import annotations
 
 import re
+from contextlib import suppress
 
 from . import clock
 from .losses import mark, showing
@@ -1297,7 +1298,51 @@ def _worked_out(used, text, made):
     """What pandas makes of a piece of a formula. It hands out the cells of the
     table itself, and `inplace=True` in a formula would write into those. The
     columns that are named here copy themselves before anything does."""
-    return used.eval(text, resolvers=[made, dict(used.items())])
+    text, texts = _apart(text)
+    return used.eval(text, resolvers=[made | texts, dict(used.items())])
+
+
+def _apart(text: str) -> tuple:
+    """(the formula, {name: text}) with a name in place of each text that has
+    a backtick in it. The headings have names of their own by now, and pandas
+    would take what lies between two of these backticks for one more."""
+    import ast
+
+    texts: dict = {}
+    if "`" not in text:
+        return text, texts
+    tree = ast.parse(_in_words(text), mode="eval")
+
+    def named(value):
+        name = f"_text_{len(texts)}"
+        texts[name] = value
+        return ast.Name(name)
+
+    class Name(ast.NodeTransformer):
+        def visit_Constant(self, part):
+            if not isinstance(part.value, str) or "`" not in part.value:
+                return part
+            return named(part.value)
+
+        def visit_List(self, part):
+            """One name for all of it: pandas 3.1 stops at a list with
+            nothing but one name in it."""
+            if "`" in ast.unparse(part):
+                with suppress(ValueError):      # not texts and numbers alone
+                    return named(list(ast.literal_eval(part)))
+            return self.generic_visit(part)
+
+        visit_Tuple = visit_List
+
+    return ast.unparse(Name().visit(tree)), texts
+
+
+def _in_words(text: str) -> str:
+    """The formula with `and` for & and `or` for |, as pandas reads them."""
+    from .column_refs import segments
+
+    return "".join(chunk if quoted else chunk.replace("&", " and ").replace(
+        "|", " or ") for chunk, quoted in segments(text)).strip()
 
 
 def _mixed(why):
@@ -1394,11 +1439,8 @@ def _checked(used, columns, text, ctx, fresh=False):
 
     from . import formulas
     from .amounts import amounts, look
-    from .column_refs import segments
 
-    plain = "".join(chunk if quoted else chunk.replace("&", " and ").replace(
-        "|", " or ") for chunk, quoted in segments(text))
-    plain = plain.strip()
+    plain = _in_words(text)
     try:
         tree = ast.parse(plain, mode="eval")
     except SyntaxError:             # pandas will say

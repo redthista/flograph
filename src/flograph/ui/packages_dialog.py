@@ -391,6 +391,7 @@ class PackagesDialog(QDialog):
                              f"command line)")
         self._set_busy(True)
         process = QProcess(self)
+        process.setWorkingDirectory(packages.working_folder())
         if secret_env:
             # the login rides in the installer's environment, which only
             # this user can read — never in argv, which anyone can

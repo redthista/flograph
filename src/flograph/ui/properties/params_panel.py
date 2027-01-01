@@ -30,12 +30,14 @@ from PySide6.QtWidgets import (
     QVBoxLayout, QWidget,
 )
 
+from flograph import places, sources
 from flograph.core import Graph, ParamSpec, dates, headings, varlinks
 from flograph.core.params import controllers
 
 from . import var_completion
 from .colour_row import ColourRow
 from .flow_panel import FlowPanel
+from .where_found import WhereFound
 from ..canvas.node_item import card_kind
 from ..controls import UNCAPPED_TEXT, follow_order
 from ..edit_commands import goes_to_the_flow
@@ -479,6 +481,8 @@ class ParamsPanel(QWidget):
         # param name (or _LABEL_ROW) -> its row; section title -> its heading
         self._rows: dict[str, QTreeWidgetItem] = {}
         self._sections: dict[str, QTreeWidgetItem] = {}
+        self._where = WhereFound(self, self._use_another, self._make_room)
+        self.tree.header().sectionResized.connect(self._make_room_again)
         # Set while the panel itself expands or folds a section (restoring
         # the remembered state, or opening one to show a search match), so
         # only a person's click is remembered.
@@ -538,6 +542,7 @@ class ParamsPanel(QWidget):
 
     def _clear(self) -> None:
         self._sticky.hide()
+        self._where.clear()
         self.tree.clear()
         self._setters = {}
         self._rows = {}
@@ -626,6 +631,9 @@ class ParamsPanel(QWidget):
                 widget, setter = self._make_bound_widget(spec, value)
             else:
                 widget, setter = self._make_widget(spec, value)
+            if (spec.type in ("file_open", "folder_open", "file_save")
+                    or sources.named_in_text(node.type_id) == spec.name):
+                widget = self._where.below(widget, spec.name)
             self._setters[spec.name] = setter
             parent = None
             if spec.section:
@@ -651,6 +659,7 @@ class ParamsPanel(QWidget):
         self.expand_all.setVisible(bool(self._sections))
         self.collapse_all.setVisible(bool(self._sections))
         self._apply_filter()
+        self.look_for_files()
 
     # ------------------------------------------------------------ sections
 
@@ -1078,6 +1087,38 @@ class ParamsPanel(QWidget):
         item.setSizeHint(1, QSize(widget.sizeHint().width(), height))
         return item
 
+    def _make_room(self, line: QLabel, width: int = 0) -> None:
+        """For the line under a path, which has more or less to say by now, or
+        a column of this `width` to say it in."""
+        for item in self._rows.values():
+            host = self.tree.itemWidget(item, 1)
+            if host is not None and host.isAncestorOf(line):
+                line.setMinimumHeight(0)    # or it asks for no less than that
+                line.setFixedHeight(line.heightForWidth(
+                    width or self.tree.columnWidth(1)))
+                item.setSizeHint(1, host.sizeHint())
+                self.tree.doItemsLayout()
+                return
+
+    def _make_room_again(self, column: int, _old: int, width: int) -> None:
+        for line in self._where.lines.values():
+            if column == 1 and not line.isHidden():
+                self._make_room(line, width)
+
+    def look_for_files(self) -> None:
+        """Say below each path where its file is, if there is something to
+        say. After a run too: the step may have read another one."""
+        if self._node_id in self._graph.nodes:
+            record = self._cache and self._cache.reads.get(self._node_id)
+            node = self._graph.node(self._node_id)
+            self._where.ask(self._graph, node, sources.as_read(
+                self._graph.place, record))
+
+    def _use_another(self, setting: str, path: str, another: str) -> None:
+        node = self._graph.node(self._node_id)
+        self._commit(setting, places.with_another(
+            node, setting, path, another, self._graph.place), merge=False)
+
     # -------------------------------------------------------------- widgets
 
     def _make_widget(self, spec: ParamSpec, value: Any):
@@ -1203,7 +1244,9 @@ class ParamsPanel(QWidget):
             def pick() -> None:
                 from ..file_start import remember, start_path
                 start = start_path(edit.text(),
-                                   folder=spec.type == "folder_open")
+                                   folder=spec.type == "folder_open",
+                                   place=self._graph.place,
+                                   to_write=spec.type == "file_save")
                 if spec.type == "file_open":
                     path, _ = QFileDialog.getOpenFileName(
                         self, spec.label or name, start)
@@ -1904,8 +1947,7 @@ class ParamsPanel(QWidget):
         row.setContentsMargins(0, 0, 0, 0)
         edit = QLineEdit(str(value or ""))
         edit.setMaxLength(UNCAPPED_TEXT)  # a wide table's column list is long
-        if spec.placeholder:
-            edit.setPlaceholderText(spec.placeholder)
+        edit.setPlaceholderText(self._if_empty(spec))
         edit.textEdited.connect(
             lambda v, owner=self._node_id: self._commit_typed(name, v, owner))
         # leaving the field (focus-out or Enter) is a settled
@@ -1925,6 +1967,18 @@ class ParamsPanel(QWidget):
         row.addWidget(edit, 1)
         row.addWidget(pick)
         return host, self._line_setter(edit)
+
+    def _if_empty(self, spec: ParamSpec) -> str:
+        """The grey text of an empty box of columns: for the rows of a Table,
+        the ones that flograph has chosen."""
+        node = self._graph.node(self._node_id)
+        if node.type_id == "flograph.io.table" and spec.name == "known_by":
+            from ..spreadsheet.binding import key_in
+            chosen = key_in(node.params.get("draft")
+                            or node.params.get("data"))
+            if chosen:
+                return f"{', '.join(chosen)}, chosen by flograph"
+        return spec.placeholder or ""
 
     def _make_node_ref_widget(self, spec: ParamSpec, value: Any):
         """Combo of the graph's nodes whose card kind matches spec.ref_kind,
@@ -2248,6 +2302,13 @@ class ParamsPanel(QWidget):
                 return
         if name in self._setters:
             self._setters[name](value)
+        if name in ("data", "draft") and "known_by" in self._rows:
+            box = self.tree.itemWidget(self._rows["known_by"], 1)
+            for edit in box.findChildren(QLineEdit):
+                edit.setPlaceholderText(self._if_empty(
+                    node.spec.param("known_by")))
+        if name in self._where.lines:
+            self.look_for_files()
         item = self._rows.get(name)
         spec = node.spec.param(name) if item is not None else None
         if spec is not None:

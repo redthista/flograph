@@ -298,9 +298,9 @@ def test_after_a_filter_that_was_only_tried():
     again = stored_again(shown)
     assert [row[3] for row in again.rows] == ["2"]
     assert merge_linked_sheet(sheet_from_dataframe(INPUT), again) == merge_linked_sheet(sheet_from_dataframe(INPUT), stored)
-    assert not any("".join(row[:3]) for row in again.before.rows)       # the input's figures are not kept twice
+    assert [row[:3] for row in again.before.rows] == [["1", "3", "10"], ["2", "4", "20"]]    # the rows are known by them
     # nothing to keep: the same table, or nothing typed beside it
-    for other in (INPUT, INPUT * 2):
+    for other in (INPUT, INPUT * 7):
         cut_off(shown := merge_linked_sheet(sheet_from_dataframe(other), stored), stored)
         assert shown.before is None
     bare = merge_linked_sheet(sheet_from_dataframe(INPUT), sheet("Id Qty Price"))
@@ -372,6 +372,7 @@ def test_what_stands_beside_rows_that_a_filter_took_out():
         assert out["columns"][2].pop("width") == 222 and out == want
         out = edit_behind_the_filter([typed, wider, typed], held)
         assert [row[2] for row in out["rows"]] == ["new", *"bcde"] and out["columns"][2].pop("width") == 222
+        assert out.pop("known") == ["Id"]       # chosen with the first word typed
         assert {key: out[key] for key in out if key != "rows"} == {key: want[key] for key in want if key != "rows"}
 
 
@@ -436,7 +437,7 @@ def test_a_column_from_before_the_wire_was_cut(registry):
     """It stays as the user's own, with old figures beside new rows."""
     spec = registry.get("flograph.io.table")
     data = {"version": 2, "columns": [{"name": n} for n in ("Id", "Price", "Note", "Total")], "wired": ["Id", "Price"],
-            "unplugged": True, "rows": [["A", "10", "x", "=B1*2"], ["B", "20", "", "=B2*2"]]}
+            "known": ["Id"], "unplugged": True, "rows": [["A", "10", "x", "=B1*2"], ["B", "20", "", "=B2*2"]]}
     ctx = FakeContext({**spec.default_params(), "data": json.dumps(data)})
     compile_run(spec.source, "t")(ctx, table=pd.DataFrame({"Id": ["B", "A"]}))
     assert len(ctx.losses) == 1 and "no column 'Price'" in ctx.losses[0] and "Delete it here" in ctx.losses[0]

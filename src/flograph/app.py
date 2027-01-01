@@ -29,20 +29,12 @@ def _claim_windows_identity() -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
-    if _matplotlib_available():
-        import matplotlib
-        matplotlib.use("QtAgg")  # before any pyplot import, GUI-safe backend
-
-    from PySide6.QtCore import Qt
-    from PySide6.QtCore import QSettings, QTimer
+    from PySide6.QtCore import QSettings, Qt, QTimer
     from PySide6.QtWidgets import QApplication
 
-    from flograph.core import NodeRegistry
-    from flograph.paths import user_data_dir, user_nodes_dir
-    from flograph.ui import window_frame
-    from flograph.ui.mainwindow import MainWindow
-    from flograph.ui.theme import apply_theme, stored_pref
+    from flograph import opening
 
+    argv = sys.argv if argv is None else argv
     # must be set before the QApplication exists: the Show Plotly card embeds
     # Qt WebEngine, which needs shared GL contexts to composite
     QApplication.setAttribute(Qt.AA_ShareOpenGLContexts)
@@ -54,41 +46,79 @@ def main(argv: list[str] | None = None) -> int:
     )
     claim_chromium_dirs()
     claim_engine_logging()
-    app = QApplication.instance() or QApplication(sys.argv if argv is None else argv)
+    app = QApplication.instance() or QApplication(argv)
     app.setApplicationName("flograph")
     app.setOrganizationName("flograph")
     # the desktop-file name is what a Linux dock matches a window against, so
     # the running app sits under its own launcher rather than beside it
     app.setDesktopFileName("flograph")
     _claim_windows_identity()
+    from flograph.ui import window_frame
+    from flograph.ui.splash import show_splash
+    from flograph.ui.theme import apply_theme, stored_pref
     app.setWindowIcon(window_frame.app_icon())
     apply_theme(app, stored_pref(QSettings("flograph", "flograph")))
+    file = opening.asked_for(argv[1:])
+    splash = show_splash(file)
+
+    # Only now what takes the time: the window, and all it stands on.
+    if _matplotlib_available():
+        import matplotlib
+        matplotlib.use("QtAgg")  # before any pyplot import, GUI-safe backend
+    from flograph import allowed
+    from flograph.core import NodeRegistry
+    from flograph.paths import user_data_dir, user_nodes_dir
+    from flograph.ui.mainwindow import MainWindow
 
     registry = NodeRegistry()
     registry.load_builtins()
     registry.load_user_nodes(user_nodes_dir())
     registry.load_installed_packs(user_data_dir())
 
+    # before the window writes anything to the settings: they tell whether
+    # flograph has been used here, and for which flows
+    allowed.begin(QSettings("flograph", "flograph"))
     window = MainWindow(registry)
     window.resize(1400, 900)
     window.show()
+    if not file:
+        _offer_what_was_open(window)
+    splash.finish(window)
+    del splash
     window.watch_for_stalls()
     window.start_recovery()
-
-    args = app.arguments()[1:]
-    project = next((a for a in args if a.endswith(".flograph")), None)
-    if project:
-        window.open_path(project, confirm=False)
-    elif window.start_screen_on_launch:
-        # nothing named to open: offer what was open last rather than an
-        # empty canvas (O1)
-        window.show_start_screen()
-    # once the window is up and answering, so the question has something
-    # to sit in front of
-    QTimer.singleShot(0, window.offer_recovery)
+    # once the window is up and answering, so that a question has something to
+    # sit in front of, and the picture is not in front of the question
+    view = opening.view_asked_for(argv[1:])
+    QTimer.singleShot(0, lambda: _begin(window, file, view))
     code = app.exec()
     _tear_down(window)
     return code
+
+
+def _begin(window, file: str, view: str = "") -> None:
+    """Open the flow that was asked for, and offer what an earlier session
+    left unsaved."""
+    from flograph.ui import ask_first
+
+    def go_on() -> None:
+        if file and ask_first.nothing_is_open(window) \
+                and not window.front_page_visible:
+            _offer_what_was_open(window)
+        window.offer_recovery()
+    try:
+        # It can take that long that somebody has begun something else by
+        # then: `open_path` asks before that is lost.
+        if file:
+            window.open_path(file, view=view)
+    finally:
+        ask_first.when_answered(window, go_on)
+
+
+def _offer_what_was_open(window) -> None:
+    """The start screen, rather than an empty canvas (O1)."""
+    if window.start_screen_on_launch:
+        window.show_start_screen()
 
 
 def _tear_down(window) -> None:

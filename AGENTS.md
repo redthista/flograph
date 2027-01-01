@@ -110,6 +110,38 @@ flograph
   shows or reads them asks `ScheduleWatch.on` first, so that with it off there
   is no way in and Windows isn't asked. They can't be turned off while this PC
   still has one.
+- **A flow can open as an app** (`ui/app_view.py`): its pages, locked, with
+  Refresh. A new command of the window is off there until it is in
+  `app_view.MENU`, and only `AppView.sync` enables or disables one. A new step
+  that asks a database or the web, or sends something, goes in
+  `engine/asking.py`: Refresh asks the first each time, and never the second
+  (`test_refresh_asks_again.py`).
+- **To load a flow is to run its code.** So nobody loads one, or makes what lies
+  beside it importable, before `ui/ask_first.py` has a yes or `allowed.known` a
+  reason why none is needed; `flograph run` takes being named for one.
+  `test_who_loads_flows.py` lists who may. What the page says is read by
+  `what_it_runs.py`, which runs nothing. `FLOGRAPH_ASK=off` stops the question;
+  the tests set it.
+- **Where a path in a flow leads is `places.here`'s to say**, on a thread. A
+  name without a folder starts from `Graph.place.base`, to read and to write,
+  and not from the working folder. A step is given its paths that way
+  (`places.settle`); a card, or whatever else reads a file of a flow, has to
+  ask.
+- **What a page changes goes through `window.page_stack`**, not the undo stack.
+  In the app view `keeping.kind_of` tells a pick, which is forgotten, from an
+  entry, which is kept. What is neither is refused there, so a new card or
+  setting that readers use goes in `keeping._SHOWS` or `_PUT_IN`.
+- **On a locked page a Table takes figures only.** A new grid command goes in
+  `spreadsheet/actions.ON_A_LOCKED_PAGE` or is off there, and
+  `test_table_locked_page.py` wants to know which.
+- **A value becomes a cell of Excel in `core/excel_cells.py`** and nowhere else:
+  what a table saves and what Write Excel writes keep to the same rules. Saving
+  a table, from wherever it is shown, goes through `ui/table_save.py`, and a
+  whole page through `ui/dashboard/page_export.py`.
+- **A save may meet a file that somebody else saved** (`engine/meanwhile.py`).
+  Their results are taken over, the newer of two (`engine/take_over.py`); their
+  settings are never merged, the user is asked. Every save plan of the window
+  goes through `Keeping.add_to`.
 
 ## Node contract
 
@@ -120,7 +152,7 @@ Every node script must define:
 - Keys and passwords: `secrets.py` knows which text is one. A result holding a known one is never written to a project (`cache_persistence.KeepOut`), and text bound for an AI service goes through `secrets.hide`.
 - How a result is laid out in the project file is `engine/blobs.py`, and only that: it is read with `blobs.load` or, to search it, `blobs.chunks`, never by looking at its first bytes somewhere else. Saved files name `blobs.stored_text` and `cache_persistence._with_post_script`, so neither may move. pyarrow is a benefit and never a requirement: a project saved with it opens without it (`tests/test_blobs.py` does so with the import blocked).
 - Per-instance **Drop Output** (`NodeInstance.drop_output`, rules in `core/drop_output.py`): on, the engine drops the value after the last reader in the run (`scheduler._hold/_consumed/_release`), `released` marks it (runtime only), and `build_plan._with_released` re-runs it when a planned reader or an aimed run needs it. Clean-but-uncached is a real state now — don't "fix" it by dirtying.
-- `version` is the node type's own edition, shown in the properties panel and the library tooltip. **Bump it whenever you change a node's params or behaviour.** It is the only way a user can tell the node in front of them from the one it replaced: the package version cannot, since two checkouts of one release carry the same number, and a node file copied into a user-nodes folder carries no package version at all. New nodes start at `"1.0"`; a test fails if a builtin has none. A correction in shared code (`core/`, mostly) changes no script, so files would go on showing the old result as current: raise the version of every step it reaches as well, and where a wrong result is put right add an entry to `core/corrections.py`, which users read. `tests/test_helper_reach.py` fails until somebody has decided, and names the steps; `python scripts/helper_reach.py` renews its record. A new builtin also goes in one of the lists in `engine/check_steps.py`, which say what the check after an update may run, and gets a line in `core/node_words.py`: the everyday words it is found by ("vlookup" is Join). Never put those in the script, and never a word that isn't true of the node. One that does something outside the flow (sends, uploads, runs a command) needs a line in `engine/outline._sends`: whoever sets a time for the flow is told what it will do.
+- `version` is the node type's own edition, shown in the properties panel and the library tooltip. **Bump it whenever you change a node's params or behaviour.** It is the only way a user can tell the node in front of them from the one it replaced: the package version cannot, since two checkouts of one release carry the same number, and a node file copied into a user-nodes folder carries no package version at all. New nodes start at `"1.0"`; a test fails if a builtin has none. A correction in shared code (`core/`, mostly) changes no script, so files would go on showing the old result as current: raise the version of every step it reaches as well, and where a wrong result is put right add an entry to `core/corrections.py`, which users read. `tests/test_helper_reach.py` fails until somebody has decided, and names the steps; `python scripts/helper_reach.py` renews its record. Where it reaches only a few steps of a kind, and their settings tell which, mark those in `cache_persistence._corrected` instead, and the others stay up to date. A new builtin also goes in one of the lists in `engine/check_steps.py`, which say what the check after an update may run, and gets a line in `core/node_words.py`: the everyday words it is found by ("vlookup" is Join). Never put those in the script, and never a word that isn't true of the node. One that does something outside the flow (sends, uploads, runs a command) needs a line in `engine/outline._sends`: whoever sets a time for the flow is told what it will do.
 - Optional `PARAMS` list of dicts with `name`, `type`, `default`, etc.
 - Optional port option `suggest` (inputs only): node type ids that usually feed the port. It ranks the palette a dropped wire opens (`core/wire_fit.py`) and picks the port the new node is wired by; it never limits wiring. Every style input names its style node — a new style consumer should too (`test_wire_fit.py` checks each id resolves).
 - `def run(ctx, **inputs) -> dict`: returns dict keyed by output port names

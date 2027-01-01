@@ -19,6 +19,7 @@ from PySide6.QtWidgets import (
     QTableView, QToolButton, QVBoxLayout, QWidget,
 )
 
+from flograph import sources
 from flograph.core import perf
 from flograph.core import NodeInstance, PortSpec, PortType
 from flograph.core.links import link_label, source_id
@@ -2093,6 +2094,8 @@ class NodeItem(QGraphicsObject):
                 reload=self._table_source)
             dialog.on_apply = self._commit_table_data
             if dialog.exec():
+                if self._table_widget is not None:
+                    self._table_widget.entry_made()
                 self._commit_table_data(dialog.sheet_dict())
         finally:
             if dialog is not None:
@@ -2418,8 +2421,9 @@ class NodeItem(QGraphicsObject):
     def _wiki_folder(self):
         from flograph.engine.introspect import wiki_folder
         scene = self.scene()
-        return wiki_folder(getattr(scene, "graph", None),
-                           getattr(scene, "output_cache", None), self.node)
+        return wiki_folder(
+            getattr(scene, "graph", None), getattr(scene, "output_cache", None),
+            self.node)._replace(place=self._place())
 
     def _build_wiki_widget(self) -> None:
         from ..wiki import WikiView
@@ -2563,6 +2567,24 @@ class NodeItem(QGraphicsObject):
         off showing a new result, so that comes first."""
         self.scene()._catch_up(self)
         self._table_viewer_view.copy_all()
+
+    def offers_table(self) -> bool:
+        """Whether there is a table on the card to save, a grid too."""
+        return self.offers_copy_table() or (
+            self._table_widget is not None
+            and self.node.canvas_preview_enabled)
+
+    def table_on_show(self, title: str):
+        """What it shows, for an Excel file."""
+        from ..table_save import in_view
+        self.scene()._catch_up(self)
+        return in_view(self._table_widget or self._table_viewer_view,
+                       title).take(title)
+
+    def shown_value(self):
+        """The number or text on a card, or None for any other step."""
+        return self._kpi_value if card_kind(self.node) == "kpi" \
+            and self._kpi_has_value else None
 
     def _sync_table_picks(self) -> None:
         """On click and Selected, from the params onto the table — after a
@@ -2714,15 +2736,24 @@ class NodeItem(QGraphicsObject):
             self._image.set_source(
                 self._image_source(), fit, self._card_scale(),
                 int(params.get("page", 1) or 1),
-                str(params.get("password", "") or ""),
+                str(params.get("password", "") or ""), self._place(),
             )
             return
         self._image.set_source(
             self._image_source(), fit,
             bool(params.get("animate", True)),
-            self._card_scale(),
+            self._card_scale(), self._place(),
         )
         self._image.set_playing(self._image_should_play())
+
+    def _place(self):
+        """Where the flow stands, and where this step read its files last:
+        they are found by that."""
+        scene = self.scene()
+        cache = getattr(scene, "output_cache", None)
+        return sources.as_read(
+            getattr(getattr(scene, "graph", None), "place", None),
+            cache and cache.reads.get(self.node.id))
 
     def _image_source(self) -> str:
         """What the card should draw — a path, a data: URI or base64.
@@ -2734,6 +2765,11 @@ class NodeItem(QGraphicsObject):
         """
         return self._image_run_source or str(
             self.node.params.get("path", "") or "")
+
+    def picture(self) -> str:
+        """What is copied from the card."""
+        return (self._image.picture if self._image is not None else ""
+                ) or self._image_source()
 
     def set_image_result(self, source: Optional[str]) -> None:
         """Show what this node's last run actually resolved."""

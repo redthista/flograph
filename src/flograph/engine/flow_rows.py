@@ -46,9 +46,14 @@ def scratch_folder(prefix: str) -> tempfile.TemporaryDirectory:
 
 def start(args: list[str], folder: Path, log) -> subprocess.Popen:
     """`flograph run <args>`, in this folder, with all it says in `log`."""
+    env = os.environ.copy()
+    if sources.asked_anew():
+        env[sources.ANEW] = "1"
+        if "--capture-output" in args and "--always-run" not in args:
+            args = [*args, "--always-run"]
     return subprocess.Popen(
         run_command("run", *args), cwd=folder, stdout=log,
-        stderr=subprocess.STDOUT, env=os.environ.copy(),
+        stderr=subprocess.STDOUT, env=env,
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
 
 
@@ -191,6 +196,8 @@ class _Rows:
         self.did: set[str] = set()    # what was added or sent, for whom
         self.again: dict[str, str] = {}     # {step: the row it did so again}
         self.reads: list[dict] = []
+        #: where the child stands, as its records say
+        self.stands: dict[str, Any] = {}
         self.when: list[float] = []
         self.children = 0
         self.every = ""         # what is wrong for every row
@@ -339,6 +346,8 @@ class _Rows:
         if read:
             self.when += filter(None, [read["when"]])       # 0: not known
             self.reads += [r for r in read["reads"] if r not in self.reads]
+            self.stands = {key: read[key] for key in ("was", "start")
+                           if key in read}
         if self.children > 1 and line["status"] == OK:
             line["message"] = ("The data was read again for this row: the "
                                "process before it had ended in the middle.")
@@ -432,7 +441,8 @@ class _Rows:
                 f"{_called(first)}: {first['message']}"
                 + (f" {came[left[0]]['message']}" if left else ""))
         if self.when:
-            note_reads({"when": min(self.when), "reads": self.reads})
+            note_reads({"when": min(self.when), "reads": self.reads,
+                        **self.stands})
         if failed or left:
             clock.note(clock.AGAIN)
             self._lost(failed + left, runlog.ROWS_FAILED + (

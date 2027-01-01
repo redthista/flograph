@@ -776,6 +776,47 @@ class TestLeftAlone:
         assert flow["Write"].not_written == "out.csv"
         assert flow["Read"].because == ["Write"]
 
+    def test_two_files_of_one_name(self, flow, tmp_path, monkeypatch):
+        """The result is from the one in the folder flograph was started in,
+        and so that one is read again, wherever flograph is started by now.
+        With that folder gone it is the one beside the flow, and that has to
+        be said."""
+        for folder in ("start", "other"):
+            (tmp_path / folder).mkdir()
+        monkeypatch.chdir(tmp_path / "start")
+        Path("in.csv").write_text("n\n1\n")
+        beside = tmp_path / "in.csv"
+        beside.write_text("n\n2\n")
+        flow.graph.starts_from = None       # a file that says nothing of it
+        flow.add("A", READ, path="in.csv", format="csv")
+        flow.save()
+        update = (READ, "import", "import")
+        flow.check(update, version='"99.0"')
+        assert flow.states() == {"A": "same"}
+        monkeypatch.chdir(tmp_path / "other")
+        flow.check(update, version='"99.0"')
+        assert flow.states() == {"A": "same"}
+        (tmp_path / "start").rename(tmp_path / "put away")
+        flow.check(update, version='"99.0"')
+        assert flow["A"].state == "unchecked" and flow["A"].kind == "file"
+        assert flow["A"].reason == (
+            "reads another file now than the one its result is from: "
+            f"{beside}")
+
+    def test_a_file_that_was_read_in_another_folder(self, flow, tmp_path,
+                                                    monkeypatch):
+        """The file says where its names start from."""
+        for folder in ("start", "other"):
+            (tmp_path / folder).mkdir()
+        monkeypatch.chdir(tmp_path / "start")
+        Path("in.csv").write_text("n\n1\n")
+        flow.graph.starts_from = str(tmp_path / "start")
+        flow.add("A", READ, path="in.csv", format="csv")
+        flow.save()
+        monkeypatch.chdir(tmp_path / "other")
+        flow.check((READ, "import", "import"), version='"99.0"')
+        assert flow.states() == {"A": "same"}
+
     def test_a_file_named_by_a_wire(self, flow, tmp_path):
         """A file from before 0.1.32 does not say what each step read. Then
         what goes into the step has to."""
@@ -1081,7 +1122,7 @@ class TestFiles:
          "goes by today's date"),
         (lambda files, manifest: manifest["reads"]["A"]["reads"][0].update(
             path=str(files / "other.csv")),
-         "reads a file, and it isn't known whether that is still as it was"),
+         "reads another file now than the one its result is from: {}"),
     ])
     def test_a_file_that_may_be_another(self, flow, files, change, reason):
         self.read(flow, path=files / "one.csv")
@@ -1089,7 +1130,7 @@ class TestFiles:
         flow.edit(lambda _, manifest: change(files, manifest))
         report = flow.check(("flograph.io.read_csv", *TWICE),
                             version='"99.0"')
-        assert flow["A"].reason == reason
+        assert flow["A"].reason == reason.format(files / "one.csv")
         assert flow["B"].state == "unchecked" and report.exit_code() == 2
 
     def test_a_network_drive_only_when_somebody_asks(self, flow, files,

@@ -58,8 +58,10 @@ class RefPointer(QObject):
     # ------------------------------------------------------------ state
 
     def _target(self, editor) -> Optional[tuple[int, int]]:
-        """Where a click would put a reference in `editor`, or None."""
-        if not _alive(editor) or not editor.isVisible() \
+        """Where a click would put a reference in `editor`, or None: on a
+        locked page no formula is typed."""
+        if self._view.values_only or not _alive(editor) \
+                or not editor.isVisible() \
                 or not hasattr(editor, "cursorPosition"):
             return None
         text = editor.text()

@@ -30,6 +30,7 @@ dependencies = [
     "pandas>=3.0",
     "jedi>=0.19",
     "psutil>=5.9.4",
+    "openpyxl>=3.1.5",
 ]
 
 [project.urls]
@@ -39,7 +40,7 @@ Issues = "https://github.com/redthista/flograph/issues"
 
 [project.optional-dependencies]
 dev = ["pytest>=8", "pytest-qt>=4.4", "pytest-xdist>=3.6"]
-excel = ["openpyxl", "python-calamine"]
+excel = ["python-calamine"]
 matplotlib = ["matplotlib>=3.8"]
 parquet = ["pyarrow", "fastparquet"]
 polars = ["polars>=1.0", "fastexcel"]

@@ -10,6 +10,7 @@ page is removed — core events hold strong references to the callbacks.
 from __future__ import annotations
 
 import time
+from dataclasses import replace
 from typing import Optional
 
 from PySide6.QtCore import Qt, QTimer, Signal
@@ -22,6 +23,7 @@ from PySide6.QtWidgets import (
 
 from flograph.core import perf
 from flograph.core import Graph
+from flograph.core.app_facts import given, state_for
 
 from ..commands import (SetPageBodyCommand, SetPageCustomCssCommand,
                         SetPagePreviewModeCommand,
@@ -84,6 +86,8 @@ class ReportPage(QWidget):
     page_setup_requested = Signal(str)   # page_id
     #: Save as HTML… was clicked — the window owns the file dialog
     export_html_requested = Signal(str)   # page_id
+    #: Tables as Excel… was clicked
+    export_tables_requested = Signal(str)   # page_id
     #: Schedule… was clicked — the window has the schedules
     schedule_requested = Signal(str)   # page_id
     #: a `page:` link was clicked in the preview — the window decides which
@@ -298,6 +302,14 @@ class ReportPage(QWidget):
         self._export_btn = QPushButton("Export PDF…")
         self._export_btn.clicked.connect(
             lambda: self.export_requested.emit(self.page_id))
+        self._tables_btn = QToolButton()
+        self._tables_btn.setText("Tables as Excel…")
+        self._tables_btn.setToolTip(
+            "Save every table on the page as an Excel workbook, a sheet for "
+            "each: all its rows, the way they look here and with their real "
+            "values")
+        self._tables_btn.clicked.connect(
+            lambda: self.export_tables_requested.emit(self.page_id))
         self._schedule_btn = QToolButton()
         self._schedule_btn.setText("Schedule…")
         self._schedule_btn.setToolTip(
@@ -337,6 +349,7 @@ class ReportPage(QWidget):
         toolbar.addStretch(1)
         toolbar.addWidget(self._setup_btn)
         toolbar.addWidget(self._web_btn)
+        toolbar.addWidget(self._tables_btn)
         toolbar.addWidget(self._html_btn)
         toolbar.addWidget(self._export_btn)
         toolbar.addWidget(self._schedule_btn)
@@ -651,6 +664,11 @@ class ReportPage(QWidget):
         if not (self._preview_stale or self._timer.isActive()
                 or self._engine.running):
             self._schedule_preview()
+
+    def look_again(self) -> None:
+        """What the page says beside a result is different: that it is old, or
+        why there is none."""
+        self._on_dirty_changed()
 
     def _on_param_changed(self, *_args) -> None:
         """Any node's param changed — it may be one this report embeds."""
@@ -1340,11 +1358,14 @@ class ReportPage(QWidget):
         for Save HTML to make them live again (ui/report/live.py).
         """
         page = self._page()
-        return render_report(page.body if page else "", self._graph,
-                             self._engine.cache,
-                             image_scale=2.0 if for_print else 1.0,
-                             setup=page.setup if page else None,
-                             page_break_rule=not for_print, live=live)
+        # whoever reads that has no Model tab to look at
+        state = replace(state_for(self._graph), model_tab=False)
+        with given(self._graph, state):
+            return render_report(page.body if page else "", self._graph,
+                                 self._engine.cache,
+                                 image_scale=2.0 if for_print else 1.0,
+                                 setup=page.setup if page else None,
+                                 page_break_rule=not for_print, live=live)
 
     def show_help(self) -> None:
         """The report reference. Kept on the page rather than the window so

@@ -159,6 +159,44 @@ def _apply_section(menu: QMenu, view) -> None:
         menu.addAction(view.actions["discard"])
 
 
+#: The right-click menus of a grid on a locked page: a heading, and which of
+#: the commands go under it
+_CELL = (("Clipboard", ("cut", "copy", "paste", "copy_headers",
+                        "save_excel")),
+         ("Cells", ("clear", "open_dropdown", "next_problem", "note_next")),
+         ("Look", ("find", "filter_value", "filter_clear", "hide_detail",
+                   "show_detail", "collapse_all", "expand_all")))
+_ROW = (("Rows", ("clear",)),
+        ("Clipboard", ("cut", "copy", "paste")),
+        ("Outline", ("hide_detail", "show_detail")))
+_COLUMN = (("Filter", ("filter", "filter_clear")),
+           ("Columns", ("clear", "fit", "fit_all")),
+           ("Copy", ("copy_headers", "save_excel")))
+
+
+def _locked_menu(view, widget: QWidget, pos: QPoint, groups) -> None:
+    """What can be done on a locked page, and of that what there is something
+    to do with."""
+    model, at = view.sheet_model(), view.currentIndex()
+    here = (at.row(), at.column())
+    without = set()
+    if not (at.isValid() and model.column_choices(here[1])[0]):
+        without.add("open_dropdown")
+    if not (at.isValid() and model.cell_problem(*here)):
+        without.add("next_problem")
+    if not model.note_cells():
+        without.add("note_next")
+    menu = new_menu(widget)
+    for title, names in groups:
+        on = [view.actions[name] for name in names
+              if name not in without and view.actions[name].isEnabled()]
+        if on:
+            heading(menu, title)
+            menu.addActions(on)
+    _apply_section(menu, view)
+    exec_menu(menu, widget, pos)
+
+
 def fill_select_menu(menu, view) -> None:
     """Find & Select: find, replace, go to, and Excel's quick picks."""
     a = view.actions
@@ -174,10 +212,14 @@ def fill_select_menu(menu, view) -> None:
 def cell_menu(view, widget: QWidget, pos: QPoint) -> None:
     a = view.actions
     a.refresh()
+    if view.values_only:
+        _locked_menu(view, widget, pos, _CELL)
+        return
     menu = new_menu(widget)
     heading(menu, "Clipboard")
     for name in ("cut", "copy", "paste", "paste_values", "paste_special",
-                 "paste_transpose", "copy_headers", "format_painter"):
+                 "paste_transpose", "copy_headers", "save_excel",
+                 "format_painter"):
         menu.addAction(a[name])
 
     heading(menu, "Cells")
@@ -273,6 +315,9 @@ def cell_menu(view, widget: QWidget, pos: QPoint) -> None:
 def row_menu(view, widget: QWidget, pos: QPoint) -> None:
     a = view.actions
     a.refresh()
+    if view.values_only:
+        _locked_menu(view, widget, pos, _ROW)
+        return
     menu = new_menu(widget)
     heading(menu, "Rows")
     for name in ("row_above", "row_below", "row_delete"):
@@ -307,6 +352,9 @@ def row_menu(view, widget: QWidget, pos: QPoint) -> None:
 def column_menu(view, widget: QWidget, pos: QPoint) -> None:
     a = view.actions
     a.refresh()
+    if view.values_only:
+        _locked_menu(view, widget, pos, _COLUMN)
+        return
     menu = new_menu(widget)
     heading(menu, "Sort & Filter")
     menu.addAction(a["sort_asc"])
@@ -342,6 +390,7 @@ def column_menu(view, widget: QWidget, pos: QPoint) -> None:
     menu.addAction(a["fit_all"])
     heading(menu, "More")
     menu.addAction(a["copy_headers"])
+    menu.addAction(a["save_excel"])
     menu.addAction(a["freeze_col"])
     if view.host.can_open_editor():
         menu.addAction(view.actions["open_editor"])

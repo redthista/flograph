@@ -82,6 +82,9 @@ class FilterPopup(DismissedByAClickElsewhere, QFrame):
         more.clicked.connect(self._custom_sort)
         sorts.addWidget(more)
         layout.addLayout(sorts)
+        if view.values_only:        # it reorders the table itself
+            for at in range(sorts.count()):
+                sorts.itemAt(at).widget().hide()
 
         layout.addWidget(QLabel(f"Show rows where {name} is:"))
         self.search = QLineEdit()

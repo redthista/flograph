@@ -165,6 +165,8 @@ class TotalsBar(QWidget):
         self.open_menu(col, event.position().toPoint())
 
     def open_menu(self, col: int, pos: QPoint) -> None:
+        if not self._view.may_change():
+            return
         from .menus import exec_menu, new_menu
         menu = new_menu(self)
         fill_total_menu(menu, self._view, [col])
@@ -184,9 +186,11 @@ class TotalsBar(QWidget):
                             f"{AGGREGATION_HELP.get(how, how)}")
                     if self._view.filtered:
                         text += ", over the rows the filter shows"
-                    text += ". Click to change it."
+                    text += "." if self._view.values_only \
+                        else ". Click to change it."
                 else:
-                    text = f"Click to total {name}."
+                    text = "" if self._view.values_only \
+                        else f"Click to total {name}."
                 show_tooltip(event.globalPos(), text, self)
             else:
                 QToolTip.hideText()

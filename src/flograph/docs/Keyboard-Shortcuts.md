@@ -44,7 +44,7 @@ steps, and on a dashboard or report page the steps behind it are left alone.
 
 | Action | Binding |
 | --- | --- |
-| Run all | **F5** |
+| Run all, or **Refresh** in a flow that is open as an app | **F5** |
 | Run selected | **F6** |
 | Cancel | **Esc**, when there is nothing else for it to end, such as a note you are writing |
 | Go to the next step that stopped | **F8** |

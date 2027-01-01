@@ -1,5 +1,6 @@
 - [[Home]]
 - **Basics**
+  - [[A Flow Somebody Sent You]]
   - [[Getting Started]]
   - [[The Canvas]]
   - [[Themes]]

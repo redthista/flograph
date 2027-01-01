@@ -24,6 +24,7 @@ from typing import Any, Collection, Mapping, Optional
 from flograph import dated, sources
 from flograph.core.column_refs import (
     needs_backticks, segments, split_assignment)
+from flograph.core.varlinks import FORMULAS
 
 
 def _ids(category: str, names: str) -> frozenset[str]:
@@ -104,11 +105,6 @@ _FILE_OR_NOT = {"flograph.viz.image": "path",
                 "flograph.viz.pdf_viewer": "path",
                 "flograph.viz.svg_template": "svg_file"}
 
-#: What somebody types into these is worked out by pandas, and
-#: `price.to_csv("x.csv")` is something pandas will do.
-_FORMULAS = {"flograph.transform.expression": "expressions",
-             "flograph.transform.filter_rows": "query"}
-
 #: What a formula may ask of a column, and still be arithmetic. Only this can
 #: be listed: there is no end to the ways to a file from anything else. So
 #: nothing goes in here that takes a function, or the name of one, or a time
@@ -178,8 +174,9 @@ def is_own_code(node, params: Mapping[str, Any]) -> bool:
 
 def _formulas(node, params: Mapping[str, Any]) -> list[str]:
     """What pandas is given of what was typed into this step, taken from it
-    as the step's own script does."""
-    text = str(params.get(_FORMULAS.get(node.type_id, "")) or "")
+    as the step's own script does. `price.to_csv("x.csv")` is something pandas
+    will do."""
+    text = str(params.get(FORMULAS.get(node.type_id, "")) or "")
     if node.type_id != "flograph.transform.expression":
         return [text.strip()]
     lines = [line.strip() for line in text.splitlines()]

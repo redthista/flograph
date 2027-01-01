@@ -35,6 +35,7 @@ from .table_copy import (
     being_copied, copy_cells, joined, say, selected_cells, selected_spans,
     whole_table,
 )
+from .table_save import add_save_action, being_saved, save_table
 
 # Column-fit bounds for the read-only view. A column is sized to the wider of
 # its header and its visible content, then held between these: MIN keeps a
@@ -485,8 +486,8 @@ class DataTableView(QTableView):
     def _what_goes_on(self) -> str:
         if self._is_sorting():
             return "Putting the rows in order…"
-        copy = being_copied(self)
-        return "" if copy is None else copy.note
+        job = being_copied(self) or being_saved(self)
+        return "" if job is None else job.note
 
     def say_what_goes_on(self) -> None:
         """What the table is at work on elsewhere, in a note over its rows
@@ -1314,6 +1315,10 @@ class DataTableView(QTableView):
             self._select_whole(col for col, name in columns if col < count
                                and self._heading(col) == name)
 
+    def save_as_excel(self) -> None:
+        """The whole table, the way it looks here, as an Excel file."""
+        save_table(self)
+
     # ---------------------------------------------------------------- menu
 
     def build_menu(self) -> QMenu:
@@ -1334,6 +1339,8 @@ class DataTableView(QTableView):
         everything.setEnabled(self.model() is not None
                               and self.model().columnCount() > 0)
         everything.triggered.connect(self.copy_all)
+        add_save_action(menu, self.save_as_excel).setEnabled(
+            everything.isEnabled())
 
         select_all = menu.addAction("Select All")
         select_all.setShortcut(QKeySequence.SelectAll)

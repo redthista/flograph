@@ -7,6 +7,9 @@
     --own-code    run your own code as well (Python Script, edited steps, your
                   own nodes and packs), except what looks as if it writes
                   files, sends something or changes a database
+    --allow       check a flow as well that was not saved on this PC and has
+                  not been opened here. To be checked a flow has to be loaded,
+                  and a flow is a program: use this if you know who made it
 
 After an update, a step that was corrected gives other figures than the ones
 saved with your flows. This works those steps out again from the results saved
@@ -45,6 +48,8 @@ _TOO_MUCH = 0.7
 _GRACE = _LAST = 5
 
 _NOT_OPENED = "Can't open it."
+_NOT_KNOWN = ("It was not saved on this PC and has not been opened here, so it "
+              "was not checked.")
 
 
 def main(argv: list[str]) -> int:
@@ -56,7 +61,7 @@ def main(argv: list[str]) -> int:
     # own. --events prints what is found as it is found, a JSON object on a
     # line each (see `check`); it ends when its input is closed, so that it
     # never outlives the window. --quick keeps to small steps.
-    unknown = options - {"--own-code", "--events", "--quick"}
+    unknown = options - {"--own-code", "--allow", "--events", "--quick"}
     if unknown:
         print(f"unknown option {sorted(unknown)[0]!r}\n\n{__doc__.strip()}",
               file=sys.stderr)
@@ -84,6 +89,7 @@ def _exit_code(reports: list, not_all: bool) -> int:
 
 
 def _check_all(paths: list[str], options: set[str], guard: "_Guard") -> None:
+    from flograph import allowed
     from flograph.core import NodeRegistry
     from flograph.engine.check import Report, check
     from flograph.engine.headless import _why_not_opened
@@ -93,8 +99,16 @@ def _check_all(paths: list[str], options: set[str], guard: "_Guard") -> None:
     registry.load_builtins()
     registry.load_user_nodes(user_nodes_dir())
     registry.load_installed_packs(user_data_dir())
+    asks = "--allow" not in options and _asks_first()
+    folders = {path: os.path.dirname(os.path.abspath(path)) for path in paths}
+    allowed.find_here(but=folders.values())
     for path in paths:
         try:
+            if asks and not allowed.known(allowed.look(path)):
+                guard.done(Report(path, "", stopped=f"{_NOT_KNOWN} Open it in "
+                                  f"flograph once, or add --allow."))
+                continue
+            allowed.find_beside(folders[path])
             report = check(path, registry, quick="--quick" in options,
                            own_code="--own-code" in options, tell=guard.tell)
         except Exception as exc:
@@ -103,6 +117,17 @@ def _check_all(paths: list[str], options: set[str], guard: "_Guard") -> None:
             guard.tell({"event": "end", "complete": False,
                         "stopped": report.stopped})
         guard.done(report)
+
+
+def _asks_first() -> bool:
+    """Whether a flow is only checked if it is known on this PC."""
+    from flograph import allowed
+    if not allowed.is_on(True):
+        return False
+    from PySide6.QtCore import QSettings
+    settings = QSettings("flograph", "flograph")
+    allowed.begin(settings)     # this can be the first thing after an update
+    return allowed.asks(settings)
 
 
 def _print_details(reports: list, out) -> None:
@@ -288,7 +313,8 @@ def in_short(report, pages: "Mapping[str, list[str]] | None" = None,
     from flograph.engine.check import NO_RESULTS, SAVED_OVER, TOO_LATE
 
     if (report.newer or report.current
-            or report.stopped.startswith((NO_RESULTS, _NOT_OPENED))):
+            or report.stopped.startswith((NO_RESULTS, _NOT_OPENED,
+                                          _NOT_KNOWN))):
         return report.stopped
     update = left_open(report)
     if not (report.findings or report.complete or update):

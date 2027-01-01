@@ -547,8 +547,8 @@ class TestTheStartScreenRow:
     def test_the_note_is_on_the_name_s_line(self, qtbot, tmp_path):
         from flograph.ui.window_frame import _RecentRow
         path = str(tmp_path / "alpha.flograph")
-        row = _RecentRow(path, lambda p: None, on_toggle_fav=lambda p: False,
-                         detail="edited 3 days ago")
+        row = _RecentRow(path, lambda p: None, on_toggle_fav=lambda p: False)
+        row.show_file(None, "edited 3 days ago")
         qtbot.addWidget(row)
         row.resize(700, 50)
         row.show()
@@ -593,4 +593,5 @@ class TestTheStartScreenRow:
         from flograph.ui.window_frame import _RecentRow
         row = _RecentRow(str(tmp_path / "alpha.flograph"), lambda p: None)
         qtbot.addWidget(row)
-        assert not hasattr(row, "detail_label")
+        row.show_file(None)
+        assert row.detail_label.isHidden() and not row.detail_label.text()

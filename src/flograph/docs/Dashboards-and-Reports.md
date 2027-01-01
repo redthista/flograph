@@ -2,7 +2,9 @@
 
 The model canvas is one surface. The same graph has two more: a **dashboard
 page** for someone who will never open the model, and a **report page** that
-prints to PDF. Both pull the same charts and numbers — no export step.
+prints to PDF. Both pull the same charts and numbers — no export step. When
+they are ready, [[Dashboards and Reports#Give it to somebody else|give the flow
+to somebody else]].
 
 ## Cards
 
@@ -38,7 +40,8 @@ you are looking into is two copies of flograph open at once.
 
 Click **+** on the page bar to add a dashboard page. Drag nodes onto it and
 each becomes a **tile** — the same widget as the canvas card, resizable and
-arrangeable, showing STALE when its node is out of date (a Table only when a
+arrangeable, showing STALE when its node is out of date, also because a file
+isn't there any more (a Table only when a
 wire feeds it: what you typed yourself can't be), and STOPPED in red when the
 node stopped with an error. A tile with nothing to show names the step that
 stopped; the Model tab has the rest. Tiles maximise to
@@ -99,19 +102,46 @@ to them. The sort box orders the list **Name A–Z**, **Name Z–A** or by
 
 **Lock** a finished page from its tab menu and it *is* the dashboard: tiles
 stop moving, the arranging chrome goes, and the page stops behaving like a
-canvas (no zoom, wheel, panning or rubber band, and no menu but one to copy
-a picture or a table). What still works is everything inside the tiles —
-slicers filter, sliders move, spreadsheets take typing, a PDF turns its
-pages, any tile maximises.
+canvas (no zoom, wheel, panning or rubber band, and no menu but one to copy or
+save a table, a picture or a figure). What still works is everything inside the
+tiles — slicers filter, sliders move, a **Table** takes figures, a PDF turns its
+pages, any tile maximises. In a Table that means typing over what is there:
+[[The Table Spreadsheet#On a locked page|its columns, rows and formulas stay as
+they are]].
+
+A locked page is always shown whole. In a window that is too small for it, it
+is made smaller, but never larger than it was built.
 
 **Scale to fit the window** sits beside the lock: the page zooms as the
-window resizes so the same tiles stay framed, for when a dashboard is opened
-on a different screen than it was built on. Both settings travel with the
-project.
+window resizes so the same tiles stay framed, and it gets larger as well, for
+when a dashboard is opened on a different screen than it was built on. Both
+settings travel with the project.
 
 ### Taking a table to Excel
 
-Click a table, on a page or on the canvas, and press **Ctrl+C**: the selected
+**Save as Excel…** is in the right-click menu of every table: on a tile, locked
+or not, on a card, in the Inspector, and in a Table step. The file has the
+table as you see it, with its groups, totals, number formats and colours, and
+the real values in the cells. Rows that are filtered out and columns that are
+hidden aren't in it. Folded groups are there, and folded. A second sheet,
+*About*, says when the data was read, and which slicers and controls were set to
+what.
+
+**Tables as Excel…** puts all the tables of a page into one workbook, each on a
+sheet of its own. For a dashboard, right-click its tab ▸ **Export**. A report
+has it on its toolbar, and in the menu of its tab once the page is locked.
+
+- You can go on working while a large file is made. The same place in the menu
+  then says **Stop Saving**, with the name of the file. If you close flograph
+  meanwhile, it asks whether to wait. A file that was there before stays as it
+  was until the new one is finished.
+- Excel keeps 15 digits of a number. A column of longer whole numbers, such as
+  account numbers, is saved as text and in full. Other numbers are rounded to
+  15 digits, and the message at the end names their columns.
+- A sheet of Excel holds 1,048,576 rows with the headings. A larger table is not
+  cut: flograph says so and saves nothing.
+
+**Or copy it.** Click a table, on a page or on the canvas, and press **Ctrl+C**: the selected
 cells go on the clipboard as the values they are, not as the rounded figures
 on show. **Ctrl+A** first takes all of it, and so does **Copy Table** in the
 right-click menu of a tile or a Show Table, on a locked page too. A column
@@ -136,6 +166,17 @@ row and no totals. The columns under folded headings are in it too.
 A large copy is made while you go on working: a note on the table says so, and
 the status line when it has been copied. If you copy something else meanwhile,
 the large one is dropped. Above a million cells flograph asks first.
+
+**Copy Value**, in the right-click menu of a tile with a single figure, copies
+that figure in full.
+
+### A dashboard as a PDF or a picture
+
+Right-click the page's tab ▸ **Export** ▸ **PDF…** or **Picture…**. You get the
+page as it is on the screen, whole, on one sheet of its own shape, with a line
+below it that says when its data was read. A table has the rows that are in
+sight. STALE and STOPPED stay on it. For many pages of paper, or a table with
+all its rows, make a [[Dashboards and Reports#Report pages|report page]].
 
 ## Getting around a dashboard
 
@@ -362,6 +403,15 @@ port. Scalars render inline mid-sentence, charts and tables as blocks. Embeds
 update when the flow re-runs and warn visibly when a name does not resolve.
 A **Card** with nothing to work out, such as the largest of no rows, says
 **No value**, here as on its page and on the canvas.
+
+**A page says what is wrong with it.** If something on a dashboard or a report
+could not be brought up to date, a yellow line over the page says why, how many
+tiles are behind and from when they are. It names the most useful thing first,
+and says how many more there are. **Choose File...** is there for a file that
+isn't where it was, **Enter It...** for a password that this PC doesn't have,
+and **Install...** for a package. **Copy Details...** shows a text about what
+went wrong that you can send to somebody, without the passwords and keys
+flograph knows. The line goes once everything on that page is up to date.
 
 **An out-of-date figure says so.** When newer data was asked for and hasn't
 come, because a node failed or has yet to run, the report goes on showing the
@@ -895,6 +945,105 @@ ending, such as `.txt`). Embeds stay as `![[…]]`, so a chart
 that fails does not stop it. It takes the same `{page}`/`{date}` names and
 **If the file exists** choices, saves again whenever the page's text changes,
 and hands on `path` and `markdown`.
+
+## Give it to somebody else
+
+A flow can open as an app: whoever you give the file to sees its dashboards and
+reports, with a **Refresh** button, and no canvas or panels. They need flograph
+as well. [[A Flow Somebody Sent You]] is written for them. They find it in the
+handbook: **Documentation** in their menu, or **F1**.
+
+1. **Tick Opens as an App.** Right-click the tab of any page, or **Model**. It
+   is grey as long as the flow has no dashboard or report. A box then says what
+   will be different for others, so read it.
+2. **Look at it as they will.** Press **See What They See** in that box, or at
+   any time **App**, beside the flow's name at the top. **Edit**, next to it,
+   brings you back.
+3. **Choose the page they see first.** Right-click its tab ▸ **Open on This
+   Page**. Without that it is the first dashboard or report.
+4. **Run the flow and save it**, so that the pages have their figures when it is
+   opened.
+5. **Give them the file.** If they can't reach the files it reads, give them
+   those too, in the same folders as you have them: see
+   [[Dashboards and Reports#The files it reads|The files it reads]].
+
+On your own PC the flow goes on opening for editing, as you left it. That is so
+on every PC on which the box was ticked or a change was made and saved while
+editing.
+
+### What they can do
+
+- They see every page as if it were locked. Canvas tabs aren't shown.
+- What they only look at, such as a pick in a slicer or the order of a table, is
+  forgotten when they close the flow. What they put in, with a control, a form
+  or a table, can be kept: flograph asks them. If you work with one file on a
+  shared drive, you get it too. So put only those controls and tables on a page
+  that they may change.
+- They can save tables as Excel and pages as PDF, and copy tables and figures.
+- **It isn't a lock.** With **Edit** at the top they can see and change all of
+  the flow. The file also has the saved results of steps that are on no page. If
+  somebody is not to have the rows behind a total, tick
+  [[The Canvas#Drop Output|Drop Output]] on the steps that hold them, run and
+  save, or give them a PDF. Passwords under **Tools ▸ Secrets…** are never in
+  the file: they enter their own.
+
+### What Refresh runs
+
+Refresh brings all dashboards and reports up to date. It runs the steps they
+show and what those need, and nothing else.
+
+- **Files** are read again if they have changed.
+- **Databases and web addresses are asked each time**, and so is code of your
+  own that may read something. If that takes long or costs money, set the step
+  to **Run only when asked** or **Freeze** it. Refresh then leaves it alone, and
+  the line under it says that it was not asked again.
+- **A step that writes a file or sends something** runs only if a page shows
+  what comes after it, or a step a page needs reads that file. It never runs
+  because somebody moves a slicer: what comes after it then waits for Refresh,
+  and is marked as out of date.
+- **Anything else needs a button.** Put an **Action Button** on the page that
+  runs the step. Set to *Run whole flow* it runs every step, with those that
+  write and send. A second click while its run is going does nothing, so a
+  double click doesn't send twice.
+
+The box from **Opens as an App** names the steps that Refresh won't run for
+them, those it runs every time, and buttons and links that lead to a canvas
+tab, which they don't have.
+
+### The files it reads
+
+**Tools ▸ Files This Flow Reads…** lists every file, with its folder, when it
+was saved, when it was last read, and the steps that use it. **Choose
+Another...** puts another file in its place in all of them, as one undo step.
+
+- **Keep the files beside the flow**, in its folder or in folders there. Then
+  you can copy, move or send the whole folder. A file whose name begins with
+  another folder, such as `C:/Reports/data/sales.csv`, is read there. If it
+  isn't there, the flow takes the one that lies beside it in the same place as
+  before, here `data/sales.csv`.
+- **A name without a drive**, such as `data/sales.csv`, starts from the folder
+  the flow is in, for what it reads and what it writes. A flow made with an
+  older flograph may start from another folder. **Files This Flow Reads** says
+  which, and **Start Beside the Flow** changes it.
+- **You copied the folder, and the old one is still there?** A line over the
+  page says that files are read from it. **Use Those Beside This Flow** takes
+  the ones beside the flow and writes beside it too, all in one undo step.
+  **Go On** leaves it as it is. If a step is in the way, such as code of your own
+  that names one of the files, the line says which.
+- **An older file is not taken without a word.** If the file beside the flow is
+  older than the one its figures came from, the line over the page says so, and
+  **Use the Older File** takes it. A file named without a folder is read, and
+  the line stays until you press **OK**.
+- **A step that writes to the old folder** can't do so on another PC. If a page
+  needs that file, the line names the step, and **Write Beside This Flow** puts
+  it right. A folder it writes into has to be there already.
+- **Paths in your own code**, and in the address of a database such as
+  `sqlite:///sales.db`, are left as they are. In a step of your own, make the
+  file a setting: see [[Writing a Node]].
+
+Files on a shared drive are found by everybody who has that drive under the same
+letter. A path that begins with the server, such as `//server/sales/orders.csv`,
+does without a letter.
 
 ## Report card
 

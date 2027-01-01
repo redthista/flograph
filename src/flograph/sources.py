@@ -36,6 +36,18 @@ A signature of `[]` says the step looked and there was nothing there. A copy
 of flograph from before that existed reads it as a file that has gone, which
 costs it a line in the log and nothing else.
 
+`"path"` is where the file was. A read has an `"as"` too where the flow calls
+it something else: a path beside the flow, or one that led to another place
+here (`places`). A flow is moved, and its files with it, so the look before a
+Run asks where that name leads by now, and says what came of it as well when
+the file there is not the one that was read.
+
+A read of a child flow, which a Run Flow hands on, has an `"in"`: the flows it
+is in, the outermost first, each `{"as": ..., "path": ..., "was": [the folders
+it was saved in before], "start": the folder its names start from, if that is
+another than its own}`. Its `"as"` is the child's own name for the file, and is
+looked for from where the child is.
+
 Nothing here touches Qt or the graph. `tracks`, `planned`, `overlaps`,
 `may_write`, `reading_for` and `confirm` are called on the GUI thread and
 never look at the disk there: a stat on a network drive that has gone away
@@ -50,14 +62,21 @@ import glob
 import hashlib
 import math
 import os
+import posixpath
 import re
 import stat
 import threading
 import time
-from typing import Any, Callable, Collection, Iterable, Mapping, Optional
+from dataclasses import replace
+from typing import (
+    TYPE_CHECKING, Any, Callable, Collection, Iterable, Mapping, Optional)
 
 from . import dated
 from .core import clock, dates
+from .core.ports import PortType
+
+if TYPE_CHECKING:
+    from .places import Place
 
 FILE, FOLDER, FOUND, WIRED = "file", "folder", "found", "wired"
 GLOB, NEWEST = "glob", "newest"
@@ -136,11 +155,22 @@ _PLAIN_GLOB = re.compile(r"""[\w\s.*?-]*[*?][\w\s.*?-]*""")
 
 def tracks(node) -> bool:
     """Whether this kind of step reads files its settings can name."""
+    return not node.spec.always_run and takes_paths(node)
+
+
+def takes_paths(node) -> bool:
+    """Whether a text wired into this kind of step can name a file to read."""
     spec = node.spec
-    return (not spec.always_run and spec.type_id not in _NOT_A_SOURCE
+    return (spec.type_id not in _NOT_A_SOURCE
             and (spec.type_id in _IN_TEXT
                  or any(p.type in ("file_open", "folder_open")
                         for p in spec.params)))
+
+
+def named_in_text(type_id: str) -> str:
+    """The setting of a step that names its files in plain text, "" for a
+    step that has none. The one called "files" has a `name = path` a line."""
+    return _IN_TEXT.get(type_id, "")
 
 
 def reads_nothing(spec) -> bool:
@@ -177,6 +207,24 @@ _DATASETS = ("flograph.io.read_parquet", "flograph.io.read_file")
 _FILE_CONTROL = "flograph.input.file_pick"
 
 
+#: Steps that give the paths of the files they found, for those below to read.
+_HANDS_ON_PATHS = frozenset({
+    _FILE_CONTROL, "flograph.io.list_files", "flograph.automation.wait_for_file",
+    "flograph.io.read_pdf", "flograph.io.read_pdf_folder",
+    "flograph.viz.pdf_viewer"})
+
+
+def hands_on_paths(node) -> bool:
+    """Whether what is below this step may read files where it says they are.
+    With code of somebody's own that is any text it gives, unless it could
+    write something: that isn't run again for nothing."""
+    return node.type_id in _HANDS_ON_PATHS or (
+        node.type_id == "flograph.io.read_csv_dict"
+        and node.params.get("key") == "full path") or (
+        own_code(node) and not may_write(node, node.params)
+        and any(port.type is PortType.STRING for port in node.spec.outputs))
+
+
 def own_code(node) -> bool:
     """Whether this step runs code that did not come with flograph."""
     return (not node.type_id.startswith("flograph.")
@@ -207,7 +255,8 @@ def _is_url(text: str) -> bool:
     return "://" in text or text[:5].lower() == "data:"
 
 
-def _is_path(text: str) -> bool:
+def is_path(text: str) -> bool:
+    """Whether a text can be a path at all, by the look of it."""
     return (0 < len(text) <= _LONGEST_PATH and "\n" not in text
             and not _is_url(text))
 
@@ -234,7 +283,7 @@ def planned(node, params: Mapping[str, Any],
         if spec.type not in ("file_open", "folder_open"):
             continue
         path = str(params.get(spec.name) or "").strip()
-        if not _is_path(path):
+        if not is_path(path):
             continue
         if spec.type == "file_open":
             read = {"kind": FILE, "path": path}
@@ -247,7 +296,7 @@ def planned(node, params: Mapping[str, Any],
         else:
             reads.append(_folder_read(node, FOLDER, path, params))
     for value in inputs.values():
-        if isinstance(value, str) and _is_path(value.strip()):
+        if isinstance(value, str) and is_path(value.strip()):
             reads.append(_folder_read(node, WIRED, value.strip(), params))
     return reads
 
@@ -261,7 +310,7 @@ def _planned_in_text(node, params: Mapping[str, Any]) -> list[dict]:
     else:
         pattern = NEWEST
     return [{"kind": pattern if glob.has_magic(path) else FILE, "path": path}
-            for path in map(str.strip, lines) if _is_path(path)]
+            for path in map(str.strip, lines) if is_path(path)]
 
 
 def _folder_read(node, kind: str, path: str,
@@ -291,13 +340,27 @@ def _is_listing(read: Mapping[str, Any]) -> bool:
 
 def overlaps(read: Mapping[str, Any], written: str) -> bool:
     """Whether writing the file `written` could show up in this read."""
-    mine = os.path.normcase(os.path.abspath(read["path"]))
-    other = os.path.normcase(os.path.abspath(written))
+    mine, other = one_file(read["path"]), one_file(written)
     if read["kind"] == FILE and not _is_listing(read):
         return mine == other
     if read["kind"] in (GLOB, NEWEST):
         return fnmatch.fnmatchcase(other, mine)
     return mine == other or other.startswith(mine.rstrip("\\/") + os.sep)
+
+
+def one_file(path: str) -> str:
+    """The same text for every way to write the path of one file."""
+    return os.path.normcase(os.path.abspath(path))
+
+
+def of_these(read: Mapping[str, Any], written: Collection[str]) -> list[str]:
+    """Those of these files, each as `one_file` has it, that this read
+    `overlaps`. A flow can have hundreds, so a single file is not held against
+    each of them."""
+    if read["kind"] == FILE and not _is_listing(read):
+        mine = one_file(read["path"])
+        return [mine] if mine in written else []
+    return [path for path in written if overlaps(read, path)]
 
 
 def _folded(text: str) -> str:
@@ -329,10 +392,19 @@ def _names(read: Mapping[str, Any], code: str, words: list[str]) -> bool:
     return word.search(code) is not None
 
 
+def _written_to(node, params: Mapping[str, Any]) -> list[str]:
+    return [path for path in (str(params.get(p.name) or "").strip()
+                              for p in node.spec.params
+                              if p.type == "file_save" or p.name
+                              == _WRITES_TO.get(node.type_id))
+            if is_path(path)]
+
+
 def reading_for(node, params: Mapping[str, Any], inputs: Mapping[str, Any],
                 above: "Iterable[tuple[str, dict]]" = (),
-                order: str = "") -> "Reading":
-    """The `Reading` for one run of a step. `order` is the flow's date order.
+                order: str = "", place: Any = None) -> "Reading":
+    """The `Reading` for one run of a step. `order` is the flow's date order,
+    and `place` where it stands.
 
     `above` is `[(node_id, read), ...]` for everything the steps above this
     one read. Of those it keeps the ones this step is known to write over, or
@@ -340,11 +412,8 @@ def reading_for(node, params: Mapping[str, Any], inputs: Mapping[str, Any],
     one kept is signed again after the step, and a file somebody else
     replaced in the meantime would then pass for the one that was read.
     """
-    written = [path for path in (str(params.get(p.name) or "").strip()
-                                 for p in node.spec.params
-                                 if p.type == "file_save" or p.name
-                                 == _WRITES_TO.get(node.type_id))
-               if _is_path(path)]
+    from . import places
+    written = [places.full(path, place) for path in _written_to(node, params)]
     anything = (node.type_id == _SHELL_COMMAND
                 or (own_code(node) and _writes(node.source)))
     kept = []
@@ -362,6 +431,7 @@ def reading_for(node, params: Mapping[str, Any], inputs: Mapping[str, Any],
              else planned(node, params, inputs))
     return Reading(reads, writer=anything,
                    trusted=not own_code(node), written=written,
+                   written_to=functools.partial(_written_to, node),
                    searches="folders.discover(" in node.source, above=kept,
                    by_date=may_go_by_date(node), order=order,
                    goes_by=functools.partial(dated.parts, node.type_id,
@@ -443,6 +513,10 @@ def _sign_file(path: str, info: os.stat_result) -> list:
     return sig + [log.st_size, log.st_mtime_ns] if log.st_size else sig
 
 
+def _absolute(path: str) -> str:
+    return os.path.abspath(os.path.expanduser(path))
+
+
 def _sign_matches(read: Mapping[str, Any]) -> tuple[Optional[list], int]:
     rows = []
     for path in glob.iglob(read["path"], recursive=True):
@@ -451,13 +525,28 @@ def _sign_matches(read: Mapping[str, Any]) -> tuple[Optional[list], int]:
         except OSError:
             continue
         if not stat.S_ISDIR(info.st_mode):
-            rows.append((path, info.st_size, info.st_mtime_ns))
+            rows.append((_as_it_was(path, read), info.st_size,
+                         info.st_mtime_ns))
     if not rows:
         return None, 0
     if read["kind"] == GLOB:
         return _digest(rows)
     path, size, mtime_ns = max(rows, key=lambda row: row[2])
     return [size, mtime_ns, path], 0
+
+
+def _as_it_was(path: str, read: Mapping[str, Any]) -> str:
+    """A path that a pattern found, as it was called where the pattern stood
+    before (`_elsewhere`). A signature has them in it, and the same files at
+    another place are the same."""
+    before = read.get("before")
+    if before is None:
+        return path
+    now, then, found = (re.split(r"[\\/]", each)
+                        for each in (read["path"], before, path))
+    while now and then and _folded(now[-1]) == _folded(then[-1]):
+        now.pop(), then.pop()
+    return ("\\" if "\\" in before else "/").join(then + found[len(now):])
 
 
 def _tick(what: str) -> list:
@@ -515,39 +604,245 @@ def saved_at(record: Optional[Mapping[str, Any]]) -> list[Optional[float]]:
         if (not sig or read.get("picked")
                 or read["path"].lower().endswith((".flograph", ".flowf"))):
             continue
-        if read["kind"] == NEWEST:
-            newest = sig[1]
-        elif read["kind"] == FILE and not _is_listing(read):
-            newest = max(sig[1::2], default=0)
-        elif sig[0]:
-            newest = read.get("newest")
-        else:
-            continue            # an empty folder
-        times.append(newest / 1e9 if newest and isinstance(newest, int) else None)
+        if _is_empty(read):
+            continue
+        times.append(when_saved(read) or None)
     return times
+
+
+def _is_empty(read: Mapping[str, Any]) -> bool:
+    """Whether this is a folder there was nothing in, or nothing it asks for."""
+    sig = read["sig"]
+    return bool(sig) and not sig[0] and (
+        read["kind"] not in (FILE, NEWEST) or _is_listing(read))
+
+
+def when_saved(read: Mapping[str, Any]) -> float:
+    """When a read's file was saved, or the newest of several, which its
+    signature can't say, as a clock time. 0 if that isn't known."""
+    sig, newest = read["sig"], read.get("newest")
+    if read["kind"] == NEWEST:
+        newest = sig[1]
+    elif read["kind"] == FILE and not _is_listing(read):
+        newest = max(sig[1::2], default=0)
+    return newest / 1e9 if newest and isinstance(newest, int) else 0.0
+
+
+class Look(dict):
+    """One look at the disk for a whole flow: what was asked so far, so that
+    each file is looked at once however many steps read it, and where the flow
+    stands (`Graph.place`), by which a path is found."""
+
+    def __init__(self, place: Any = None) -> None:
+        super().__init__()
+        self.place = place
 
 
 def question(read: Mapping[str, Any]) -> str:
     """What this read asks of the disk, without what it was told."""
     return repr(sorted((k, v) for k, v in read.items()
-                       if k not in ("sig", "newest")))
+                       if k not in ("sig", "newest", "as", "in")))
+
+
+def _asked(read: Mapping[str, Any], memo: "Optional[dict]"
+           ) -> tuple[Optional[list], int]:
+    """`_look_at`, once for each `memo`."""
+    if memo is None:
+        return _look_at(read)
+    key = question(read)
+    if key not in memo:
+        memo[key] = signature, _ = _look_at(read)
+        if read["kind"] == FILE:        # `places` is going to ask for it too
+            memo["there", read["path"]] = 0 if signature is None else 2
+    return memo[key]
+
+
+def is_the_one(read: Mapping[str, Any], path: str) -> bool:
+    """Whether this read was of the one file at `path`."""
+    return read["kind"] == FILE and one_file(path) == one_file(read["path"])
+
+
+def is_there(read: Mapping[str, Any], memo: dict) -> int:
+    """`places._there` for the file of a read, which is to be signed anyway."""
+    return 0 if _asked(read, memo)[0] is None else 2
+
+
+def called(read: Mapping[str, Any]) -> str:
+    """The path of a read as the flow has it. For one of a child flow, as this
+    flow would name it."""
+    from . import places
+    name = _name(read)
+    for child in reversed(read.get("in", ())):
+        folder = os.path.dirname(child["as"])
+        if folder and not places.says_where(name):
+            name = f"{folder}/{name}"
+    return name
+
+
+def _name(read: Mapping[str, Any]) -> str:
+    """The path of a read as the flow that made it has it."""
+    return read.get("as") or read["path"]
+
+
+def of_a_child(read: Mapping[str, Any]) -> bool:
+    """Whether a flow that this one ran made this read. No setting of this
+    one names the file."""
+    return bool(read.get("in"))
+
+
+def read_as(name: str, reads: Iterable[Mapping[str, Any]]
+            ) -> Optional[Mapping[str, Any]]:
+    """Which of these a step of this flow made for the path it has as
+    `name`."""
+    return next((read for read in reads
+                 if _name(read) == name and not of_a_child(read)), None)
+
+
+def as_read(place: Optional[Place], record: Optional[Mapping[str, Any]]
+            ) -> Optional[Place]:
+    """Where the flow stands, for one step: what that has read counts."""
+    return place and replace(place, reads=tuple(files(record)))
+
+
+def with_names(record: dict, node: Any,
+               params: Optional[Mapping[str, Any]] = None) -> dict:
+    """A record from before reads had an `"as"`, with the names without a
+    folder that the settings of its step have, or these `params`. Not for a
+    file that they name by its whole path as well."""
+    from . import places
+    if any("as" in read for read in files(record)):
+        return record
+    names = [name for _setting, name in places.names(node, params)
+             if "${" not in name]
+    whole = {_ending(name) for name in names if places.says_where(name)}
+    short = sorted((name for name in names if not places.says_where(name)),
+                   key=len, reverse=True)
+
+    def named(read: dict) -> dict:
+        path = _ending(read["path"])
+        name = next((name for name in short if read["kind"] not in (
+            CLOCK, ORDER) and path not in whole
+            and path.endswith(_ending(name))), "")
+        return {**read, "as": name} if name else read
+    return {**record, "reads": list(map(named, record["reads"]))}
+
+
+def _ending(path: str) -> str:
+    """A path to compare the end of another with."""
+    path = posixpath.normpath(_folded(path).replace("\\", "/"))
+    return "/" + re.sub(r"^(\.\./)+|^/", "", path)
+
+
+def _made_in(read: Mapping[str, Any], place: Any, memo: "Optional[dict]"
+             ) -> tuple[Any, list[dict]]:
+    """`(where the flow stands that made this read, the read's "in" as it is
+    by now)`. That is this flow, or a child of it: one is looked for like any
+    other file."""
+    from . import places
+    flows = []
+    for child in read.get("in", ()):
+        path = _absolute(places.here(child["as"], place, memo).path)
+        flows.append({**child, "path": path})
+        place = places.place_of_a_child(path, child["was"],
+                                        child.get("start", ""), _name(read))
+    return place, flows
+
+
+def _elsewhere(read: Mapping[str, Any], memo: "Optional[dict]",
+               ) -> Optional[dict]:
+    """This read where its path leads now, if that is another place than the
+    file was read from. None if it isn't, or nothing is known of the place."""
+    place = getattr(memo, "place", None)
+    if place is None or read["kind"] in (CLOCK, ORDER):
+        return None
+    if "as" not in read and _asked(read, memo)[0] is not None:
+        return None             # it is where the flow says
+    from . import places
+    place, flows = _made_in(read, place, memo)
+    path = _absolute(places.here(_name(read), replace(
+        place, reads=({**read, "in": []},)), memo).path)
+    if os.path.normcase(path) == os.path.normcase(read["path"]):
+        return None
+    return _at(path, {**read, "in": flows} if flows else read, memo)
+
+
+def where_now(read: Mapping[str, Any], memo: Look) -> str:
+    """Where the path of this read leads by now."""
+    return (_elsewhere(read, memo) or read)["path"]
+
+
+def _against(read: Mapping[str, Any], there: Mapping[str, Any]) -> str:
+    """`state` for a file at another place than the one that was read."""
+    before, now = list(read["sig"]), list(there["sig"])
+    if now == before:
+        return SAME
+    if now == _NOT_THERE or (_is_empty(there) and not _is_empty(read)):
+        return MISSING
+    return SAME if _is_unpacked(read, there) else CHANGED
+
+
+def _is_unpacked(read: Mapping[str, Any], there: Mapping[str, Any]) -> bool:
+    """Whether this is the same file, with a time that is out by the clock of
+    another PC."""
+    had, here = _times(read, there)
+    return (read["sig"][:1] == there["sig"][:1]
+            and had - here > _FILE_TIMES_S and _by_the_clock(had - here))
+
+
+def is_older(read: Mapping[str, Any], path: str, memo: dict) -> float:
+    """When the file at `path` was saved, if a step has `read` a newer one
+    somewhere else and the two are not the same. If not, 0."""
+    if one_file(path) == one_file(read["path"]):
+        return 0.0
+    there = _at(path, read, memo)
+    had, here = _times(read, there)
+    return here if (had - here > _FILE_TIMES_S
+                    and _against(read, there) == CHANGED) else 0.0
+
+
+def _at(path: str, read: Mapping[str, Any], memo: "Optional[dict]") -> dict:
+    """What this read finds at another place now."""
+    there = {**read, "path": path}
+    if read["kind"] in (GLOB, NEWEST):
+        there["before"] = read["path"]
+    now, newest = _asked(there, memo)
+    return {**there, "sig": list(_NOT_THERE) if now is None else now,
+            "newest": newest}
+
+
+def _times(read: Mapping[str, Any], there: Mapping[str, Any]
+           ) -> tuple[float, float]:
+    """When the file that was read had been saved, and the one there is, as
+    clock times. The same if one of them isn't known."""
+    had, here = when_saved(read), when_saved(there)
+    return (had, here) if had and here else (0.0, 0.0)
+
+
+#: A zip and a memory stick keep the time of a file to two seconds.
+_FILE_TIMES_S = 2.0
+
+
+def _by_the_clock(apart_s: float) -> bool:
+    """Whether two times are apart as those of one file are that was unpacked
+    where the clock shows another hour. A whole day isn't: that is
+    yesterday's."""
+    return apart_s < 23 * 3600 and (
+        (apart_s + _FILE_TIMES_S) % 900 <= 2 * _FILE_TIMES_S)
 
 
 def state(read: Mapping[str, Any], memo: "Optional[dict]" = None) -> str:
     """`SAME`, `CHANGED` or `MISSING`: this read against the disk now.
 
-    `memo` lets one check of a whole flow look at each file once, however
-    many steps read it.
+    `memo`, a `Look`, lets one check of a whole flow look at each file once,
+    however many steps read it, and says where the flow stands. Without that,
+    a path is taken as it was.
     """
     if read["kind"] == ORDER:
         return SAME
-    key = question(read)
-    if memo is not None and key in memo:
-        now = memo[key]
-    else:
-        now = sign(read)
-        if memo is not None:
-            memo[key] = now
+    there = _elsewhere(read, memo)
+    if there is not None:
+        return _against(read, there)
+    now = _asked(read, memo)[0]
     before = list(read["sig"])
     if now is None:
         return SAME if before == _NOT_THERE else MISSING
@@ -571,12 +866,54 @@ def compare(record: Mapping[str, Any],
     the step again and letting it say which file it cannot find is the
     honest answer. Only gone means the last result is kept.
     """
-    states = [(state(read, memo), read["path"])
+    states = [(state(read, memo), called(read))
               for read in record.get("reads", ())]
     missing = [path for what, path in states if what == MISSING]
     if any(what == CHANGED for what, _path in states):
         return CHANGED, missing
     return (MISSING if missing else SAME), missing
+
+
+def moved(record: Mapping[str, Any],
+          memo: "Optional[dict]" = None) -> Optional[dict]:
+    """A record that is the same, of files that are at another place by now,
+    with the places they have. None if none is. What a step below writes is
+    held against these."""
+    reads, any_moved = [], False
+    for read in record.get("reads", ()):
+        there = _elsewhere(read, memo)
+        if there is not None and there["sig"] != _NOT_THERE:
+            any_moved = True
+            now = {key: value for key, value in there.items()
+                   if key != "as" and (value or key != "newest")}
+            if now.pop("before", None) is not None:
+                # the places of the files are in the signature of a pattern
+                now = _signed({key: value for key, value in now.items()
+                               if key not in ("sig", "newest")})
+            read = _named(now, _name(read))
+        reads.append(read)
+    return {**record, "reads": reads} if any_moved else None
+
+
+def to_say(record: Optional[Mapping[str, Any]], memo: "Optional[dict]"
+           ) -> "dict[str, Any]":
+    """`{path as the flow has it: places.Found}` for the files there is
+    something to say of, whether they have to be read again or not. Those of
+    a flow that this one runs as well: that one says nothing here."""
+    place = getattr(memo, "place", None)
+    if place is None:
+        return {}
+    from . import places
+    found = {}
+    for read in files(record):
+        stands, _flows = _made_in(read, place, memo)
+        if ("as" in read or places.could_be_beside(_name(read), stands)
+                or _asked(read, memo)[0] is None):
+            found[called(read)] = places.here(_name(read), replace(
+                stands, reads=({**read, "in": []},)), memo)
+    known = [read["path"] for read in files(record)]
+    return {named: each for named, each in found.items()
+            if each.is_news(known)}
 
 
 def only_the_date(record: Mapping[str, Any],
@@ -640,13 +977,27 @@ def is_record(value: Any) -> bool:
     """Whether something read out of a project file can be used as a record."""
     if not isinstance(value, dict) or not isinstance(value.get("reads"), list):
         return False
+    if not _all_texts([*value.get("was", []), value.get("start", "")]):
+        return False
     return all(isinstance(r, dict) and isinstance(r.get("path"), str)
+               and isinstance(r.get("as", ""), str)
+               and isinstance(r.get("in", []), list)
+               and all(isinstance(flow, dict)
+                       and isinstance(flow.get("as"), str)
+                       and isinstance(flow.get("path"), str)
+                       and _all_texts(flow.get("was"))
+                       and isinstance(flow.get("start", ""), str)
+                       for flow in r.get("in", ()))
                and isinstance(r.get("sig"), list)
                and (r.get("kind") in (FILE, FOLDER, GLOB, CLOCK, ORDER)
                     or (r.get("kind") == NEWEST and len(r["sig"]) in (0, 3))
                     or (r.get("kind") == FOUND
                         and isinstance(r.get("args"), dict)))
                for r in value["reads"])
+
+
+def _all_texts(value: Any) -> bool:
+    return isinstance(value, list) and all(isinstance(e, str) for e in value)
 
 
 # ----------------------------------------------------- results saved before
@@ -669,6 +1020,7 @@ def from_before(node, ran: "Optional[float]", memo: "Optional[dict]" = None,
     one: the settings can't say what was read then, so the same goes for that
     whatever they name.
     """
+    from . import places
     reads = []
     if dated.did_go_by(node.type_id, node.params, wired):
         now = {"kind": CLOCK, "path": clock.DAY, "sig": _tick(clock.DAY)}
@@ -681,17 +1033,19 @@ def from_before(node, ran: "Optional[float]", memo: "Optional[dict]" = None,
         if "${" in read["path"]:
             unsure = True
             continue
-        read["path"] = os.path.abspath(os.path.expanduser(read["path"]))
+        name = read["path"]
+        read = _named({**read, "path": _absolute(places.here(
+            name, getattr(memo, "place", None), memo).path)}, name)
         if read["kind"] in (GLOB, NEWEST) and os.path.isfile(read["path"]):
             read["kind"] = FILE         # its name has a bracket in it
-        sig = sign(read)
+        sig = _asked(read, memo)[0]
         if sig is None:
             missing = True
             continue
         read["sig"] = sig
         reads.append(read)
         if read["kind"] == GLOB:
-            sig = sign({**read, "kind": NEWEST}) or [0, 0]
+            sig = _asked({**read, "kind": NEWEST}, memo)[0] or [0, 0]
         if (read["kind"] in (FILE, GLOB, NEWEST) and ran is not None
                 and not _is_listing(read)):
             newer |= max(sig[1::2]) > ran * 1e9
@@ -708,6 +1062,13 @@ def from_before(node, ran: "Optional[float]", memo: "Optional[dict]" = None,
     return (MISSING if missing else SAME), record
 
 
+def _named(read: dict, name: str) -> dict:
+    """A read with the path the flow has for it, if that says more than the
+    one it was read from."""
+    return (read if os.path.normpath(name) == read["path"]
+            else {**read, "as": name})
+
+
 # --------------------------------------------------------- during a step's run
 
 _here = threading.local()
@@ -717,16 +1078,17 @@ class Reading:
     """Collects one run's reads, on the worker thread that runs the step.
 
     `writer` is a step that may write anywhere, `written` the files one is
-    known to write. `trusted` is one of flograph's own, whose folders are
-    folders it reads. `above` is what the steps *before* this one read and
-    this one is about to write over, as `[(node_id, read), ...]`. See
-    `written_over`. `reading_for` works all of it out from a node. `order` is
-    the way round the step is to read dates.
+    known to write, and `written_to` finds those in its settings. `trusted` is
+    one of flograph's own, whose folders are folders it reads. `above` is what
+    the steps *before* this one read and this one is about to write over, as
+    `[(node_id, read), ...]`. See `written_over`. `reading_for` works all of it
+    out from a node. `order` is the way round the step is to read dates.
     """
 
     def __init__(self, reads: list[dict], *, writer: bool = False,
                  trusted: bool = True, searches: bool = False,
                  written: Iterable[str] = (),
+                 written_to: "Callable[[Mapping], list[str]]" = lambda _: [],
                  above: "Iterable[tuple[str, dict]]" = (),
                  by_date: bool = False,
                  goes_by: "Callable[[], Collection[str]]" = tuple,
@@ -736,6 +1098,7 @@ class Reading:
         self._trusted = trusted
         self._searches = searches
         self._written = list(written)
+        self._written_to = written_to
         self._above = list(above)
         self._by_date = by_date
         self._goes_by = goes_by
@@ -745,6 +1108,10 @@ class Reading:
         self.went_by: set[str] = set()
         self._reads: list[dict] = []
         self._noted: list[dict] = []
+        #: `{path as the flow has it: what was found for it}`, and the names
+        #: by what was found: see `go_by`.
+        self.led: dict[str, Any] = {}
+        self._names: dict[str, str] = {}
         self._when = time.time()
         #: Set by the engine when somebody presses Run again meanwhile. What
         #: this read may have been replaced since, so it is compared with the
@@ -754,6 +1121,9 @@ class Reading:
         self.looked = False
         #: And what it found: this is not what is on disk now.
         self.moved_on = False
+        #: Set by the engine for a step that is asked for something new: see
+        #: `asked_anew`.
+        self.anew = False
         #: Files it made whose names its settings don't say, for whom each
         #: report among them is, and who got none: see `has_made`.
         self.made: list[str] = []
@@ -796,10 +1166,44 @@ class Reading:
                      for what in self._clock
                      if what not in (clock.MINUTE, clock.AGAIN))
 
+    def go_by(self, led: "Mapping[str, Any]",
+              params: "Optional[Mapping[str, Any]]" = None) -> None:
+        """Take what `places.settle` found for the paths this step is given,
+        and the settings it gave it. Before the step starts: what is signed is
+        what it is going to read."""
+        self.led = dict(led)
+        self._names = {self._led_to(name): name for name in led}
+        if params is None:
+            return
+        written = self._written_to(params)
+        not_there = [path for path in self._written if path not in written]
+        self._above = [
+            (node_id, read) for node_id, read in self._above
+            if any(overlaps(read, path) for path in written)
+            or not any(overlaps(read, path) for path in not_there)]
+        self._written = written
+
+    def name_of(self, path: str) -> str:
+        """A path this step reads, as the flow has it."""
+        return self._names.get(path, path)
+
     @property
     def written(self) -> list[str]:
         """The files the step's settings name to write to."""
         return list(self._written)
+
+    @property
+    def files(self) -> dict[str, str]:
+        """{where a file is that the step's settings name: the name they have
+        for it}, and "" for one it is to write."""
+        names = [read["path"] for read in self._planned
+                 if read["kind"] != WIRED] + list(self.led)
+        return {**{_absolute(path): "" for path in self._written},
+                **{self._led_to(name): name for name in names}}
+
+    def _led_to(self, name: str) -> str:
+        found = self.led.get(name)
+        return _absolute(found.path if found is not None else name)
 
     @property
     def read_something(self) -> bool:
@@ -817,8 +1221,7 @@ class Reading:
         """
         signed: list[dict] = []
         for read in self._planned:
-            read = {**read,
-                    "path": os.path.abspath(os.path.expanduser(read["path"]))}
+            read = {**read, "path": self._led_to(read["path"])}
             if read["kind"] == WIRED:
                 if os.path.isfile(read["path"]):
                     read = {"kind": FILE, "path": read["path"]}
@@ -886,7 +1289,9 @@ class Reading:
     def record(self) -> Optional[dict]:
         """What to keep beside the result, or None for a step that has
         nothing to do with files."""
-        reads = self._reads + self._noted + [
+        reads = [read if "as" in read or of_a_child(read)
+                 else _named(read, self.name_of(read["path"]))
+                 for read in self._reads + self._noted] + [
             {"kind": CLOCK, "path": what, "sig": self._ticks[what]}
             for what in sorted(self._clock)] + [
             {"kind": ORDER, "path": "dates", "sig": [order]}
@@ -926,9 +1331,9 @@ def look(paths: "str | Iterable[str]", *, newest: bool = False) -> dict:
     reads = []
     for path in [paths] if isinstance(paths, str) else paths:
         path = path.strip()
-        if not _is_path(path):
+        if not is_path(path):
             continue
-        path = os.path.abspath(os.path.expanduser(path))
+        path = _absolute(path)
         read = {"kind": FILE, "path": path}
         if glob.has_magic(path) and not os.path.isfile(path):
             read["kind"] = NEWEST if newest else GLOB
@@ -946,10 +1351,27 @@ def note_reads(record: Any) -> None:
     reading = getattr(_here, "reading", None)
     if reading is not None and is_record(record):
         noted = outside(record)
-        reading._noted.extend(noted)
+        reading._noted.extend(
+            _in_the_child(read, reading, record)
+            if "was" in record else read for read in noted)
         reading._when = min(reading._when, read_when(record))
         if len(noted) < len(record["reads"]):
             reading.went_by.add(reading.order)
+
+
+def _in_the_child(read: dict, reading: Reading, record: dict) -> dict:
+    """A read of a flow that this one ran, and where that is: the child finds
+    its files from there. Its `record` says where it was saved in before, and
+    where its names start from."""
+    child = next((each["path"] for each in reading._reads if
+                  each["path"].lower().endswith((".flograph", ".flowf"))), "")
+    if not child or read["kind"] == CLOCK or not (
+            record["was"] or "as" in read or of_a_child(read)):
+        return read             # it is where it says, wherever the child is
+    stands = {"as": reading.name_of(child), "path": child,
+              "was": record["was"],
+              **({"start": record["start"]} if record.get("start") else {})}
+    return {**read, "in": [stands, *read.get("in", ())]}
 
 
 # ------------------------------------------- once everything below has run
@@ -981,6 +1403,19 @@ class _OrElse:
                 confirm([("", self._otherwise)], lambda *_said: None)
             except RuntimeError:
                 pass        # the program is closing: no more threads
+
+
+#: Set for the process of a child flow, and so for the flows that it runs.
+ANEW = "FLOGRAPH_ANEW"
+
+
+def asked_anew() -> bool:
+    """Whether the step on this thread was asked for something new, as by a
+    Refresh. For Run Flow: the result stored in its child's file is current as
+    far as any file can tell, and still what a database said last week."""
+    reading = getattr(_here, "reading", None)
+    return (os.environ.get(ANEW) == "1"
+            or (reading is not None and reading.anew))
 
 
 def has_made(paths: Iterable[str], reports_for: Mapping[str, str],

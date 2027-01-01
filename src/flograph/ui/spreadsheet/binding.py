@@ -77,15 +77,16 @@ def pending_changes(node) -> Optional[int]:
     if not draft:
         return None
     from flograph.core.sheet import parse_sheet
-    old = parse_sheet(node.params.get("data"))
-    new = parse_sheet(_with_the_rest(json.loads(draft),
-                                     node.params.get("data")))
+    from flograph.core.sheet.rest import without_edits
+    old, new = parse_sheet(node.params.get("data")), parse_sheet(draft)
+    if new.wired and not new.unplugged:     # as the grid showed it
+        old = without_edits(new, old, node.params.get("known_by"))
     if (new.n_rows != old.n_rows or new.n_cols != old.n_cols
             or [(c.name, c.type) for c in new.columns]
             != [(c.name, c.type) for c in old.columns]):
         return 0
-    return sum(1 for a, b in zip(new.rows, old.rows)
-               for x, y in zip(a, b) if x != y)
+    return len(new.again) + sum(1 for a, b in zip(new.rows, old.rows)
+                                for x, y in zip(a, b) if x != y)
 
 
 def describe_pending(node) -> str:
@@ -103,9 +104,9 @@ def _same_sheet(a, b) -> bool:
     if not a or not b:
         return not a and not b
     from flograph.core.sheet import parse_sheet, sheet_to_dict
-    a, b = (sheet_to_dict(parse_sheet(sheet)) | {"wired": None, "before": None,
-                                                 "unplugged": None}
-            for sheet in (a, b))
+    a, b = (sheet_to_dict(parse_sheet(sheet)) | dict.fromkeys(
+        ("wired", "before", "unplugged", "known", "away"))
+        for sheet in (a, b))
     return a == b
 
 
@@ -120,34 +121,109 @@ def _set(graph, node_id: str, name: str, value):
     return SetParamCommand(graph, node_id, name, value, merge=False)
 
 
-def _with_the_rest(data: dict, stored: str) -> dict:
-    """An input with fewer rows, as behind a filter, shows fewer rows of the
-    table: what the user has beside the others stays in it."""
+def _for_the_flow(graph, node_id: str, data: dict) -> dict:
+    """What an edit in a grid puts into the flow. With an input, its columns
+    keep the input's own text where it was typed over, as the next run would
+    have it, and what the user has beside rows that the input doesn't have
+    now, as behind a slicer, stays in the table (core/sheet/rest.py)."""
+    params = graph.nodes[node_id].params
+    stored = params.get("data")
+    typed = data.get("over") or data.get("again")
+    linked = graph.input_connection(node_id, "table") is not None
+    if not linked or not data.get("wired") or data.get("before") or (
+            not data.get("over") and _same_rows(data, stored)):
+        drop = {"again"} if linked else {"again", "over"}
+        return {key: data[key] for key in data if key not in drop} \
+            if typed else data
+    from flograph.core import dates
+    from flograph.core.sheet import parse_sheet, sheet_to_dict
+    from flograph.core.sheet.rest import with_the_rest
+    sheet = parse_sheet(data)
+    sheet.give_back()
+    with dates.using(graph.date_order):
+        whole = with_the_rest(sheet, parse_sheet(stored),
+                              params.get("known_by"))
+    whole.again = set()
+    return data if whole is sheet and not typed else sheet_to_dict(whole)
+
+
+def _typed_again(graph, node_id: str, data: dict) -> Optional[dict]:
+    """An edit in which some cells got the value they had. That says that
+    their row is the right one, where the step isn't sure of it. Elsewhere it
+    says nothing, and None is for an edit that has nothing else."""
+    node = graph.nodes[node_id]
+    stored, by = node.params.get("data"), node.params.get("known_by")
+    rest = {key: data[key] for key in data if key != "again"}
+    from flograph.core import dates
+    from flograph.core.sheet import parse_sheet, sheet_to_dict
+    from flograph.core.sheet.rest import settles, without_edits
+    shown = parse_sheet(draft_of(node) or stored)
+    if graph.input_connection(node_id, "table") is not None:
+        with dates.using(graph.date_order):
+            if not _same_rows(rest, stored) and settles(
+                    parse_sheet(data), parse_sheet(stored), by):
+                return data
+            shown = without_edits(parse_sheet(rest), shown, by)
+    return None if _same_sheet(rest, sheet_to_dict(shown)) else rest
+
+
+def _with_a_key(graph, node_id: str, data: dict) -> dict:
+    """An edit with the columns that name the input's rows. flograph chooses
+    them when the first thing is typed beside one, and goes by them from then
+    on (core/sheet/naming.py). To make a column wider settles nothing."""
+    params, known = graph.nodes[node_id].params, data.get("known")
+    if params.get("known_by") or data.get("before") or not data.get("wired") \
+            or known and known in map(key_in, (
+                params.get("data"), params.get("draft"))) \
+            or not any(_beside(data)):
+        return data
+    from flograph.core import dates
+    from flograph.core.sheet import parse_sheet, sheet_to_dict
+    from flograph.core.sheet.rest import chosen, without_edits
+    stored, sheet = parse_sheet(params.get("data")), parse_sheet(data)
+    with dates.using(graph.date_order):
+        shown = without_edits(sheet, stored)
+        if not sheet.again and _beside(data) == _beside(sheet_to_dict(shown)):
+            known = stored.known
+        else:           # the full editor may not know yet what was chosen
+            known = known or shown.known or chosen(sheet, stored)
+    data = {key: data[key] for key in data if key != "known"}
+    return data | {"known": known} if known else data
+
+
+def key_in(text: str) -> list:
+    """The columns that flograph chose for a stored sheet to go by, without
+    reading the sheet, which may have rows by the thousand."""
+    at = (text or "").rfind('"known": ')
+    try:
+        return json.JSONDecoder().raw_decode(text, at + 9)[0] if at > 0 else []
+    except ValueError:
+        return []
+
+
+def _beside(data: dict) -> list:
+    """All of the user's that belongs to a row."""
+    wired = set(data.get("wired") or ())
+    own = [[row[c].strip() for row in data["rows"]]
+           for c, col in enumerate(data["columns"])
+           if col["name"] not in wired]
+    return [[*filter(any, own)], *(data.get(name) or [] for name in (
+        "notes", "styles", "hidden_rows", "row_heights", "groups", "names"))]
+
+
+def _same_rows(data: dict, stored: str) -> bool:
+    """Are the input's rows the ones the table was stored with? Asked with
+    each cell that is typed, so without reading the sheets in full."""
+    def given(sheet: dict) -> list:
+        names = [col["name"] for col in sheet["columns"]]
+        at = [names.index(name) for name in sheet["wired"]]
+        return [sheet["wired"], *([row[i] for i in at]
+                                  for row in sheet["rows"])]
     try:
         stored = json.loads(stored or "{}")
-        rest = stored["rows"][len(data["rows"]):]
-        was, now = ([sheet.get("version"), sheet["wired"],
-                     [col["name"] for col in sheet["columns"]]]
-                    for sheet in (stored, data))
-        if not rest or not data["wired"] or data.get("before") or was != now:
-            return data
-    except (ValueError, KeyError, TypeError):
-        return data
-    n, out = len(data["rows"]), data | {"rows": data["rows"] + rest}
-    for key in ("notes", "styles", "row_heights"):
-        more = [entry for entry in stored.get(key) or () if entry[0] >= n]
-        if more:
-            out[key] = (data.get(key) or []) + more
-    hidden = [row for row in stored.get("hidden_rows") or () if row >= n]
-    if hidden:
-        out["hidden_rows"] = (data.get("hidden_rows") or []) + hidden
-    groups = [group for group in stored.get("groups") or () if group[1] >= n]
-    if groups:
-        cut = [[group[0], n - 1] for group in groups]
-        out["groups"] = sorted([
-            group for group in data.get("groups") or ()
-            if group[:2] not in cut] + groups)
-    return out
+        return not stored.get("before") and given(data) == given(stored)
+    except (ValueError, KeyError, TypeError, IndexError):
+        return False
 
 
 def commit_edit(graph, stack, node_id: str, data: dict) -> bool:
@@ -158,8 +234,15 @@ def commit_edit(graph, stack, node_id: str, data: dict) -> bool:
     if node is None:
         return False
     plugged = graph.input_connection(node_id, "table") is not None
+    if data.get("again"):
+        data = _typed_again(graph, node_id, data)
+        if data is None:
+            return False
+    if plugged:
+        data = _with_a_key(graph, node_id, data)
+    whole = _for_the_flow(graph, node_id, data)
+    data = data if plugged else whole
     new_json = json.dumps(data)
-    whole = _with_the_rest(data, node.params.get("data")) if plugged else data
     whole_json = "" if whole is data else json.dumps(whole)
     spec = node.spec.param("data")
     look_only = (spec is not None and spec.presentation
@@ -171,7 +254,7 @@ def commit_edit(graph, stack, node_id: str, data: dict) -> bool:
             from flograph.core.sheet import parse_sheet, sheet_to_dict
             from flograph.core.sheet.engine import look_on
             sheet = parse_sheet(data)
-            look_on(sheet)
+            look_on(sheet, node.params.get("known_by"))
             data = sheet_to_dict(sheet)
         else:
             data = {key: data[key] for key in data if key != "before"}
@@ -217,10 +300,9 @@ def submit(graph, stack, node_id: str) -> bool:
     # beginMacro, not a parent QUndoCommand holding children: a Python
     # child command built with a parent has no Python owner, its wrapper is
     # collected, and Qt then calls redo() on a dead object (a segfault)
-    if graph.input_connection(node_id, "table") is not None:
-        held = json.loads(draft)
-        whole = _with_the_rest(held, node.params.get("data"))
-        draft = draft if whole is held else json.dumps(whole)
+    held = json.loads(draft)
+    whole = _for_the_flow(graph, node_id, held)
+    draft = draft if whole is held else json.dumps(whole)
     stack.beginMacro(f"submit {node.label} edits")
     try:
         if draft != node.params.get("data"):
@@ -254,10 +336,7 @@ def set_mode(graph, stack, node_id: str, mode: str) -> bool:
                      else "hold table edits until Submit")
     try:
         if mode == LIVE and draft:
-            if draft != node.params.get("data"):
-                stack.push(_set(graph, node_id, "data", draft))
-                changed = True
-            stack.push(_set(graph, node_id, "draft", ""))
+            changed = submit(graph, stack, node_id)
         stack.push(_set(graph, node_id, "apply", mode))
     finally:
         stack.endMacro()
@@ -287,6 +366,15 @@ class SheetHost:
 
     def set_mode(self, mode: str) -> None:
         pass
+
+    def source_node(self):
+        """The Table step behind the grid, or None."""
+        return None
+
+    def known_by(self) -> str:
+        """The columns set under "Rows are known by"."""
+        node = self.source_node()
+        return node.params.get("known_by") or "" if node is not None else ""
 
     def linked(self) -> bool:
         return False
@@ -478,6 +566,9 @@ class NodeSheetHost(SheetHost):
     def _node(self):
         graph = self._graph
         return graph.nodes.get(self._node_id) if graph is not None else None
+
+    def source_node(self):
+        return self._node()
 
     def can_hold(self) -> bool:
         node = self._node()

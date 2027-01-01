@@ -77,6 +77,12 @@ class AppState:
     #: In a report that a run saves: the steps that run has yet to get
     #: through. They are on their way, and not out of date.
     to_come: frozenset = frozenset()
+    #: The steps with a result from a source file that wasn't there when it
+    #: was looked for. They are clean, and older than they should be. See
+    #: engine.missing.
+    old: Callable[[], frozenset] = frozenset
+    #: Whether whoever reads this has the canvas to look at as well.
+    model_tab: bool = False
 
 
 _providers: "weakref.WeakKeyDictionary" = weakref.WeakKeyDictionary()
@@ -95,7 +101,8 @@ def of_engine(engine, file_path: str = "") -> AppState:
     return AppState(file_path=file_path, running=engine.active,
                     last_run=_as_last_run(record) if record else None,
                     held=lambda nid: engine.run_flags().manual(nid),
-                    run_flags=engine.run_flags, has_result=engine.cache.has)
+                    run_flags=engine.run_flags, has_result=engine.cache.has,
+                    old=engine.missing_files.old)
 
 
 def _as_last_run(record) -> LastRun:
@@ -112,7 +119,7 @@ def of_run_so_far(engine) -> AppState:
         return state
     record, to_come = so_far
     return replace(state, running=False, last_run=_as_last_run(record),
-                   to_come=to_come)
+                   to_come=to_come, model_tab=False)
 
 
 def state_for(graph) -> AppState:
@@ -179,7 +186,7 @@ def status(graph, state: Optional[AppState] = None,
         return Status("failed", _join(f"{failed} {noun} failed", when))
     if run is not None and run.cancelled:
         return Status("stopped", _join("Last run stopped", when))
-    stale = _out_of_date(graph, state.to_come)
+    stale = _out_of_date(graph, state)
     waiting = _runnable(graph)
     if stale and stale == len(waiting) and run is None:
         return Status("never", "Not run yet")
@@ -213,16 +220,25 @@ def failed(node) -> bool:
     return _status(node) == "error"
 
 
-def _out_of_date(graph, to_come=frozenset()) -> int:
+def _out_of_date(graph, state: AppState) -> int:
     # a frozen node with a result is on the one it was told to keep, and a
     # report shows that without a word (ui.report.render)
+    old = state.old()
     return sum(1 for node in _runnable(graph)
-               if node.dirty and node.id not in to_come
+               if node.id in old or node.dirty and node.id not in state.to_come
                and not (node.frozen and _status(node) == "done"))
 
 
 def _failed(graph) -> int:
     return sum(1 for node in _nodes(graph) if failed(node))
+
+
+def behind(graph, node) -> bool:
+    """Whether what this node shows isn't the flow's answer as it stands: it
+    has to run, it failed, or a file it goes back to wasn't there. A frozen one
+    is on the result it was told to keep."""
+    return not node.frozen and (node.dirty or failed(node)
+                                or node.id in state_for(graph).old())
 
 
 def held(graph, node) -> bool:
@@ -237,6 +253,7 @@ def result_from(graph, cache, node) -> Optional[float]:
     out-of-date results it was made from. A total worked out this minute from
     rows read yesterday is yesterday's total."""
     times, seen, stack = [], {node.id}, [node.id]
+    old = state_for(graph).old()
     while stack:
         node_id = stack.pop()
         entry = cache.get(node_id) if cache is not None else None
@@ -245,7 +262,8 @@ def result_from(graph, cache, node) -> Optional[float]:
         for above in (graph.predecessors(node_id) if graph is not None
                       else ()):
             source = graph.nodes[above]
-            if above not in seen and source.dirty and not source.frozen:
+            if (above not in seen and (source.dirty or above in old)
+                    and not source.frozen):
                 seen.add(above)
                 stack.append(above)
     return min(times, default=None)
@@ -285,7 +303,7 @@ def value(name: str, graph, state: Optional[AppState] = None,
     if name == "nodes":
         return str(len(graph.nodes))
     if name == "out_of_date":
-        return str(_out_of_date(graph, state.to_come))
+        return str(_out_of_date(graph, state))
     if name == "failed":
         return str(_failed(graph))
     if name == "file":

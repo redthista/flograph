@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import uuid
 
+from functools import partial
 from typing import Optional
 
 import shiboken6 as shiboken
@@ -134,6 +135,11 @@ class DashboardView(ZoomPanGraphicsView):
         self.setAcceptDrops(True)
         self._view_mode = False
         self._fit_to_window = False
+        # Where whoever arranges the page had it, (transform, scene centre),
+        # while it is locked and shown whole. None for a page that was never
+        # looked at before that.
+        self._own_place: Optional[tuple] = None
+        self._was_seen = False
         # Coalesces a window drag's worth of resize events into one refit.
         # Also what makes the first fit land after the layout has settled:
         # a view asked to fit itself before it has been given its real size
@@ -183,13 +189,35 @@ class DashboardView(ZoomPanGraphicsView):
         maximize glyph. That is the whole distinction: locked is the
         dashboard, unlocked is the dashboard plus the tools for arranging
         it.
+
+        And since nobody can scroll it, it is shown whole (see _fit_page).
+        Unlocked again it is back where it was.
         """
+        locking = bool(view_mode) and not self._view_mode
+        unlocking = self._view_mode and not view_mode
+        if locking and self._was_seen and not self._fit_to_window:
+            self._own_place = self._fs_restore or (self.transform(),
+                                                   self.viewport_centre())
         self._view_mode = bool(view_mode)
+        if unlocking:
+            self._back_to_own_place()
         self.setAcceptDrops(not self._view_mode)
         # either mode locks navigation, so unlocking one must not unlock the
         # other's
         self.set_navigation_locked(self._view_mode or self._fit_to_window)
         self.queue_fit()
+
+    def _back_to_own_place(self) -> None:
+        place, self._own_place = self._own_place, None
+        self._fit_timer.stop()
+        if place is None or self._fit_to_window:
+            return
+        if self._fs_tile is not None:
+            self._fs_restore = place    # for when the tile gives the page back
+            return
+        self.setTransform(place[0])
+        self.centerOn(place[1])
+        self._zoom_updated()
 
     # ------------------------------------------------------ scale to window
 
@@ -208,15 +236,14 @@ class DashboardView(ZoomPanGraphicsView):
         """
         self._fit_to_window = bool(fit)
         self.set_navigation_locked(self._view_mode or self._fit_to_window)
-        if self._fit_to_window:
-            self.queue_fit()
+        self.queue_fit()
 
     def fit_to_window(self) -> bool:
         return self._fit_to_window
 
     def queue_fit(self) -> None:
         """Ask for a refit once things stop moving."""
-        if self._fit_to_window:
+        if self._fit_to_window or self._view_mode:
             self._fit_timer.start()
 
     def _fit_page(self) -> None:
@@ -228,8 +255,11 @@ class DashboardView(ZoomPanGraphicsView):
         locked (sensible when the user is the one asking). Neither applies
         here — a small dashboard on a big screen *should* fill it, and this
         fit is the mode working, not somebody's stray keystroke.
+
+        A page that is only locked is never drawn larger than it was made.
         """
-        if not self._fit_to_window or self._fs_tile is not None:
+        if (not (self._fit_to_window or self._view_mode)
+                or self._fs_tile is not None):
             return
         scene = self.scene()
         if scene is None:
@@ -240,7 +270,7 @@ class DashboardView(ZoomPanGraphicsView):
         # screen on the page that promises to show everything.
         if hasattr(scene, "flush_rect_fit"):
             scene.flush_rect_fit()
-        content = scene.itemsBoundingRect()
+        content = scene.tiles_rect()
         if content.isEmpty():
             return
         self.fitInView(content.adjusted(-FIT_MARGIN, -FIT_MARGIN,
@@ -256,8 +286,8 @@ class DashboardView(ZoomPanGraphicsView):
         including one no other zoom in the app is allowed to reach. Pull it
         back inside the same range, about the same centre."""
         from ..canvas.base_view import ZOOM_MAX, ZOOM_MIN
-        zoom = self.zoom
-        wanted = max(ZOOM_MIN, min(ZOOM_MAX, zoom))
+        zoom, most = self.zoom, ZOOM_MAX if self._fit_to_window else 1.0
+        wanted = max(ZOOM_MIN, min(most, zoom))
         if wanted != zoom and zoom > 0:
             centre = self.mapToScene(self.viewport().rect().center())
             self.scale(wanted / zoom, wanted / zoom)
@@ -421,6 +451,10 @@ class DashboardView(ZoomPanGraphicsView):
         super().setViewport(widget)
         self._layout_fullscreen()
 
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        self._was_seen = True
+
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
         self._layout_fullscreen()
@@ -535,25 +569,19 @@ class DashboardView(ZoomPanGraphicsView):
             return
         if self._view_mode:
             # A locked page has no layout to act on, so the only menu is
-            # Copy Image or Copy Table — the one thing someone looking at
-            # a finished dashboard may want to take away. Accepting either
+            # what someone looking at a finished dashboard may want to take
+            # away: a table, a picture, a number. Accepting either
             # way is the point: passed up, the event walks the parent chain
             # to the main window, which answers a bare right-click with its
             # own dock-and-toolbar menu. That is the menu "of whatever is
             # underneath" appearing over a finished dashboard.
             item = self._tile_at(event.pos())
-            picture = item.copyable_picture() if item is not None else None
-            table = item.copyable_table() if item is not None else None
-            offer = ("Copy Image" if picture is not None
-                     else "Copy Table" if table is not None else "")
-            if offer and self._fs_tile is None:
+            if item is not None and self._fs_tile is None:
                 menu = QMenu(self)
-                copy = menu.addAction(offer)
-                if menu.exec(event.globalPos()) is copy:
-                    if table is not None:
-                        table.copy_all()
-                    else:
-                        self._copy_picture(picture)
+                take = self._add_what_to_take(menu, item)
+                chosen = menu.exec(event.globalPos()) if take else None
+                if chosen in take:
+                    take[chosen]()
             event.accept()
             return
         item = self._tile_at(event.pos())
@@ -581,15 +609,10 @@ class DashboardView(ZoomPanGraphicsView):
             menu.addSeparator()
             browser_action = menu.addAction("Open in Browser")
         menu.addSeparator()
+        take = self._add_what_to_take(menu, item)
         picture = item.copyable_picture()
-        copy_image_action = copy_base64_action = copy_table_action = None
-        if item.copyable_table() is not None:
-            copy_table_action = menu.addAction("Copy Table")
-            copy_table_action.setToolTip(COPY_TABLE_TIP)
+        copy_base64_action = None
         if picture is not None:
-            copy_image_action = menu.addAction("Copy Image")
-            copy_image_action.setToolTip(
-                "Put the picture on the clipboard, to paste into another app")
             copy_base64_action = menu.addAction("Copy as Base64")
             copy_base64_action.setToolTip(
                 "Put the picture on the clipboard as a "
@@ -599,13 +622,11 @@ class DashboardView(ZoomPanGraphicsView):
         paste_action.setEnabled(bool(DashboardView._tile_clipboard))
         delete_action = menu.addAction("Delete")
         chosen = menu.exec(event.globalPos())
-        if copy_image_action is not None and chosen is copy_image_action:
-            self._copy_picture(picture)
+        if chosen in take:
+            take[chosen]()
         elif copy_base64_action is not None and chosen is copy_base64_action:
             from ..image_paste import copy_base64
             copy_base64(*picture)
-        elif copy_table_action is not None and chosen is copy_table_action:
-            item.copyable_table().copy_all()
         elif chosen is copy_action:
             self._copy_tiles(item)
         elif chosen is paste_action:
@@ -626,6 +647,50 @@ class DashboardView(ZoomPanGraphicsView):
             scene.engine.cache.outputs_for(node.id)   # load it if it was spilled
             open_node_from(self, node, scene.engine.cache.get(node.id))
         event.accept()
+
+    def _add_what_to_take(self, menu: QMenu, item: TileItem) -> dict:
+        """What a tile has to take along, for whoever reads the page or
+        arranges it: {command: what it does}."""
+        from ..table_save import (
+            SAVE_AS_EXCEL, TABLES_AS_EXCEL, copy_value, save_command)
+        take = {}
+
+        def offer(text: str, tip: str, does) -> None:
+            action = menu.addAction(text)
+            action.setToolTip(tip)
+            take[action] = does
+        table, picture = item.copyable_table(), item.copyable_picture()
+        value, tables = item.shown_value(), item.tables()
+        if table is not None:
+            offer("Copy Table", COPY_TABLE_TIP, table.copy_all)
+        if tables:
+            offer(*save_command(
+                partial(self._save_tables, item),
+                SAVE_AS_EXCEL if len(tables) == 1 else TABLES_AS_EXCEL))
+        if value is not None:
+            offer("Copy Value", "Put the value on the clipboard, in full",
+                  partial(copy_value, value))
+        if picture is not None:
+            offer("Copy Image", "Put the picture on the clipboard, to paste "
+                  "into another app", partial(self._copy_picture, picture))
+        return take
+
+    def _save_tables(self, item: TileItem) -> None:
+        from ..table_copy import main_window
+        from ..table_save import save
+        save(main_window(self), item.fullscreen_title(), item.tables(),
+             self._page_title(), view=item.copyable_table())
+
+    def _page_title(self) -> str:
+        page = self.scene().graph.pages.get(self.scene().page_id)
+        return page.title if page is not None else ""
+
+    def whose_table(self) -> tuple:
+        """The maximized table: what it is called in a file, whose it is, and
+        the page it is on."""
+        item = self._fs_tile
+        return (item.fullscreen_title(), self.scene().graph.nodes.get(
+            item.tile.node_id), self._page_title())
 
     def _show_canvas_menu(self, event) -> None:
         """Right-click on empty canvas: Paste, and the page's format. An

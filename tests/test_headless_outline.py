@@ -270,6 +270,24 @@ def test_a_full_path_is_not_beside_the_project(flow, tmp_path):
     assert one.path == str(tmp_path / "other" / "a.txt") and not one.relative
 
 
+@pytest.mark.parametrize("beside", [False, True])
+def test_a_flow_whose_names_start_from_another_folder(flow, tmp_path, beside):
+    """Unless what it reads lies beside it, where a scheduled run starts."""
+    start = tmp_path / "start"
+    start.mkdir()
+    for folder in (start, *([flow.folder] if beside else [])):
+        (folder / "in.csv").write_text("n\n1\n")
+    read = flow.add("flograph.io.read_csv", "Read", path="in.csv")
+    flow.add("flograph.io.write_csv", "Keep", read, path="out.csv")
+    flow.graph.starts_from = str(start)
+    one = only(of(flow).makes)
+    assert flow.run(cwd=flow.folder).returncode == 0
+    there = [folder / "out.csv" for folder in (start, flow.folder)
+             if (folder / "out.csv").exists()]
+    assert [one.path] == [str(path) for path in there]
+    assert one.relative == beside
+
+
 #: a control, what is set in it, and what its value is told to be
 CONTROLS = [
     ("time", {"value": "07:30"}, "07:30"), ("time", {"value": "7:30"}, "[v]"),

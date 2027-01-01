@@ -856,7 +856,7 @@ def test_a_tables_tile_offers_copy_table(window, flow, monkeypatch, locked):
     page.view.contextMenuEvent(QContextMenuEvent(
         QContextMenuEvent.Keyboard, spot, page.view.mapToGlobal(spot)))
     assert "Copy Table" in offered[0]
-    assert len(offered[0]) == 1 or not locked
+    assert offered[0] == ["Copy Table", "Save as Excel…"] or not locked
     assert clip() == WHOLE
 
 

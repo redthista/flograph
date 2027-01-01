@@ -287,6 +287,9 @@ def replace_embeds(text: str, render) -> str:
         replacement = render(_embed_at(match))
         if replacement and "\n" in replacement.strip():
             return f"\n\n{replacement.strip()}\n\n"
+        if (replacement or "").startswith("> **⚠") and match.string[
+                :match.start()].rpartition("\n")[2].strip(" "):
+            return replacement[2:]      # a quote only begins at a line
         return replacement
 
     return EMBED_RE.sub(substitute, text or "")
@@ -368,8 +371,11 @@ def missing_embed(ref: str) -> str:
     return f"> **⚠ No node called “{ref}”** — check the name, or run the flow."
 
 
-def unrun_embed(ref: str) -> str:
-    return f"> **⚠ “{ref}” hasn’t run yet** — run the flow to fill this in."
+def unrun_embed(ref: str, can_run: bool = True) -> str:
+    """`can_run`: whoever reads this has the flow in front of them."""
+    return f"> **⚠ “{ref}” hasn’t run yet**" + (
+        " — run the flow to fill this in." if can_run else
+        ", so there is nothing to show here.")
 
 
 #: Significant digits kept when writing a float into report prose. Ten is

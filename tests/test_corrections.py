@@ -10,7 +10,9 @@ import re
 import pandas as pd
 import pytest
 
-from flograph.core import Graph, NodeInstance, corrections, parse_spec
+from flograph.core import (
+    Graph, NodeInstance, corrections, parse_spec, varlinks,
+)
 from flograph.core.corrections import CORRECTIONS, number, since
 from flograph.core.serialization import FLOGRAPH_VERSION, load
 from flograph.engine import ExecutionEngine
@@ -62,8 +64,8 @@ class TestSince:
     def test_each_edition_since_then(self):
         said = since(TABLE, "1.6", None)
         assert [entry.version for entry in said][:2] == ["1.7", "1.8"]
-        assert {entry.version for entry in since(TABLE, "1.7", None)} == {"1.8"}
-        assert since(TABLE, "1.8", None) == []
+        assert {entry.version for entry in since(TABLE, "1.7", None)} == {"1.8", "1.9"}
+        assert since(TABLE, "1.9", None) == []
 
     def test_only_about_the_step_that_was_asked_for(self):
         assert {entry.type_id for entry in since(
@@ -151,6 +153,41 @@ def test_no_other_step_goes_out_of_date_for_it(registry, monkeypatch):
     without = hashes()
     assert {n for n in with_it if with_it[n] != without[n]} == {copy.id}
     assert not set(with_it[copy.id]) & set(without[copy.id])
+
+
+FILTER, FORMULA = "flograph.transform.filter_rows", "flograph.transform.expression"
+
+
+@pytest.mark.parametrize("type_id, formula, reached", [
+    (FILTER, "a == '${q}'", True), (FILTER, 'a > 1 and b != "${env:Q}"', True),
+    (FILTER, "`${q}` > 1", True), (FORMULA, "b = 1\nc = a + ' ${q}'", True),
+    (FILTER, "", False), (FILTER, "a == 'North'", False),
+    (FILTER, "a > ${q} and b == 'x'", False), (FILTER, "${q}", False),
+    (FORMULA, "# not this '${q}'\nb = a * ${q}", False)])
+def test_a_variable_in_quotes_is_worked_out_again(registry, monkeypatch,
+                                                  type_id, formula, reached):
+    """Its value goes in another way now. That is decided in shared code, and
+    every other formula gives what it did: those stay up to date."""
+    graph = Graph()
+    step = graph.add_node(registry.instantiate(type_id))
+    copy = graph.add_node(registry.instantiate(type_id))
+    graph.set_code(copy.id, copy.source + "\n# mine\n")
+    # one in quotes in a setting that holds no formula was always as typed
+    text = graph.add_node(registry.instantiate("flograph.input.text"))
+    text.params["value"] = "'${q}'"
+    for node in (step, copy):
+        node.params[varlinks.FORMULAS[type_id]] = formula
+        node.params["conditions"] = "a = '${q}'"
+
+    def hashes():
+        return {node_id: (node_fingerprint(graph, node_id, {}),
+                          freeze_fingerprint(graph, node_id))
+                for node_id in graph.nodes}
+    with_it = hashes()
+    monkeypatch.delitem(varlinks.FORMULAS, type_id)
+    without = hashes()
+    assert {n for n in with_it if with_it[n] != without[n]} == (
+        {step.id, copy.id} if reached else set())
 
 
 def test_a_result_from_before_is_worked_out_again(qtbot, registry, tmp_path):

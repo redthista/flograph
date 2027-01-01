@@ -99,9 +99,13 @@ class TestWhatItLists:
         assert screen.section_titles() == ["RECENT WORKFLOWS"]
         assert _names(screen) == [b, a]
 
-    def test_a_file_that_has_gone_is_left_out(self, window, tmp_path):
-        a = _workflow(tmp_path, "alpha")
-        _remember(window, recent=[str(tmp_path / "gone.flograph"), a])
+    def test_a_file_that_has_gone_is_left_out(self, qtbot, window, tmp_path):
+        """Once flograph has looked for it: see test_recent_files.py."""
+        a, gone = _workflow(tmp_path, "alpha"), str(tmp_path / "gone.flograph")
+        _remember(window, recent=[gone, a])
+        _screen(window)
+        qtbot.waitUntil(lambda: bool(window.recent_files.found(gone)),
+                        timeout=20000)
         assert _names(_screen(window)) == [a]
 
     def test_favourites_come_first_and_only_once(self, window, tmp_path):
@@ -111,9 +115,10 @@ class TestWhatItLists:
         assert screen.section_titles() == ["FAVOURITES", "RECENT WORKFLOWS"]
         assert _names(screen) == [b, a]
 
-    def test_each_says_when_it_was_edited(self, window, tmp_path):
+    def test_each_says_when_it_was_edited(self, qtbot, window, tmp_path):
         _remember(window, recent=[_workflow(tmp_path, "alpha", age_days=3)])
         row = _screen(window).rows()[0]
+        qtbot.waitUntil(lambda: bool(row.detail_label.text()), timeout=20000)
         assert row.detail_label.text() == "edited 3 days ago"
 
     def test_nothing_opened_yet_says_what_to_do(self, window):

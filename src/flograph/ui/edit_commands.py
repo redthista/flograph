@@ -159,10 +159,10 @@ def _why_not_the_canvas(window, widget, what: str) -> str:
     """The rest of "Nothing copied…", or "" where steps are what is meant."""
     if window._docks_away():
         page = window.graph.pages.get(window._current_page_id)
+        if page is not None and window.app_view.locks(page):
+            return ": this page is locked."
         if page is None or page.kind != "dashboard" or what == "rename":
             return ": the canvas is not on show."
-        if page.view_mode:
-            return ": this page is locked."
         return (". Right-click the page to paste a tile." if what == "paste"
                 else ". Right-click a tile to copy it.")
     # the lists of steps are another way to pick them on the canvas

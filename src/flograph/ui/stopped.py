@@ -9,19 +9,30 @@ dashboard tile, a report, a card, the Inspector), the step to look at is named.
 from __future__ import annotations
 
 from collections import Counter
+from dataclasses import dataclass
 from operator import itemgetter
-from typing import Optional
+from typing import Iterator, Mapping, Optional
 
-from PySide6.QtCore import QObject, QTimer
+from PySide6.QtCore import QObject, QTimer, Signal
 from PySide6.QtGui import QKeySequence
 
 from flograph.core import NodeStatus
 from flograph.core.app_facts import failed, state_for
+from flograph.core.page_needs import parts
+from flograph.engine import page_run
+from flograph.engine.missing import goes_back_to
 from flograph.engine.scheduler import RunFlags
+from flograph.sources import writes_files
 
 from . import find_jump
 
 WHERE = "The Model tab shows why."
+
+
+def where(graph) -> str:
+    """Where to look for the reason, "" where there is no Model tab."""
+    return WHERE if state_for(graph).model_tab else ""
+
 
 #: what is the matter with a step that others wait for: see `waiting`
 STOPPED, SWITCHED_OFF, WHEN_ASKED, NOT_KEPT = (
@@ -61,7 +72,7 @@ def nothing_to_show(graph, step) -> str:
     """For the place of a result that `step` is the reason there is none of."""
     why = matter(graph, step)
     return (f"“{step.label}” {why}, so there is nothing to show here."
-            + f" {WHERE}" * (why == STOPPED))
+            + f" {where(graph)}".rstrip() * (why == STOPPED))
 
 
 def stopped_step(graph, node) -> Optional[object]:
@@ -102,7 +113,10 @@ def waiting(graph, only=None) -> dict[str, object]:
         if node_id not in among:
             continue
         node = graph.nodes[node_id]
-        waits = node is only or node.dirty and not node.frozen
+        # One that let go of its result is not out of date. If it stops on
+        # the way to have it back, it is waited for all the same.
+        waits = node is only or not node.frozen and (node.dirty
+                                                     or stopped(node))
         off = not flags.active(node_id)
         above = [n for n in graph.predecessors(node_id) if n in why]
         ways = [(rank, away + 1, step) for n in above
@@ -126,10 +140,107 @@ def waiting(graph, only=None) -> dict[str, object]:
     return found
 
 
+#: What a step stopped for (`engine.errors.NodeError.about`), what whoever reads
+#: the page can put right first. "" for all that isn't known.
+KINDS = ("file", "held", "folder", "secret", "package", "unreadable",
+         "column", "numbers", "server", "memory", "")
+
+#: Of these, one trouble can stop several steps, and is told by its name.
+_SHARED = ("file", "held", "folder", "unreadable", "secret", "package",
+           "server")
+
+
+@dataclass(frozen=True)
+class Trouble:
+    """One thing that keeps something on a page from being up to date."""
+
+    #: one of `KINDS`
+    kind: str
+    #: as in `engine.errors.NodeError.about`
+    about: Mapping[str, str]
+    #: the steps that stopped for it, or go on without their file
+    steps: tuple[str, ...]
+    #: which parts of the page wait for them: see `core.page_needs.parts`
+    parts: frozenset[int]
+
+    @property
+    def node_id(self) -> str:
+        return self.steps[0]
+
+
+def page_trouble(graph, page, missing: Mapping[str, Mapping[str, str]],
+                 reads: Optional[Mapping[str, dict]] = None) -> list[Trouble]:
+    """What keeps something on this page from being up to date, the most useful
+    to know first. `missing`: see `StoppedSteps.missing`. `reads`: what each
+    step read (`OutputCache.reads`). Not what only needs a Run, or was stopped
+    by hand, and nothing that no part of the page shows."""
+    found: dict[tuple, tuple[Mapping, dict, set]] = {}
+    for part, node_id, step, about in _in_the_way(graph, page, missing,
+                                                  reads):
+        kind = about.get("kind", "")
+        key = ((kind, about.get("path") or about.get("name"))
+               if kind in _SHARED else ("", step))
+        _, steps, where_ = found.setdefault(key, (about, {}, set()))
+        steps[step] = None
+        where_.add(part)
+    troubles = [Trouble(about.get("kind", "") if about.get("kind") in KINDS
+                        else "", about, tuple(steps), frozenset(where_))
+                for about, steps, where_ in found.values()]
+    return sorted(troubles,
+                  key=lambda t: (KINDS.index(t.kind), -len(t.parts)))
+
+
+def _in_the_way(graph, page, missing, reads
+                ) -> Iterator[tuple[int, str, str, Mapping[str, str]]]:
+    """`(which part of the page, a step it shows, the step that this waits
+    for, what that one stopped for)`."""
+    flags = _run_flags(graph)
+    waits = waiting(graph)
+    writers = _writers(graph, reads, flags)
+    for i, shown in enumerate(parts(graph, page)):
+        for node_id in shown:
+            for step in goes_back_to(graph, node_id, missing, flags):
+                yield i, node_id, step, missing[step]
+            for each in (node_id, *_files_from(graph, node_id, writers,
+                                               flags)):
+                step = waits.get(each, graph.nodes[each])
+                if stopped(step) and flags.active(step.id):
+                    yield i, node_id, step.id, getattr(step.error, "about", {})
+
+
+def _writers(graph, reads, flags) -> dict[str, set[str]]:
+    """`{step that reads a file: those that have yet to write it again}`, if
+    any step stopped. No wire says so."""
+    if not any(map(stopped, graph.nodes.values())):
+        return {}
+    return page_run.Flow(graph, flags, {}, reads).writers_of(
+        graph.nodes, [nid for nid, node in graph.nodes.items() if node.dirty
+                      and writes_files(node.spec) and flags.active(nid)
+                      and not node.bypassed])
+
+
+def _files_from(graph, node_id: str, writers: Mapping[str, set[str]],
+                flags) -> list[str]:
+    """The steps whose files this one's result is made from, however many
+    files there are in between."""
+    found: dict[str, None] = {}
+    ahead = [node_id] if writers else []
+    while ahead:
+        for reader in goes_back_to(graph, ahead.pop(), writers, flags):
+            new = [nid for nid in writers[reader] if nid not in found]
+            found.update(dict.fromkeys(new))
+            ahead.extend(new)
+    return list(found)
+
+
 class StoppedSteps(QObject):
     """Names the steps that stopped: in the line that ends a run, in the
     Inspector, on the cards that wait for them, and one after the other with
     F8."""
+
+    #: How things stand was looked at again: a step stopped or works again, or
+    #: a source file is gone or back.
+    looked = Signal()
 
     #: how many the Inspector lists
     LISTED = 50
@@ -143,6 +254,8 @@ class StoppedSteps(QObject):
         self._steps: dict[str, int] = {}
         self._told: tuple = ({}, [])
         self._red: set[str] = set()
+        # those with a result from a source file that wasn't there
+        self._old: frozenset[str] = frozenset()
         self._at: Optional[str] = None      # where F8 went last
         # Those whose light went red since the run began. One whose result
         # could not be kept is not among those the engine says failed.
@@ -153,18 +266,33 @@ class StoppedSteps(QObject):
         self._timer.timeout.connect(self.look)
         window.engine.run_started.connect(self._in_run.clear)
         window.engine.run_recorded.connect(self._after_run)
+        for signal in (window.engine.sources_checked,
+                       window.engine.nothing_to_run):
+            signal.connect(lambda _: self._look_soon(self._old
+                                                     or self.missing))
         events = self._graph.events
         events.status_changed.connect(self._on_status)
         events.node_added.connect(
-            lambda node: self._look_soon(failed(node) or self._red))
+            lambda node: self._look_soon(failed(node) or self._matters))
         for event in (events.node_removed, events.label_changed,
                       events.connected, events.disconnected,
                       events.dirty_changed, events.frozen_changed,
                       events.active_changed, events.manual_changed,
                       events.frame_changed, events.proposed_changed):
-            event.connect(lambda *_: self._look_soon(self._red))
+            event.connect(lambda *_: self._look_soon(self._matters))
 
     # ----------------------------------------------------- where they stand
+
+    @property
+    def missing(self) -> dict[str, dict[str, str]]:
+        """{step: the source file that wasn't there at the last Run}, as in
+        `NodeError.about`. The step shows what it had read before."""
+        return self._window.engine.missing_files.now()
+
+    @property
+    def _matters(self) -> bool:
+        """Whether an edit can make any of it different."""
+        return bool(self._red or self._old)
 
     def _on_status(self, node_id: str, *_) -> None:
         if red := failed(self._graph.nodes[node_id]):
@@ -201,6 +329,25 @@ class StoppedSteps(QObject):
             self._told = now
             self._window.scene.set_stopped_above(said)
             self._window.inspector_panel.on_stopped_changed()
+        old = self._window.engine.missing_files.old()
+        if old != self._old:
+            news, self._old = old ^ self._old, old
+            for node_id in news & nodes.keys():
+                self._window._note_report_change(node_id)
+            self._tell_pages()
+        self.looked.emit()
+
+    def retell(self) -> None:
+        """The app view goes on or off, and with it the Model tab and Run,
+        which the pages may name."""
+        has = self._window.engine.cache.has
+        if self._matters or not all(map(has, self._graph.nodes)):
+            self._tell_pages()
+        self.looked.emit()
+
+    def _tell_pages(self) -> None:
+        for page in self._window._dashboard_pages.values():
+            getattr(page, "scene", page).look_again()
 
     def _that_stopped(self) -> set[str]:
         """Not one that is switched off since: nobody waits for it to be put

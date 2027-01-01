@@ -27,9 +27,14 @@ from collections import deque
 from dataclasses import dataclass, field, fields, replace
 from functools import lru_cache
 
+from ..losses import unmarked
 from .formula import (FormulaSyntaxError, bind_column_refs, cell_name,
-                      col_letters, evaluate, parse_formula_cached, refs_and_ranges,
-                      translate)
+                      col_letters, evaluate, parse_formula_cached,
+                      refs_and_ranges)
+from .outline import Group, clamp
+from .rows import (Own, between, in_the_order_of, masked, of_the_input,
+                   unmasked)
+from .same_rows import GONE, found
 from .schema import ColumnSpec, Sheet, day_cell, is_formula
 from .values import (ERR_CYCLE, ERR_REF, ERR_SYNTAX, ERR_VALUE, LONG,
                      FormulaError, RangeValue, WrongOrder, format_number,
@@ -313,17 +318,6 @@ def _same_places(was: list, names: list) -> bool:
     return not any(_on([*pairs, pair], was, names) for pair in beside)
 
 
-_ROW = re.compile(r"\"[^\"]*\"|\[[^\]]*\]"
-                  r"|(?<![\w.$])(\$?[A-Za-z]{1,3})(\d+)(?![\w(.])")
-
-
-def _masked(src: str, row: int) -> str:
-    """The formula with how far off a row is, in place of its number, so that
-    one filled down is the same text in every row."""
-    return _ROW.sub(lambda m: m[0] if m[1] is None
-                    else f"{m[1]}\0{int(m[2]) - row}\0", src)
-
-
 def _followed(texts: list, now: dict) -> list:
     """A column's cells after the columns got the places in `now`
     (formula.follow_layout). Most are one formula filled down, which is
@@ -333,11 +327,10 @@ def _followed(texts: list, now: dict) -> list:
     out, known = [], {}
     for row, src in enumerate(texts, 1):
         if now and src[:1] == "=":
-            shape = _masked(src, row)
+            shape = masked(src, row)
             if shape not in known:
-                known[shape] = _masked(follow_layout(src, now), row)
-            src = re.sub("\0(-?\\d+)\0", lambda m: str(int(m[1]) + row),
-                         known[shape])
+                known[shape] = masked(follow_layout(src, now), row)
+            src = unmasked(known[shape], row)
         out.append(src)
     return out
 
@@ -355,7 +348,7 @@ def _reads(stored: Sheet, own: list) -> tuple[dict, list]:
     cells = columns_of(stored.names)
     read, formulas = {}, set()
     for i in own:
-        shapes = {_masked(row[i], r): row[i]
+        shapes = {masked(row[i], r): row[i]
                   for r, row in enumerate(stored.rows, 1) if row[i][:1] == "="}
         for src in shapes.values():
             for col in columns_read(src, places, names, cells):
@@ -403,8 +396,8 @@ def _laid_out(merged: Sheet, stored: Sheet) -> tuple[list, list, dict]:
     read, formulas = _reads(stored, own)
     if was and have[:len(was)] == was:
         # not if one of them was out: it only kept its place
-        if "=#REF!" not in [cell for row in stored.rows[:1]
-                            for cell in row[:len(was)]] \
+        if GONE not in [cell for row in stored.rows[:1]
+                        for cell in row[:len(was)]] \
                 and _same_places(was, names):
             merged.instead = {have[i]: names[i] for i in sorted(read)
                               if i < len(was) and have[i] != names[i]}
@@ -429,20 +422,44 @@ def _laid_out(merged: Sheet, stored: Sheet) -> tuple[list, list, dict]:
     return own + lost, order, now
 
 
-def merge_linked_sheet(base: Sheet, stored: Sheet) -> Sheet:
+def _users(stored: Sheet, given) -> list:
+    """The places of the columns in a stored sheet that are the user's, and
+    not those of its input, which gives the columns `given` now."""
+    theirs = {*given, *(() if stored.unplugged else stored.wired or ())}
+    return [i for i, name in enumerate(stored.column_names())
+            if name not in theirs]
+
+
+def merge_linked_sheet(base: Sheet, stored: Sheet, by: str = "") -> Sheet:
     """Refresh semantics for a Table fed by its input, like an Excel table
     with custom columns beside a Power Query load: input columns replace
     stored columns of the same name (keeping any stored width), while the
-    user's additions survive at the end, stretched to the new row count,
-    their formulas reading the columns they read before (_same_places). What
-    the input had and has no more goes, but stays with #REF! in its cells if
-    a formula reads it (Sheet.gone). When rows grow, a trailing formula
-    fills down with shifted references; literals leave new rows blank. When
-    rows shrink, extra cells drop off."""
+    user's additions survive at the end, their formulas reading the columns
+    they read before (_same_places). What the input had and has no more goes,
+    but stays with #REF! in its cells if a formula reads it (Sheet.gone).
+
+    The rows are the input's too, and what the user has beside one goes where
+    it goes (same_rows.py): `by` is what they are known by, if the user has
+    said so. A new row gets the formulas that are filled down, and is blank
+    where values were typed. What is beside a row that isn't there now is in
+    Sheet.moved, and stays in the stored sheet."""
     stored = stored.before or stored
+    laid, moved = in_the_order_of(
+        base, stored, _users(stored, base.column_names()), by)
+    merged = _merged(base, laid, stored)
+    merged.moved = moved
+    if moved and not merged.gone:
+        merged.stops = unmarked(moved.stops)
+    return merged
+
+
+def _merged(base: Sheet, stored: Sheet, before: Sheet) -> Sheet:
+    """The input's sheet with what is the user's in `stored`, row by row. As
+    it was `before` its rows were laid out anew, it says where the columns
+    go: the input may have no rows this month."""
     merged = base.copy()
     given = set(merged.column_names())
-    own, order, now = _laid_out(merged, stored)
+    own, order, now = _laid_out(merged, before)
     stored_by_name = {c.name: c for c in stored.columns}
     for col in merged.columns:
         mine = stored_by_name.get(col.name)
@@ -462,32 +479,23 @@ def merge_linked_sheet(base: Sheet, stored: Sheet) -> Sheet:
     merged.freeze_rows, merged.freeze_cols = (stored.freeze_rows,
                                               stored.freeze_cols)
     merged.show_totals = stored.show_totals
+    merged.known, merged.again = list(stored.known), set(stored.again)
     merged.names = {name: _followed(["=" + target], now)[0][1:]
                     for name, target in stored.names.items()}
-    merged.hidden_rows = {r for r in stored.hidden_rows
-                          if r < merged.n_rows}
-    merged.row_heights = {r: h for r, h in stored.row_heights.items()
-                          if r < merged.n_rows}
-    if stored.groups:
-        from .outline import clamp
-        merged.groups = clamp(
-            [type(g)(g.start, g.end, g.collapsed) for g in stored.groups],
-            merged.n_rows)
+    merged.hidden_rows = set(stored.hidden_rows)
+    merged.row_heights = dict(stored.row_heights)
+    merged.groups = clamp(stored.groups, merged.n_rows)
 
     n_rows = merged.n_rows
     for idx in own:
         col = stored.columns[idx]
-        values = _followed([row[idx] for row in stored.rows], now)
+        texts = [row[idx] for row in stored.rows]
+        cells = _followed(texts, now)
         if col.name in merged.gone:
-            values = ["=#REF!"]
-        cells = values[:n_rows]
-        template = values[-1] if values else ""
-        template_row = len(values) - 1
-        for row in range(len(cells), n_rows):
-            if is_formula(template):
-                cells.append(translate(template, row - template_row, 0))
-            else:
-                cells.append("")
+            cells = [GONE] * n_rows
+        elif now and not merged.reworded:
+            merged.reworded = next((both for both in zip(texts, cells)
+                                    if both[0] != both[1]), ())
         merged.columns.append(ColumnSpec(
             col.name, col.type, col.width, list(col.choices), col.strict,
             dict(col.format) if col.format else None, col.total,
@@ -534,7 +542,7 @@ def cut_off(shown: Sheet, stored: Sheet) -> None:
         found: dict = {("cell", r, names[i]): cell
                        for r, row in enumerate(sheet.rows)
                        for i, cell in enumerate(row) if cell.strip()
-                       and (names[i] not in theirs or cell == "=#REF!")}
+                       and (names[i] not in theirs or cell == GONE)}
         for kind in ("notes", "styles"):
             found |= {(kind, r, names[c]): value for (r, c), value
                       in getattr(sheet, kind).items() if c < len(names)}
@@ -550,41 +558,50 @@ def cut_off(shown: Sheet, stored: Sheet) -> None:
         return found
 
     mine = users(left)
-    if not mine or (mine == users(shown)
+    if not mine or (mine == users(shown) and left.n_rows <= shown.n_rows
                     and left.column_names() == shown.column_names()):
         return
-    shown.before = left = left.copy()
-    for i, col in enumerate(left.columns):
-        if col.name in theirs:                  # those come with the input
-            for row in left.rows:
-                row[i] = row[i] if row[i] == "=#REF!" else ""
+    shown.before = left.copy()
 
 
-def look_on(sheet: Sheet) -> None:
+def look_on(sheet: Sheet, by: str = "") -> None:
     """The user has changed how the sheet looks and typed nothing: have that
     in Sheet.before as well, beside what `sheet` has no rows or columns for."""
     left, looks = sheet.before, {col.name: _look(col) for col in sheet.columns}
     left.columns = [replace(col, **looks.get(col.name, {}))
                     for col in left.columns]
-    for name in ("freeze_rows", "freeze_cols", "show_totals"):
+    if sheet.freeze_rows != min(left.freeze_rows, max(sheet.n_rows - 1, 0)):
+        left.freeze_rows = sheet.freeze_rows
+    for name in ("freeze_cols", "show_totals"):
         setattr(left, name, getattr(sheet, name))
     at = {name: i for i, name in enumerate(left.column_names())}
-    n_rows, seen = sheet.n_rows, {at[name] for name in looks if name in at}
+    came = found(of_the_input(sheet), left, by).came
+    now, seen = set(came), {at[name] for name in looks if name in at}
     for name in ("notes", "styles"):
         setattr(left, name, {
             (r, c): value for (r, c), value in getattr(left, name).items()
-            if r >= n_rows or c not in seen} | {
-            (r, at[sheet.columns[c].name]): value
+            if r not in now or c not in seen} | {
+            (came[r], at[sheet.columns[c].name]): value
             for (r, c), value in getattr(sheet, name).items()
-            if c < sheet.n_cols and sheet.columns[c].name in at})
-    left.hidden_rows = sheet.hidden_rows | {
-        r for r in left.hidden_rows if r >= n_rows}
-    left.row_heights = sheet.row_heights | {
-        r: height for r, height in left.row_heights.items() if r >= n_rows}
-    longer = [g for g in left.groups if g.end >= n_rows]
-    cut = {(g.start, n_rows - 1) for g in longer}
-    left.groups = [g for g in sheet.groups
-                   if (g.start, g.end) not in cut] + longer
+            if c < sheet.n_cols and sheet.columns[c].name in at
+            and came[r] is not None})
+    left.hidden_rows = left.hidden_rows - now | {
+        came[r] for r in sheet.hidden_rows if came[r] is not None}
+    left.row_heights = {
+        r: height for r, height in left.row_heights.items()
+        if r not in now} | {came[r]: height for r, height
+                            in sheet.row_heights.items()
+                            if came[r] is not None}
+    whole = Own(left, []).at(came)[0].groups
+    if [(g.start, g.end) for g in sheet.groups] != [
+            (g.start, g.end) for g in whole]:
+        rows = between(came, sorted(set(range(left.n_rows)) - now))
+        spot = {r: i for r, i in rows if r is not None}
+        left.groups = clamp([Group(spot[g.start], spot[g.end], g.collapsed)
+                             for g in sheet.groups
+                             if None not in (spot[g.start], spot[g.end])]
+                            + [g for g in left.groups if now.isdisjoint(
+                                range(g.start, g.end + 1))], left.n_rows)
 
 
 class _Cells:
@@ -626,7 +643,9 @@ def evaluate_sheet(sheet: Sheet) -> EvalResult:
     return SheetEvaluator(sheet).result
 
 
-def _error_text(value: FormulaError) -> str:
+def _error_text(value: FormulaError, stops: str = "") -> str:
+    if value.code == ERR_REF and stops and not value.detail:
+        return stops
     return f"{value.code} — {value.detail}" if value.detail else value.code
 
 
@@ -650,7 +669,7 @@ class SheetEvaluator:
     def _signature(self, sheet: Sheet):
         return (sheet.n_rows, sheet.n_cols,
                 tuple((c.name, c.type) for c in sheet.columns),
-                tuple(sorted(sheet.names.items())))
+                tuple(sorted(sheet.names.items())), sheet.stops)
 
     def _compile(self, sheet: Sheet, r: int, c: int) -> None:
         """Read cell (r, c) afresh: its literal value, or its formula and
@@ -720,7 +739,7 @@ class SheetEvaluator:
             for c in range(n_cols):
                 value = self.values[r][c]
                 if isinstance(value, FormulaError):
-                    self.errors[(r, c)] = _error_text(value)
+                    self.errors[(r, c)] = _error_text(value, sheet.stops)
         self.result = EvalResult(self.values, self.errors, self.wrong_dates)
         return self.result
 
@@ -865,7 +884,7 @@ class SheetEvaluator:
             r, c = cell
             value = self.values[r][c]
             if isinstance(value, FormulaError):
-                self.errors[cell] = _error_text(value)
+                self.errors[cell] = _error_text(value, sheet.stops)
             else:
                 self.errors.pop(cell, None)
         self.result = EvalResult(self.values, self.errors, self.wrong_dates)

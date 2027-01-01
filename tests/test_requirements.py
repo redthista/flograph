@@ -2,6 +2,8 @@
 from types import SimpleNamespace
 
 from flograph import requirements as req
+from flograph.core import NodeRegistry
+from flograph.ui.requirements_dialog import flow_needs
 
 SOURCE = '''
 import os, json
@@ -134,3 +136,137 @@ class TestAFlow:
         node = registry.instantiate("flograph.viz.mermaid")
         needs = req.requirements_of([node], weblib_installed=lambda n: False)
         assert any(n.kind == req.WEBLIB and n.name == "mermaid" for n in needs)
+
+
+class TestWhatTheSettingsDecide:
+    """Some steps import nothing themselves: what they need goes by their
+    settings and the name of the file."""
+
+    @staticmethod
+    def _needs(step, there=(), **params):
+        node = SimpleNamespace(
+            label=step, source="", type_id=f"flograph.{step}", params=params,
+            spec=SimpleNamespace(label=step, broken=False))
+        return {n.name: n.installed for n in req.requirements_of(
+            [node], weblib_installed=lambda name: True,
+            importable=lambda module: module in there, name_installed=False)}
+
+    def test_a_workbook(self):
+        def needs(there=(), **params):
+            return self._needs("io.read_excel", there, **params)
+
+        assert needs(path="a.xlsx") == {"python-calamine": False}
+        assert needs({"openpyxl"}, path="a.xlsx") == {"openpyxl": True}
+        assert needs({"python_calamine"}, path="a.xlsx") == {
+            "python-calamine": True}
+        # openpyxl can't read these
+        assert needs({"openpyxl"}, path="a.xls") == {"python-calamine": False}
+        assert needs({"xlrd"}, path="A.XLS") == {"xlrd": True}
+        assert needs({"openpyxl"}, path="a.xls", engine="xlrd") == {
+            "xlrd": False}
+        assert needs(path="a.ods", engine="odf") == {"odfpy": False}
+
+    def test_a_parquet_file_takes_either(self):
+        for step in ("io.read_parquet", "io.write_parquet",
+                     "io.read_parquet_folder"):
+            assert self._needs(step, engine="auto") == {"pyarrow": False}
+            assert self._needs(step, {"fastparquet"}, engine="auto") == {
+                "fastparquet": True}
+            assert self._needs(step, {"pyarrow"}, engine="fastparquet") == {
+                "fastparquet": False}
+        assert self._needs("io.read_parquet_folder", engine="polars") == {
+            "polars": False}
+
+    def test_a_csv_needs_nothing_until_it_is_told(self):
+        for step in ("io.read_csv", "io.read_csv_folder", "io.read_csv_dict"):
+            for engine in ("auto", "c", "python"):
+                assert self._needs(step, engine=engine) == {}
+            assert self._needs(step, engine="pyarrow") == {"pyarrow": False}
+        assert self._needs("io.read_csv_folder", engine="polars") == {
+            "polars": False}
+
+    def test_a_step_that_reads_any_file(self):
+        def needs(there=(), **params):
+            return set(self._needs("io.read_file", there, **params))
+
+        assert needs(path="a.csv") == set()
+        assert needs(path="a.csv", csv_engine="pyarrow") == {"pyarrow"}
+        assert needs(path="a.pq") == {"pyarrow"}
+        assert needs({"openpyxl"}, path="a.xlsx") == {"openpyxl"}
+        assert needs(path="a.txt", format="excel") == {"python-calamine"}
+        assert needs(path="a.db", engine="polars", format="sqlite") == set()
+        assert needs(path="a.json", engine="polars") == {"polars"}
+        # the box of a kind this file isn't of says nothing
+        assert needs(path="a.csv", parquet_engine="fastparquet") == set()
+        assert needs() == set()
+
+    def test_a_workbook_that_is_written(self):
+        def needs(there=(), **params):
+            return self._needs("io.write_excel", there, **params)
+
+        assert needs(path="a.xlsx") == {"openpyxl": False}
+        assert needs({"xlsxwriter"}, engine="auto") == {"xlsxwriter": True}
+        assert needs({"openpyxl"}, engine="xlsxwriter") == {
+            "xlsxwriter": False}
+        assert needs({"openpyxl"}, path="a.ods") == {"odfpy": False}
+
+    def test_a_database(self):
+        def needs(url):
+            return set(self._needs("connect.sql_query", url=url))
+
+        assert needs("${env:DATABASE_URL}") == set()
+        assert needs("sqlite:///sales.db") == set()
+        assert needs("postgresql://pc/sales") == {"psycopg2-binary"}
+        assert needs("postgresql+psycopg://pc/sales") == {"psycopg"}
+        assert needs("mysql+pymysql://pc/sales") == {"pymysql"}
+        assert needs("mssql://pc/sales") == {"pyodbc"}
+
+    def test_steps_that_get_it_from_a_helper(self):
+        assert self._needs("ml.train_model") == {"scikit-learn": False}
+        assert self._needs("ml.outlier_detection", method="IQR") == {}
+        assert self._needs("ml.outlier_detection",
+                           method="isolation forest") == {
+                               "scikit-learn": False}
+        assert self._needs("ai.llm_classify") == {"httpx": False}
+        assert set(self._needs("connect.dataiku_upload", format="xlsx")) == {
+            "dataiku-api-client", "openpyxl"}
+
+    def test_every_step_named_here_is_one(self):
+        """With the settings it comes with, and with every one of the choices
+        it offers."""
+        registry = NodeRegistry()
+        registry.load_builtins()
+        for step in req._BY_SETTING:
+            spec = registry.get(f"flograph.{step}")
+            params = spec.default_params()
+            for param in spec.params:
+                for choice in getattr(param, "options", None) or [None]:
+                    asked = params if choice is None else {
+                        **params, param.name: choice}
+                    for ways in req.modules_by_setting(spec.type_id, asked):
+                        assert ways and all(
+                            isinstance(way, str) and way
+                            and req.package_for(way, {})[1] for way in ways)
+
+    def test_the_names_are_known_and_no_guess(self):
+        node = SimpleNamespace(
+            label="Draw", source="import plotly\n", type_id="user.draw",
+            params={}, spec=SimpleNamespace(label="Draw", broken=False))
+        [need] = req.requirements_of([node], importable=lambda module: False)
+        assert need.certain
+
+
+def test_each_module_is_looked_for_once():
+    asked = []
+    nodes = [_node(f"Step {n}", "import sklearn\nimport zzq_nowhere\n")
+             for n in range(20)]
+    req.requirements_of(nodes, weblib_installed=lambda name: True,
+                        importable=lambda module: asked.append(module))
+    assert sorted(asked) == ["sklearn", "zzq_nowhere"]
+
+
+def test_a_flow_that_draws_with_matplotlib_says_so():
+    """Manage Packages won't remove it, but it doesn't come with flograph."""
+    graph = SimpleNamespace(nodes={"a": _node(
+        "Draw", "import matplotlib.figure\nimport pandas\nimport psutil\n")})
+    assert [need.name for need in flow_needs(graph)] == ["matplotlib"]

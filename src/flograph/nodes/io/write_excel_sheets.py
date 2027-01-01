@@ -14,14 +14,19 @@ down and cleaned rather than failing the write.
 columns. **Fit columns** sizes each column to its contents, **Bold header**
 and **Freeze header** make the header row read as one.
 
-The file is written whole each run, replacing what was there. Needs the
-`openpyxl` package (the `excel` extra). **path** comes out for the next
-step — an email, a File Operations move to an archive folder.
+Text stays text, also when it begins with =; turn on **Text that begins
+with = is a formula** to write formulas. Excel keeps 15 digits of a number,
+so a column with a longer whole number, an order number for one, goes as
+text.
+
+The file is written whole each run, replacing what was there. **path** comes
+out for the next step — an email, a File Operations move to an archive
+folder.
 """
 NODE = {
     "label": "Write Excel (Sheets)",
     "category": "IO",
-    "version": "1.1",
+    "version": "1.2",
     "inputs": [
         ("sheet1", "dataframe"),
         ("sheet2", "dataframe", {"optional": True}),
@@ -44,25 +49,13 @@ PARAMS = [
      "default": True},
     {"name": "index", "type": "bool", "label": "Write index",
      "default": False},
+    {"name": "formulas", "type": "bool",
+     "label": "Text that begins with = is a formula", "default": False},
     {"name": "sheet_names", "type": "text", "label": "Sheet names",
      "default": "", "placeholder": "P&L\nBy product\nBy region"},
 ]
 
 _FIXED_ORDER = ("sheet1", "sheet2")
-_BAD = set('[]:*?/\\')
-
-
-def _clean(name, n, taken):
-    """A sheet name Excel will take, unique in this workbook."""
-    text = "".join(ch for ch in str(name).strip() if ch not in _BAD)
-    text = text.strip("'")[:31] or f"Sheet{n}"
-    base, k = text, 2
-    while text.lower() in taken:
-        suffix = f" ({k})"
-        text = base[:31 - len(suffix)] + suffix
-        k += 1
-    taken.add(text.lower())
-    return text
 
 
 def run(ctx, **inputs):
@@ -70,7 +63,9 @@ def run(ctx, **inputs):
 
     import pandas as pd
 
+    from flograph.core.excel_cells import sheet_name, write
     from flograph.core.turns import alone_with
+    from flograph.workbooks import workbook
 
     p = ctx.params
     path = str(p["path"]).strip()
@@ -92,8 +87,8 @@ def run(ctx, **inputs):
 
     typed = p["sheet_names"].splitlines()
     taken = {"summary"} if p["add_summary"] else set()
-    titles = [_clean(typed[i] if i < len(typed) else "", i + 1, taken)
-              for i in range(len(frames))]
+    titles = [sheet_name(typed[i] if i < len(typed) else "", taken,
+                         f"Sheet{i + 1}") for i in range(len(frames))]
 
     try:
         from openpyxl.styles import Font
@@ -107,16 +102,17 @@ def run(ctx, **inputs):
     os.makedirs(folder, exist_ok=True)
     index = bool(p["index"])
     with (alone_with(path, ctx),
-          pd.ExcelWriter(path, engine="openpyxl") as writer):
+          workbook(path, ctx, engine="openpyxl") as writer):
         if p["add_summary"]:
-            pd.DataFrame({
+            write(ctx, writer, pd.DataFrame({
                 "sheet": titles,
                 "rows": [len(f) for f in frames],
                 "columns": [f.shape[1] for f in frames],
-            }).to_excel(writer, sheet_name="Summary", index=False)
+            }), "Summary")
         for title, frame in zip(titles, frames):
             ctx.check_cancelled()
-            frame.to_excel(writer, sheet_name=title, index=index)
+            write(ctx, writer, frame, title, index,
+                  formulas=bool(p.get("formulas", False)))
 
         for sheet in writer.book.worksheets:
             if sheet.max_row < 1:

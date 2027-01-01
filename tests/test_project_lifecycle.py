@@ -360,6 +360,7 @@ def test_nothing_a_flow_holds_is_forgotten(window):
     lost until somebody adds it there. This finds out which are moved, and a
     new one fails here until it is moved or listed above."""
     from flograph.core import Frame, Graph, Page, Shape
+    from flograph.places import Place
     loaded = Graph()
     steps = [loaded.add_node(window.registry.instantiate(
         "flograph.util.reroute", pos=(x, 0))) for x in (0, 200)]
@@ -375,6 +376,10 @@ def test_nothing_a_flow_holds_is_forgotten(window):
     loaded.set_date_order("month" if window.graph.date_order != "month"
                           else "day")
     loaded.ai_privacy = {"level": "names"}
+    loaded.open_page, loaded.opens_as_app = "p", True
+    loaded.saved_in, loaded.place = ["S:/Sales"], Place("S:/Sales/a.flograph")
+    loaded.starts_from = "S:/Start"
+    loaded.made_with, loaded.unknown = "99.1", {"guide": {"steps": [1]}}
 
     empty, moved = vars(Graph()), set(vars(loaded))
     moved -= WORKED_OUT_AGAIN | OF_THIS_WINDOW

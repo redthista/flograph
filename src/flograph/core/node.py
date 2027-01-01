@@ -158,11 +158,20 @@ class NodeInstance:
     # Runtime only: this node ran, and its value was dropped as Drop Output
     # asked. Drawn as a badge and explained in the tooltip; never saved.
     released: bool = False
+    # Runtime only: the project's file had another result for this node than
+    # was saved there, and it was not used. A frozen node then waits to be
+    # asked before it runs. See scheduler.RunFlags.manual.
+    refused: bool = False
     # Runtime only here, though the file keeps it with the results: what this
     # node's result leaves out, a line each, in the step's own words
     # (`ctx.lost`, core.losses). It worked, so its status is DONE like any
     # other's; a view shows this by the shape of the light.
     lost: tuple[str, ...] = ()
+    # Runtime only: the mark the project's file gives this step, for one whose
+    # code isn't on this PC (its node pack is missing). Every result below is
+    # marked by it, and it can't be worked out here. See
+    # engine.cache_persistence.
+    saved_mark: str = ""
     # What this node's params and inputs hashed to at the moment it was
     # frozen. Compared after a run to tell a pin that still reflects the
     # graph from one that has been quietly overtaken by an edit upstream;

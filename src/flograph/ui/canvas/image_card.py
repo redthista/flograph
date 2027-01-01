@@ -32,12 +32,16 @@ rather than decoded, so it stays sharp at every zoom.
 from __future__ import annotations
 
 import hashlib
+import os
 from typing import Callable, Optional
 
 from PySide6.QtCore import QBuffer, QByteArray, QIODevice, QRectF, QSize, Qt
 from PySide6.QtGui import QImageReader, QMovie, QPainter, QPixmap
 
+from flograph import places, sources
 from flograph.core.images import resolve_source
+
+from .. import in_time
 
 # Ceiling on the decoded buffer for one card, in pixels (~16 MB at RGBA).
 # Only "Original size" and a hard-zoomed-in "Fill" can push past a card-sized
@@ -81,6 +85,41 @@ def image_source(node, payload=None) -> str:
         if wired:
             return str(wired)
     return str(node.params.get("path", "") or "")
+
+
+#: Stands on a card whose drive or server hasn't answered yet.
+NO_ANSWER = "Waiting for the drive this file is on"
+
+
+def look_up(resolve: Callable, source: str, place: Optional[places.Place],
+            later: Optional[Callable[[tuple], None]] = None) -> list[tuple]:
+    """`[(source, place, what `resolve` makes of the file they lead to, "" or
+    why it can't)]`, or an empty list if a drive keeps the window waiting.
+    See `in_time.ask`."""
+    if not sources.is_path(source):
+        return [_look_up(resolve, source, place)]
+    return in_time.ask(source, _look_up, resolve, source, place, later=later)
+
+
+def _look_up(resolve: Callable, source: str,
+             place: Optional[places.Place]) -> tuple:
+    try:
+        return source, place, resolve(places.here(source, place).path), ""
+    except (ValueError, OSError) as exc:
+        return source, place, None, str(exc)
+
+
+def file_here(source: str, place: Optional[places.Place]) -> str:
+    """The file that a card's path leads to. "" for a picture that is none,
+    and for one that isn't there."""
+    for _, _, path, _ in look_up(_file, source, place):
+        return path or ""
+    return ""
+
+
+def _file(path: str) -> str:
+    path = os.path.expanduser(path)
+    return path if os.path.isfile(path) else ""
 
 
 def target_size(natural: QSize, box: QSize, fit: str,
@@ -128,6 +167,7 @@ class CardImage:
     def __init__(self, on_frame: Callable[[], None]) -> None:
         self._on_frame = on_frame
         self._source = ""          # the raw string, as given
+        self._place = None         # where the flow is that it stands in
         self._path = ""            # set only when the source is a real file
         self._data: Optional[bytes] = None  # set only when it is not
         self._key = ""             # identifies the artwork in the decode cache
@@ -149,8 +189,10 @@ class CardImage:
     # ------------------------------------------------------------- source
 
     def set_source(self, source: str, fit: str, animate: bool,
-                   scale: float = 1.0) -> None:
-        """Point the card at a path, a `data:` URI or a base64 blob.
+                   scale: float = 1.0,
+                   place: Optional[places.Place] = None) -> None:
+        """Point the card at a path, a `data:` URI or a base64 blob. `place`
+        is where the flow stands, as the step finds the file by it.
 
         Cheap and idempotent: an unchanged source does nothing at all, and
         re-decoding is deferred to the next paint. Resolving happens here
@@ -159,12 +201,13 @@ class CardImage:
         """
         source = str(source or "").strip()
         scale = min(SCALE_MAX, max(SCALE_MIN, scale))
-        if (source == self._source and fit == self._fit
+        if ((source, place) == (self._source, self._place)
+                and fit == self._fit
                 and animate == self._animate and scale == self._scale):
             return
-        if source != self._source:
+        if (source, place) != (self._source, self._place):
             self._release()
-            self._source = source
+            self._source, self._place = source, place
             self._resolve()
         self._fit = fit if fit in FIT_MODES else DEFAULT_FIT
         self._animate = animate
@@ -181,11 +224,24 @@ class CardImage:
         self._key = ""
         if not self._source:
             return
-        try:
-            data, mime, path = resolve_source(self._source)
-        except (ValueError, FileNotFoundError, OSError) as exc:
-            self.error = str(exc)
-            return
+        self.error = NO_ANSWER
+        for found in look_up(resolve_source, self._source, self._place,
+                             self._take_late):
+            self._take(found)
+
+    def _take_late(self, found: tuple) -> None:
+        if self.error == NO_ANSWER and self._take(found):
+            self._decoded_key = ()
+            self._on_frame()
+
+    def _take(self, found: tuple) -> bool:
+        source, place, resolved, why = found
+        if (source, place) != (self._source, self._place):
+            return False        # it shows another by now
+        self.error = why
+        if resolved is None:
+            return True
+        data, mime, path = resolved
         self._is_svg = (mime == SVG_MIME)
         if path:
             # Keep reading from the file: Qt can decode it scaled straight off
@@ -196,6 +252,12 @@ class CardImage:
         else:
             self._data = data
             self._key = "blob:" + hashlib.sha256(data).hexdigest()[:16]
+        return True
+
+    @property
+    def picture(self) -> str:
+        """The source as whoever copies the picture can read it."""
+        return self._path or self._source
 
     def reload(self) -> None:
         """Forget everything decoded and read the source again."""

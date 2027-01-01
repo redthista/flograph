@@ -35,7 +35,9 @@ A flow saves only which node it used, not the pack's code — the pack is
 installed once, not copied into every project. The flow does record which
 packs it used, so opening it where a pack is missing shows those nodes as
 broken placeholders that say **which pack to install**. Their wiring and
-settings are kept; install the pack and open the flow again.
+settings are kept. So are the results that were saved with the flow, theirs and
+those of the steps below, so its dashboards and reports can be read without the
+pack. To run those steps again, install the pack and open the flow again.
 
 Editing a pack node's code turns that one node into a fork, exactly like
 editing a built-in node, and **Reset** brings it back.

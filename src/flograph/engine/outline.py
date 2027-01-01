@@ -23,7 +23,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Mapping, Optional
 
-from flograph import secrets
+from flograph import places, secrets
 from flograph.core import varlinks
 from flograph.core.controls import (
     as_iso_date, as_number, as_offered, cast_choice, colour_value,
@@ -145,6 +145,8 @@ def outline(graph, project: "str | Path",
     off = switched_off(graph, flags)
     known = secrets.values(graph)
     settings = _settings(graph)
+    own = os.path.dirname(project)
+    starts = places.place_of(graph, project, run=True, started_in=own).base
     for node_id in graph.topo_order():
         node, below = graph.nodes[node_id], graph.successors(node_id)
         if node_id in off:
@@ -170,7 +172,7 @@ def outline(graph, project: "str | Path",
                 found.held.append(held(node_id, "bypassed", "is bypassed"))
         else:
             params = settings(node)
-            _tell(found, graph, node, params, os.path.dirname(project),
+            _tell(found, graph, node, params, own, starts,
                   when or datetime.now(),
                   lambda text: secrets.hide(text, known))
     return found
@@ -185,17 +187,18 @@ def products(graph) -> set[str]:
             if _file_param(node, params) or _sends(node, params)}
 
 
-def _tell(found: Outline, graph, node, params: Mapping[str, Any], folder: str,
-          when: datetime, hide) -> None:
-    """Add what a step that runs does."""
+def _tell(found: Outline, graph, node, params: Mapping[str, Any], own: str,
+          starts: str, when: datetime, hide) -> None:
+    """Add what a step that runs does. A name without a folder `starts` from
+    there, mostly the flow's `own` folder."""
     name = _file_param(node, params)
     if name:
         path = _path(graph, node, params, name, when)
         found.makes.append(Makes(
             node.id, node.label, hide(_what(graph, node, params)),
-            hide(os.path.normpath(os.path.join(folder, path))) if path else "",
+            hide(os.path.normpath(os.path.join(starts, path))) if path else "",
             _each_time(node, params, name),
-            bool(path) and not os.path.isabs(path)))
+            bool(path) and not os.path.isabs(path) and starts == own))
     sends = _sends(node, params)
     if sends:
         found.sends.append(Sends(node.id, node.label, hide(sends)))

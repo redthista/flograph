@@ -18,6 +18,10 @@ from PySide6.QtWidgets import (
 from flograph import packages
 from flograph.requirements import PACKAGE, WEBLIB, missing, requirements_of
 
+#: What comes with flograph. matplotlib doesn't, although Manage Packages
+#: won't remove it: a flow that draws with it needs it like any other.
+ALWAYS_THERE = packages.CORE_PACKAGES - {"matplotlib"} | {"psutil"}
+
 #: how many node names a row lists before "and N more"
 USED_BY_SHOWN = 3
 
@@ -57,7 +61,7 @@ def flow_needs(graph, name_installed: bool = True) -> list:
     """What `graph` needs — flograph's own dependencies left out, since
     they are there whenever flograph is running. `name_installed=False`
     for a quick count of what is missing (see `requirements_of`)."""
-    return requirements_of(graph.nodes.values(), skip=packages.CORE_PACKAGES,
+    return requirements_of(graph.nodes.values(), skip=ALWAYS_THERE,
                            name_installed=name_installed)
 
 

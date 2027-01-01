@@ -1,17 +1,21 @@
 """Write Excel
 
 Write a DataFrame to an Excel workbook. Passes the table through so the
-pipeline can continue. Requires the optional `openpyxl` dependency.
+pipeline can continue.
 
 'add sheet' keeps the other sheets of an existing workbook and writes
 into it (falling back to creating the file if it doesn't exist); 'If
 sheet exists' then decides between replacing the sheet, erroring, adding
 a numbered copy, or overlaying cells onto the existing sheet.
+
+Text stays text, also when it begins with =; turn on 'Text that begins with
+= is a formula' to write formulas. Excel keeps 15 digits of a number, so a
+column with a longer whole number, an order number for one, goes as text.
 """
 NODE = {
     "label": "Write Excel",
     "category": "IO",
-    "version": "1.1",
+    "version": "1.2",
     "inputs": [("table", "dataframe")],
     "outputs": [("table", "dataframe")],
 }
@@ -35,6 +39,8 @@ PARAMS = [
      "default": "", "placeholder": "empty cell"},
     {"name": "float_format", "type": "string", "label": "Float format",
      "default": "", "placeholder": "e.g. %.2f"},
+    {"name": "formulas", "type": "bool",
+     "label": "Text that begins with = is a formula", "default": False},
     {"name": "engine", "type": "choice", "label": "Engine",
      "options": ["auto", "openpyxl", "xlsxwriter", "odf"], "default": "auto"},
 ]
@@ -43,12 +49,12 @@ PARAMS = [
 def run(ctx, table):
     import os
 
-    import pandas as pd
-
+    from flograph.core.excel_cells import write
     from flograph.core.turns import alone_with
+    from flograph.workbooks import workbook
 
     p = ctx.params
-    path = p["path"]
+    path = os.path.expanduser(p["path"])
     if not path:
         raise ValueError("no output file set — choose one in the node's properties")
 
@@ -56,7 +62,8 @@ def run(ctx, table):
     startrow = int(p.get("startrow", 0) or 0)
     startcol = int(p.get("startcol", 0) or 0)
     kwargs = {
-        "sheet_name": sheet,
+        "sheet": sheet,
+        "formulas": bool(p.get("formulas", False)),
         "index": p.get("index", False),
         "header": p.get("header", True),
         "startrow": startrow,
@@ -82,8 +89,8 @@ def run(ctx, table):
             writer_kwargs["if_sheet_exists"] = p.get("if_sheet_exists",
                                                      "replace")
 
-        with pd.ExcelWriter(path, **writer_kwargs) as writer:
-            table.to_excel(writer, **kwargs)
+        with workbook(path, ctx, **writer_kwargs) as writer:
+            write(ctx, writer, table, **kwargs)
     where = f"{path} sheet {sheet!r}"
     ctx.log(f"wrote {len(table)} rows to {where}"
             + (" (added to existing workbook)" if appending else ""))

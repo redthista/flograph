@@ -82,6 +82,7 @@ class GraphEvents:
         self.compact_view_changed = Event()  # (node_id: str)
         self.links_changed = Event()   # () — the derived Goto/From link set moved
         self.date_order_changed = Event()  # (order: str) — see Graph.date_order
+        self.starts_from_changed = Event()  # () — see Graph.starts_from
         self.dirty_changed = Event()   # (node_id: str, dirty: bool)
         # (node_id: str) — marked out of date when it was already. Nothing to
         # repaint; for the engine, which may still be keeping its last result.
@@ -108,6 +109,7 @@ class GraphEvents:
         self.page_body_changed = Event()  # (page: Page) — report markdown
         self.pages_reordered = Event()  # (order: list[str]) — page ids, new order
         self.page_groups_changed = Event()  # () — a tab-bar group's colour
+        self.opening_changed = Event()  # () — Graph.open_page or opens_as_app
         self.tile_added = Event()      # (page_id: str, tile: Tile)
         self.tile_removed = Event()    # (page_id: str, tile_id: str)
         self.tile_changed = Event()    # (page_id: str, tile: Tile)

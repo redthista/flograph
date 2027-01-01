@@ -515,8 +515,10 @@ def _styled(html: str, css: str, head_extra: str = "") -> str:
 
     Appended *after* Qt's own <style>, so these rules win on a tie —
     QTextDocument.toHtml writes a stylesheet of its own and this has to sit
-    on top of it rather than under it.
+    on top of it rather than under it. A page's own CSS stays in there, also
+    with a "</style>" in it: "<\\/" says the same in CSS, and ends nothing.
     """
+    css = css.replace("</", "<\\/")
     block = (f"<style>{css}</style>" if css else "") + head_extra
     if not block:
         return html

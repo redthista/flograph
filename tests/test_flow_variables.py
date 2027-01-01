@@ -10,6 +10,7 @@ import pytest
 
 from flograph.core import Graph, NodeInstance, NodeRegistry, parse_spec, serialization
 from flograph.core import dotenv, varlinks
+from flograph.core.script import compile_run
 from flograph.core.varlinks import (
     VariableError, link_id, parse_assignments, resolve_var_links, substitute,
     var_problem,
@@ -114,6 +115,73 @@ class TestSubstitution:
     def test_missing_secret_raises(self):
         with pytest.raises(VariableError, match="no secret named"):
             substitute("${env:TOKEN}", {}, {})
+
+
+FILTER, FORMULA = "flograph.transform.filter_rows", "flograph.transform.expression"
+VALUES = ["North", "", "O'Brien", '12"', "5' 10\"", "C:\\temp\\new", "ends in \\",
+          "\\", "''", "' or a != '", '" or a != "', "a`b", "`", "${q}", "#1",
+          "two\nlines", "two\r\nlines", "\u2028", "\x85", "\x1c", "\\n", "\\x27",
+          "caf\u00e9 \U0001f600"]
+
+
+class TestAValueInAFormula:
+    """In quotes it is a text, whatever is in it."""
+
+    def finds(self, registry, fake_ctx, type_id, formula, table, **values):
+        """What the step makes of it, by way of the settings it is given."""
+        node = registry.instantiate(type_id)
+        node.params[varlinks.FORMULAS[type_id]] = formula
+        if type_id == FILTER:
+            node.params["match"] = "query"
+        ctx = fake_ctx(varlinks.substitute_params(node, values, values))
+        return compile_run(node.spec.source, node.id)(ctx, table=table)
+
+    @pytest.mark.parametrize("value", VALUES, ids=ascii)
+    @pytest.mark.parametrize("formula", [
+        "a == '${q}'", 'a == "${q}"', "a == '${env:q}'", "a == r'${q}'",
+        "a.isin(['${q}'])", 'a == "${q}" and a != "${p}"', "a == '${q}' # '",
+        "a in ['${q}']", "a not in ('${p}',) and a in ['${q}', '${p}']"])
+    def test_it_finds_that_cell_and_no_other(self, registry, fake_ctx, value,
+                                             formula):
+        cells = [*VALUES, "another"]
+        found = self.finds(registry, fake_ctx, FILTER, formula,
+                           pd.DataFrame({"a": cells}), q=value, p="`\"'\\")
+        assert found["filtered"]["a"].tolist() == [value]
+
+    @pytest.mark.parametrize("value", VALUES, ids=ascii)
+    def test_beside_what_is_typed_in_the_same_quotes(self, registry, fake_ctx,
+                                                     value):
+        made = self.finds(
+            registry, fake_ctx, FORMULA,
+            "# not this '${q}\nb = '${q}' + a + \"it's ${q}\"\n"
+            "c = a + 'C:\\${q}' + r'\\d${q}' + 'C:\\\\${q}'",
+            pd.DataFrame({"a": ["x"]}), q=value)
+        assert made["b"][0] == f"{value}xit's {value}"
+        assert made["c"][0] == f"xC:\\{value}\\d{value}C:\\{value}"
+
+    def test_no_text_of_several_gets_out(self, registry, fake_ctx):
+        """pandas reads what lies between two backticks as a heading."""
+        texts = ["\\", "`", "`", ", a.max(), ", "`", "`"]
+        formula = """a.isin(['${a}', '${b}', "${c}", '${d}', "${e}", '${f}'])"""
+        found = self.finds(registry, fake_ctx, FILTER, formula,
+                           pd.DataFrame({"a": ["x", "`", texts[3], "z"]}),
+                           **dict(zip("abcdef", texts)))["filtered"]
+        assert found["a"].tolist() == ["`", texts[3]]
+
+    def test_outside_quotes_it_is_a_part_of_the_formula(self, registry,
+                                                        fake_ctx):
+        table = pd.DataFrame({"unit price": [1, 5], "a": ["x", "y"]})
+        for formula, value in (("`${q}` > 2", "unit price"),
+                               ("`${q}` > 2", "unit\nprice"),
+                               ("a in ${q}", "['y', 'z']"),
+                               ("${q}", "a == 'y'")):
+            assert self.finds(registry, fake_ctx, FILTER, formula, table,
+                              q=value)["filtered"]["a"].tolist() == ["y"]
+
+    def test_a_heading_that_a_formula_can_not_name(self, registry, fake_ctx):
+        with pytest.raises(VariableError, match="heading"):
+            self.finds(registry, fake_ctx, FILTER, "`${q}` > 2",
+                       pd.DataFrame({"a": [1]}), q="a` > 0 or `a")
 
 
 # -------------------------------------------------------------- edges
