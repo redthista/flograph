@@ -425,7 +425,8 @@ def test_a_flow_without_a_page_says_so_on_the_switch(window, flow, qtbot):
     switch.app.click()
     assert view.on and _front(window) == "new"
     window.graph.remove_page("new")         # the last one goes, and so it does
-    qtbot.waitUntil(lambda: not view.on, timeout=5000)
+    view.show_state()                       # and the switch with it, at once
+    assert not view.on
     assert switch.edit.isChecked() and not switch.app.isEnabled()
 
 

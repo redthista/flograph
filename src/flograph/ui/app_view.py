@@ -290,6 +290,7 @@ class AppView(QObject):
         window, fresh, pages = self._window, self.fresh, self.pages()
         if not pages:
             self.leave()        # Undo has taken away the last one
+            self._show_switch()
             return
         self.bar.pages.set_pages(pages if len(pages) > 1 else ())
         if window._current_page_id not in (page.id for page in pages):
