@@ -90,6 +90,26 @@ class TestTheLight:
 
 
 class TestOnTheCanvas:
+    def test_the_minimap_marks_a_loss_until_it_is_cleared(self, qtbot, flow):
+        from flograph.ui.canvas.minimap import _node_brush, _node_pen
+
+        run(qtbot, flow)
+        lossy = flow.scene.node_items["lossy"]
+        whole = flow.scene.node_items["whole"]
+        amber = theme.status_color(NodeStatus.QUEUED)
+        assert _node_brush(lossy) == amber != _node_brush(whole)
+
+        minimap = flow.view.minimap
+        minimap._snapshot()
+        flow.graph.set_lost("lossy", ())
+        assert minimap._stale
+        assert _node_brush(lossy) == _node_brush(whole)
+
+        flow.graph.set_lost("lossy", ("One row missing",))
+        flow.engine.refresh(["lossy"])
+        assert _node_brush(lossy) != amber
+        assert _node_pen(lossy).color() == amber
+
     def test_the_tooltip_has_the_lines(self, qtbot, flow):
         item = flow.scene.node_items["lossy"]
         assert not item.toolTip()

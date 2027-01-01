@@ -21,6 +21,13 @@ TOGGLE = 18
 TOGGLE_INSET = 4
 
 
+def _result_color(node) -> QColor:
+    """Use the canvas triangle's amber for a result that left something out."""
+    if node.status == NodeStatus.DONE and node.lost:
+        return theme.status_color(NodeStatus.QUEUED)
+    return theme.status_color(node.status)
+
+
 def _state_color(item) -> QColor:
     """What one node reads as at four pixels across.
 
@@ -41,7 +48,7 @@ def _state_color(item) -> QColor:
         # like a pin, its "done" says nothing about the node's own work
         return theme.BYPASS
     if node.status != NodeStatus.IDLE and not _is_hollow(node):
-        return theme.status_color(node.status)
+        return _result_color(node)
     if node.color:
         # same tint as the card header, so a node reads as the same colour
         # in the minimap as it does on the canvas
@@ -50,7 +57,7 @@ def _state_color(item) -> QColor:
 
 
 def _is_hollow(node) -> bool:
-    """Done, but out of date: only outlined in green, as its light is."""
+    """Done, but out of date: only outlined, as its light is."""
     return (node.status == NodeStatus.DONE and node.dirty
             and not node.frozen and not node.bypassed)
 
@@ -86,7 +93,7 @@ def _node_pen(item):
     if item.node.locked:
         return QPen(theme.NODE_TEXT, 1)
     if _is_hollow(item.node):
-        return QPen(theme.status_color(NodeStatus.DONE), 1)
+        return QPen(_result_color(item.node), 1)
     return Qt.NoPen
 
 
@@ -115,7 +122,7 @@ class Minimap(QWidget):
         "frozen_changed", "bypassed_changed", "color_changed",
         "compact_view_changed", "preview_enabled_changed",
         "ports_collapsed_changed", "status_changed", "dirty_changed",
-        "item_canvas_changed", "frame_added", "frame_removed",
+        "lost_changed", "item_canvas_changed", "frame_added", "frame_removed",
         "frame_changed")
 
     #: quiet time after a change before the snapshot is retaken
