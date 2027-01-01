@@ -137,6 +137,7 @@
 | Fix | **`~` is your home folder in Write Text and Write SQLite** | `~/notes.txt` made a folder called `~` where the flow runs, or failed. The other writing steps knew it already (#245, by Rockdrigo0806). |
 | Fix | **`flograph.run()` leaves the program that calls it open** | A program with a Qt loop of its own, such as a window, was told to quit when the flow was done, and the run was reported as failed. On Linux a process could also crash the second time. |
 | Fix | **Thousands of PDFs can be read in one go** | On Windows flograph closed without a word at about the 4,000th PDF it opened, in one folder or over weeks. |
+| Fix | **Two steps can read their first PDFs at once on Linux** | flograph sometimes closed without a word as they did. |
 | Fix | **Code completion no longer holds up what flograph starts** | On Windows an installation or another flow that started at the same moment as code completion could seem never to end. |
 
 ## 0.1.31

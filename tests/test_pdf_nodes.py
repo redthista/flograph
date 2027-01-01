@@ -964,3 +964,39 @@ def test_two_steps_can_read_at_once(invoice):
                           capture_output=True, text=True, timeout=120)
     assert done.returncode == 0, done.stderr
     assert "still here []" in done.stdout
+
+
+#: everything a step does with a PDF, on a thread, and the Qt classes that
+#: were made meanwhile
+FIRST_USES = """
+import sys, threading
+from flograph import pdfdoc
+from PySide6 import QtCore, QtGui, QtPdf
+
+def made():
+    return {f"{module.__name__}.{name}" for module in (QtCore, QtGui, QtPdf)
+            for name, value in list(vars(module).items())
+            if isinstance(value, type)}
+
+def read():
+    path = sys.argv[1]
+    for data, where in ((None, path), (open(path, "rb").read(), None)):
+        with pdfdoc.PdfDocument.open(data, where) as doc:
+            doc.page_size(0), doc.page_label(0), doc.has_text()
+            doc.render_at_dpi(0)
+            pdfdoc.document_payload(doc, path, data, False)
+
+before = made()
+step = threading.Thread(target=read)
+step.start()
+step.join()
+print("first used on the thread:", sorted(made() - before))
+"""
+
+
+def test_a_step_uses_no_qt_class_for_the_first_time(invoice):
+    """Two threads at it together ended flograph (flograph issue #280)."""
+    done = subprocess.run([sys.executable, "-c", FIRST_USES, str(invoice)],
+                          capture_output=True, text=True, timeout=120)
+    assert done.returncode == 0, done.stderr
+    assert "first used on the thread: []" in done.stdout, done.stdout

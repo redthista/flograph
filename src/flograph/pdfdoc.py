@@ -5,7 +5,7 @@ Deliberately *not* in `flograph.core` — it imports Qt, and core is Qt-free by
 a poison test. Equally deliberately not in `flograph.ui`: a node's `run()`
 needs this and must never drag QtWidgets into an engine worker. So it sits
 alongside `ai.py` and `packages.py` as a plain module with one job, importing
-`QtPdf` and `QtCore` and nothing else.
+`QtPdf` and the two modules that one needs, `QtCore` and `QtGui`.
 
 Three properties of QtPdf make this possible at all, and all three were
 measured rather than assumed:
@@ -29,8 +29,14 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
-from PySide6.QtCore import QBuffer, QByteArray, QIODevice, QSize
-from PySide6.QtPdf import QPdfDocument
+# QDateTime, QSizeF, QImage and QPdfSelection are what Qt gives back below.
+# PySide makes a class at its first use, and on a step's thread, beside another
+# that reads a PDF too, that ended flograph on Linux (flograph issue #280).
+from PySide6.QtCore import (  # noqa: F401
+    QBuffer, QByteArray, QDateTime, QIODevice, QSize, QSizeF,
+)
+from PySide6.QtGui import QImage  # noqa: F401
+from PySide6.QtPdf import QPdfDocument, QPdfSelection  # noqa: F401
 
 #: Never used and never closed. Qt shuts pdfium down with the last open
 #: document and starts it again for the next. On Windows each of those loses
