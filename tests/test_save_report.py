@@ -820,6 +820,7 @@ class TestAChartThatIsNotDrawn:
     def trouble(self, request, monkeypatch, tmp_path):
         from PySide6.QtCore import QUrl
 
+        from flograph.ui import webprofile
         from flograph.ui.report import html_snapshot, plotly_snapshot
         for module in (plotly_snapshot, html_snapshot):
             monkeypatch.setattr(module, "_SNAPSHOTTER", module._Snapshotter())
@@ -832,8 +833,8 @@ class TestAChartThatIsNotDrawn:
         monkeypatch.setattr(plotly_snapshot, "LOAD_TIMEOUT_MS", 400)
         monkeypatch.setattr(plotly_snapshot._SNAPSHOTTER, "_shell_url",
                             lambda: QUrl.fromLocalFile(str(nowhere)))
-        monkeypatch.setattr(html_snapshot, "QUrl", type("", (), {
-            "fromLocalFile": lambda path: QUrl.fromLocalFile(str(nowhere))}))
+        monkeypatch.setattr(webprofile, "write_page",
+                            lambda path, html: QUrl.fromLocalFile(str(nowhere)))
 
     @pytest.fixture(autouse=True)
     def no_other_way(self, monkeypatch):

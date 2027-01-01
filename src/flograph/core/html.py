@@ -16,7 +16,18 @@ in the PDF.
 """
 from __future__ import annotations
 
+import json
+
 from flograph.core.chart_grid import DEFAULT_DIRECTION
+
+
+def for_script(value) -> str:
+    """`value` as JSON to write into a page's `<script>`. What a cell holds
+    stays text in there. Written as it is, a "</script>" in one would end the
+    script, and what came after it would be a part of the page; a "/*MODE*/"
+    would be taken for a gap the step has yet to fill in."""
+    return (json.dumps(value).replace("<", "\\u003c")
+            .replace("/*", "/\\u002a"))
 
 
 def _post_script(obj):

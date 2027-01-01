@@ -22,7 +22,7 @@ from __future__ import annotations
 
 from typing import Optional
 
-from PySide6.QtCore import QObject, Signal, Slot
+from PySide6.QtCore import QEvent, QObject, Qt, Signal, Slot
 
 from flograph.core import bridge as core_bridge
 
@@ -64,14 +64,52 @@ class BridgeReceiver(QObject):
     owns this receiver doesn't know which node it is showing. It emits, and
     the host (a canvas card, a dashboard tile) vets the write against the
     node's spec via core.bridge.accept.
+
+    What it does ask for is a hand. A write starts a run, and a run can send
+    something or start a program, so a page gets one only after somebody has
+    clicked or typed in it. A page that is loaded anew begins without.
     """
 
     #: (param name, JSON payload) exactly as the page sent them.
     param_written = Signal(str, str)
+    #: the same, from a page nobody has touched yet
+    write_refused = Signal(str, str)
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self.touched = False
 
     @Slot(str, str)
     def set(self, name: str, payload: str) -> None:
-        self.param_written.emit(str(name), str(payload))
+        (self.param_written if self.touched else self.write_refused).emit(
+            str(name), str(payload))
+
+    def watch(self, view) -> None:
+        """Notice a hand on the page in `view`. What takes the clicks is a
+        widget Chromium puts into it, and may put into it again."""
+        view.loadStarted.connect(self._begin_anew)
+        self._look_at(view)
+
+    def _begin_anew(self) -> None:
+        self.touched = False
+
+    def _look_at(self, widget) -> None:
+        widget.removeEventFilter(self)
+        widget.installEventFilter(self)
+        for child in widget.findChildren(QObject):
+            if child.isWidgetType():
+                child.removeEventFilter(self)
+                child.installEventFilter(self)
+
+    def eventFilter(self, _widget, event) -> bool:
+        kind = event.type()
+        if kind in (QEvent.KeyPress, QEvent.TouchBegin) or (
+                kind in (QEvent.MouseButtonPress, QEvent.MouseButtonDblClick)
+                and event.button() == Qt.LeftButton):
+            self.touched = True
+        elif kind == QEvent.ChildAdded and event.child().isWidgetType():
+            self._look_at(event.child())
+        return False
 
 
 def install(view, receiver: BridgeReceiver) -> bool:
@@ -115,6 +153,7 @@ def install(view, receiver: BridgeReceiver) -> bool:
     # well because PlotlyView destroys and rebuilds the view to give back a
     # big chart's memory, and the receiver has to outlive that.
     view._flograph_channel = channel
+    receiver.watch(view)
     return channel_js is not None
 
 
@@ -148,3 +187,17 @@ def apply_write(scene, graph, node, name: str, payload: str) -> bool:
     if core_bridge.wants_rerun(node.spec, param):
         scene.view_changed.emit(node.id)
     return True
+
+
+def refuse_write(scene, node, name: str, payload: str) -> None:
+    """A page nobody has touched wanted to write. One that puts back what is
+    there already, as many do while they load, needs no word about it."""
+    try:
+        param, value = core_bridge.accept(node.spec, name, payload)
+    except core_bridge.BridgeError as exc:
+        scene.view_error.emit(node.id, str(exc))
+        return
+    if value != node.params.get(param):
+        scene.view_error.emit(
+            node.id, f"this view can change {param!r} only after a click or "
+                     f"a key press in it")

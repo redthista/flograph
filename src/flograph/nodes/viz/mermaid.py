@@ -25,7 +25,7 @@ way a node whose Python package is missing does.
 NODE = {
     "label": "Mermaid Diagram",
     "category": "Viz",
-    "version": "1.1",
+    "version": "1.2",
     "card": "webview",
     "inputs": [("data", "dataframe", {"optional": True})],
     "outputs": [("html", "string"), ("mermaid", "string")],
@@ -166,6 +166,8 @@ def run(ctx, data=None):
     # once from Tools ▸ Web Libraries and the diagram renders offline for
     # good. Raises with that instruction when it isn't installed, rather
     # than quietly reaching for the internet and working only sometimes.
+    import html as html_mod
+
     from flograph.weblibs import markup
 
     theme = p.get("theme", "default")
@@ -174,9 +176,11 @@ def run(ctx, data=None):
         "<style>html,body{margin:0;background:transparent}"
         ".mermaid{display:flex;justify-content:center;padding:8px}</style>"
         f"{markup('mermaid')}</head><body>"
-        f"<pre class='mermaid'>{code}</pre>"
+        # Mermaid reads it back as it was. A cell's own tags stay text that way,
+        # and "antiscript" lets a label be bold but not do anything.
+        f"<pre class='mermaid'>{html_mod.escape(code)}</pre>"
         "<script>mermaid.initialize({startOnLoad:true,theme:'" + theme + "',"
-        "securityLevel:'loose'});</script></body></html>"
+        "securityLevel:'antiscript'});</script></body></html>"
     )
     ctx.log(f"{mode} diagram, {len(code.splitlines())} line(s)")
     return {"html": html, "mermaid": code}

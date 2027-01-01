@@ -27,8 +27,8 @@ absent.
 A write commits the param (one Ctrl+Z undoes it) and re-runs this node and
 everything downstream — so clicking inside your visual filters the rest of
 the board, exactly as a Slicer tick does. A page may only write params this
-node actually declares in PARAMS; anything else is reported in the status bar
-rather than applied.
+node actually declares in PARAMS, and only once somebody has clicked or typed
+in it; anything else is reported in the status bar rather than applied.
 
 `flograph.set` is a no-op outside the app, so the same page still works in
 Open in Browser and in an exported file — it just isn't live there.
@@ -43,7 +43,7 @@ Open in Browser and in an exported file — it just isn't live there.
 NODE = {
     "label": "Show Web View",
     "category": "Viz",
-    "version": "1.1",
+    "version": "1.2",
     "card": "webview",
     "interactive": True,
     "inputs": [("data", "any", {"optional": True})],
@@ -93,6 +93,7 @@ def run(ctx, data=None):
     import json
 
     from flograph.core.controls import selected_values
+    from flograph.core.html import for_script
 
     title = ctx.params["title"].strip() or "Show Web View"
     picked = selected_values(ctx.params.get("selected", ""))
@@ -107,7 +108,8 @@ def run(ctx, data=None):
 
     chips = "".join(
         f'<button class="chip{" on" if v in picked else ""}" '
-        f"onclick='pick({json.dumps(v)})'>{html_mod.escape(v)}</button>"
+        f"onclick='pick({html_mod.escape(json.dumps(v))})'>"
+        f"{html_mod.escape(v)}</button>"
         for v in values)
     ctx.log(f"rendered {len(values)} values; {len(picked)} selected")
 
@@ -129,7 +131,7 @@ def run(ctx, data=None):
     <div>{chips}</div>
     <p class="hint" id="hint"></p>
     <script>
-      var picked = {json.dumps(picked)};
+      var picked = {for_script(picked)};
       function pick(value) {{
         var at = picked.indexOf(value);
         if (at === -1) {{ picked.push(value); }} else {{ picked.splice(at, 1); }}

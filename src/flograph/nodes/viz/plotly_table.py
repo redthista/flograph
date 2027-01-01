@@ -49,7 +49,7 @@ if it is missing.
 NODE = {
     "label": "Plotly Table",
     "category": "Viz",
-    "version": "1.1",
+    "version": "1.2",
     "card": "webview",
     # Lets the table's own page write this node's "selected" param when a row
     # is clicked — see "On click" above and flograph.core.bridge.
@@ -362,7 +362,7 @@ def run(ctx, table):
         # "</" is escaped so a cell holding "</script>" cannot end the
         # script it is embedded in.
         figure._flograph_post_script = _CLICK_JS % {
-            "picked": json.dumps(listed),
+            "picked": json.dumps(listed).replace("</", "<\\/"),
             "multi": "true" if mode == "select many" else "false",
             "values": json.dumps(keys).replace("</", "<\\/"),
         }

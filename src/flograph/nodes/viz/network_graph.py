@@ -26,7 +26,7 @@ the busiest nodes in the middle; `breadthfirst` is for hierarchies;
 NODE = {
     "label": "Network Graph",
     "category": "Viz",
-    "version": "1.1",
+    "version": "1.2",
     "card": "webview",
     "interactive": True,
     "inputs": [("edges", "dataframe"),
@@ -181,9 +181,8 @@ def _text(value) -> str:
 
 
 def run(ctx, edges, nodes=None):
-    import json
-
     from flograph.core.controls import selected_values
+    from flograph.core.html import for_script
     from flograph.weblibs import markup
 
     params = ctx.params
@@ -293,11 +292,11 @@ def run(ctx, edges, nodes=None):
                 f"{len(edges)} links")
 
     page = (_PAGE
-            .replace("/*ELEMENTS*/", json.dumps(
+            .replace("/*ELEMENTS*/", for_script(
                 {"nodes": node_elements, "edges": edge_elements}))
-            .replace("/*PICKED*/", json.dumps(picked))
-            .replace("/*MODE*/", json.dumps(mode))
-            .replace("/*LAYOUT*/", json.dumps(
+            .replace("/*PICKED*/", for_script(picked))
+            .replace("/*MODE*/", for_script(mode))
+            .replace("/*LAYOUT*/", for_script(
                 str(params.get("layout", "cose") or "cose")))
             .replace("/*DIRECTED*/",
                      "true" if params.get("directed", True) else "false"))

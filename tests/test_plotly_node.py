@@ -135,7 +135,8 @@ class TestCard:
         assert zoomed == [1.5]  # scale param drives the webview zoom factor
         assert item._figure_placeholder.isHidden()
         with open(loaded[0], encoding="utf-8") as fh:
-            assert fh.read() == "<html>chart</html>"
+            # what the page may ask for comes first, then the page itself
+            assert fh.read().endswith("><html>chart</html>")
 
     def test_placeholder_explains_missing_webengine(self, env, registry,
                                                     monkeypatch):

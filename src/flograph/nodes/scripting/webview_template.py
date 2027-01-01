@@ -71,7 +71,7 @@ And two rules with sharp edges:
 NODE = {
     "label": "Web View Template",
     "category": "Scripting",
-    "version": "1.0",
+    "version": "1.1",
     # the live Chromium view on the canvas and on a dashboard tile
     "card": "webview",
     # ...and permission for that page to write this node's params
@@ -214,9 +214,8 @@ _PAGE = """
 
 
 def run(ctx, table=None):
-    import json
-
     from flograph.core.controls import selected_values
+    from flograph.core.html import for_script
 
     # A library would be asked for here, and the node would report which one
     # to install if it were missing:
@@ -269,9 +268,10 @@ def run(ctx, table=None):
                 f"{len(table)} rows")
 
     page = (_PAGE
-            .replace("/*ROWS*/", json.dumps(rows))
-            .replace("/*PICKED*/", json.dumps(picked))
-            .replace("/*MODE*/", json.dumps(mode))
+            # for_script and not json.dumps: a cell can hold "</script>"
+            .replace("/*ROWS*/", for_script(rows))
+            .replace("/*PICKED*/", for_script(picked))
+            .replace("/*MODE*/", for_script(mode))
             .replace("/*NOMW*/", str(_NOMINAL[0]))
             .replace("/*NOMH*/", str(_NOMINAL[1])))
     html = ("<!doctype html><html><head><meta charset='utf-8'>"

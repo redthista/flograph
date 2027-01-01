@@ -297,6 +297,9 @@ The rules:
 
 - **Declared params only.** A page can write what the node lists in
   `PARAMS`, and nothing else. Anything else is reported in the status bar.
+- **Only after a click or a key.** Somebody has to have clicked or typed in
+  the page since it was loaded. Before that a write changes nothing, and the
+  status bar says so: a run can send things, so no page starts one by itself.
 - **Typed.** Values are coerced to the param's declared type and clamped to
   its declared `min`/`max`.
 - **A cosmetic param commits without re-running**, like every other
@@ -316,6 +319,29 @@ Template** for the full thing — a runnable visual whose comments carry every
 rule that matters, including the ones that only bite in a report, a browser
 or a differently-shaped tile. Or set **On click** on a Show Plotly node to
 get click-to-filter without writing any JavaScript at all.
+
+### What a page may read
+
+A page can load from the web, and it gets the web libraries you installed. It
+gets **no other file of your PC**: a page is made of what a flow and its data
+hold, and could send on what it finds. If yours asks for one, the card names
+it. Put a picture into the page itself instead:
+
+```python
+def run(ctx, table):
+    import base64
+    from pathlib import Path
+    picture = base64.b64encode(Path(ctx.params["logo"]).read_bytes()).decode()
+    return f'<img src="data:image/png;base64,{picture}">'
+```
+
+Values that go into the page's script need `for_script`, or a cell can end
+the script it stands in. Use `html.escape` for those that go between tags:
+
+```python
+from flograph.core.html import for_script
+page = f"<script>var ROWS = {for_script(rows)};</script>"
+```
 
 ## Drawing with a web library
 

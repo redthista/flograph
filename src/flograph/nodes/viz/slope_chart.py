@@ -33,7 +33,7 @@ is left out, and the step says so.
 NODE = {
     "label": "Slope Chart",
     "category": "Viz",
-    "version": "1.1",
+    "version": "1.2",
     "card": "webview",
     "interactive": True,
     "inputs": [("table", "dataframe"),

@@ -43,7 +43,7 @@ there were.
 NODE = {
     "label": "Sankey Flow",
     "category": "Viz",
-    "version": "1.3",
+    "version": "1.4",
     "card": "webview",
     "interactive": True,
     "inputs": [("table", "dataframe")],
@@ -251,12 +251,12 @@ def _sizes(ctx, table, column):
 
 
 def run(ctx, table):
-    import json
 
     import pandas as pd
 
     from flograph.core.controls import as_offered, selected_values
     from flograph.core.headings import find
+    from flograph.core.html import for_script
     from flograph.weblibs import markup
 
     params = ctx.params
@@ -331,12 +331,12 @@ def run(ctx, table):
     align = {"early": "left", "late": "right"}.get(
         str(params.get("align", "even")), "justify")
     page = (_PAGE
-            .replace("/*NODES*/", json.dumps(nodes))
-            .replace("/*LINKS*/", json.dumps(links))
-            .replace("/*ORIENT*/", json.dumps(orient))
-            .replace("/*ALIGN*/", json.dumps(align))
-            .replace("/*PICKED*/", json.dumps(picked))
-            .replace("/*MODE*/", json.dumps(mode))
+            .replace("/*NODES*/", for_script(nodes))
+            .replace("/*LINKS*/", for_script(links))
+            .replace("/*ORIENT*/", for_script(orient))
+            .replace("/*ALIGN*/", for_script(align))
+            .replace("/*PICKED*/", for_script(picked))
+            .replace("/*MODE*/", for_script(mode))
             .replace("/*NOMW*/", str(_NOMINAL[0]))
             .replace("/*NOMH*/", str(_NOMINAL[1])))
     html = ("<!doctype html><html><head><meta charset='utf-8'>"

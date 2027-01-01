@@ -30,7 +30,7 @@ from __future__ import annotations
 import hashlib
 
 from PySide6.QtCore import (QBuffer, QEventLoop, QMarginsF, QSize, QSizeF,
-                            QTimer, QUrl)
+                            QTimer)
 from PySide6.QtGui import QPageLayout, QPageSize
 
 # Long enough for a slow first paint on a loaded machine (a page carrying
@@ -155,7 +155,6 @@ class _Snapshotter:
         2 MB — a self-contained Plotly page is over that on its own.
         """
         path = self._page_path(".html")
-        path.write_text(html, encoding="utf-8")
         # A viewport at the card's size, so anything that measures the
         # window (a `vh` unit, a responsive library) sees the card's shape.
         # It is not what decides the picture's size — the page layout is.
@@ -167,10 +166,10 @@ class _Snapshotter:
             state["ok"] = bool(ok)
             loop.quit()
 
-        from ..webprofile import keep_awake
+        from ..webprofile import keep_awake, write_page
         view.loadFinished.connect(finished)
         try:
-            view.load(QUrl.fromLocalFile(str(path)))
+            view.load(write_page(path, html))
             keep_awake(view)
             _wait(loop, LOAD_TIMEOUT_MS)
         finally:

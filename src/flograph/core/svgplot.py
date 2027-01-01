@@ -454,10 +454,10 @@ function pick(name) {
 
 def click_script(picked: Sequence[str], mode: str) -> str:
     """The click handler, with this run's selection baked in."""
-    import json
+    from flograph.core.html import for_script
 
-    return (CLICK_JS.replace("/*PICKED*/", json.dumps(list(picked)))
-            .replace("/*MODE*/", json.dumps(str(mode))))
+    return (CLICK_JS.replace("/*PICKED*/", for_script(list(picked)))
+            .replace("/*MODE*/", for_script(str(mode))))
 
 
 def click_attr(name: str, mode: str) -> str:

@@ -46,7 +46,7 @@ KNOWN = {
                               f"an installed pack",
         "serialization.salvage": ASKED, "register_cache": ASKED,
         "parse_spec": "a component of the user's own folder, and what is "
-                      "pasted, which is not asked about yet (may_paste)"},
+                      "pasted (may_paste)"},
     "ui/recovery.py": {
         "graph_from_dict": "the copy flograph made of a flow that was open"},
     "ui/schedule_dialog.py": {

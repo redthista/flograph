@@ -2249,6 +2249,7 @@ class NodeItem(QGraphicsObject):
         from flograph.core import bridge as core_bridge
         widget.set_interactive(core_bridge.is_interactive(self.node.spec))
         widget.param_written.connect(self._on_view_param_written)
+        widget.write_refused.connect(self._on_view_write_refused)
         widget.set_prompt(self._why_empty(widget.prompt))
         self._plotly_widget = widget
         self._figure_placeholder = widget.placeholder
@@ -2274,6 +2275,13 @@ class NodeItem(QGraphicsObject):
         scene = self.scene()
         if scene is not None:
             apply_write(scene, scene.graph, self.node, name, payload)
+
+    def _on_view_write_refused(self, name: str, payload: str) -> None:
+        from ..web_bridge import refuse_write
+
+        scene = self.scene()
+        if scene is not None:
+            refuse_write(scene, self.node, name, payload)
 
     def relayout_figures(self) -> None:
         """Re-arrange an already-shown list of figures against the node's

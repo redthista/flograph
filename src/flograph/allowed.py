@@ -6,13 +6,15 @@ what such a file is recognised by.
 
 The list is `<user folder>/allowed_flows.jsonl`, with a line for each flow as
 it was saved or opened here. It is there so that nobody is asked twice, and
-keeps nothing secret.
+keeps nothing secret. What is copied from the canvas carries a sign that it was
+copied here, made with a number in `copies.key`, and that one is.
 
 With FLOGRAPH_ASK=off in the environment nobody is asked, and nothing is read
 or written here. No Qt.
 """
 from __future__ import annotations
 
+import hmac
 import json
 import os
 import sys
@@ -681,11 +683,41 @@ def _kind_of_drive(path: str) -> int:
 
 # ------------------------------------------------------------- what is copied
 
+#: What a sign is called among what is copied, and the file with the number it
+#: is made with. Nobody else has that: not a web page that puts steps on the
+#: clipboard, nor another PC.
+_SIGN, _KEY_FILE = "copied_here", "copies.key"
+#: for a flograph that can't write to its own folder
+_spare_key = os.urandom(32)
+
+
 def mark(payload: dict) -> dict:
     """What is copied, with a sign that it was copied on this PC."""
-    return payload
+    return payload if _off() else {**payload, _SIGN: _sign(payload)}
 
 
 def is_ours(payload: dict) -> bool:
-    """Whether what is to be pasted was copied on this PC."""
-    return True
+    """Whether what is to be pasted was copied on this PC, and is as it was."""
+    given = payload.get(_SIGN)
+    return isinstance(given, str) and hmac.compare_digest(
+        given.encode("utf-8", "replace"),
+        _sign({name: value for name, value in payload.items()
+               if name != _SIGN}).encode())
+
+
+def _sign(payload: dict) -> str:
+    # as it is once it was text: a number that names something is a text then
+    text = json.dumps(json.loads(json.dumps(payload)), sort_keys=True)
+    return hmac.new(_key(), text.encode(), "sha256").hexdigest()
+
+
+def _key() -> bytes:
+    path = user_data_dir() / _KEY_FILE
+    with suppress(OSError):
+        key = path.read_bytes()
+        if len(key) == len(_spare_key):
+            return key
+    with suppress(OSError):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(_spare_key)
+    return _spare_key

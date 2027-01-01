@@ -27,7 +27,7 @@ narrows to that day's rows. Click it again to clear.
 NODE = {
     "label": "Calendar Heatmap",
     "category": "Viz",
-    "version": "1.2",
+    "version": "1.3",
     "card": "webview",
     "interactive": True,
     "inputs": [("table", "dataframe")],
@@ -206,7 +206,6 @@ _PAGE = """
 
 def run(ctx, table):
     import html as html_mod
-    import json
 
     import pandas as pd
 
@@ -214,6 +213,7 @@ def run(ctx, table):
     from flograph.core.controls import selected_values
     from flograph.core.dates import to_dates
     from flograph.core.headings import find
+    from flograph.core.html import for_script
     from flograph.weblibs import markup
 
     params = ctx.params
@@ -294,15 +294,15 @@ def run(ctx, table):
 
     ramp = _RAMPS.get(str(params.get("palette", "green")), _RAMPS["green"])
     page = (_PAGE
-            .replace("/*DATA*/", json.dumps(points))
-            .replace("/*YEAR*/", json.dumps(str(year)))
-            .replace("/*RAMP*/", json.dumps(ramp))
-            .replace("/*TOP*/", json.dumps(top))
-            .replace("/*PICKED*/", json.dumps(picked))
-            .replace("/*MODE*/", json.dumps(mode))
+            .replace("/*DATA*/", for_script(points))
+            .replace("/*YEAR*/", for_script(str(year)))
+            .replace("/*RAMP*/", for_script(ramp))
+            .replace("/*TOP*/", for_script(top))
+            .replace("/*PICKED*/", for_script(picked))
+            .replace("/*MODE*/", for_script(mode))
             .replace("/*NOMW*/", str(_NOMINAL[0]))
             .replace("/*NOMH*/", str(_NOMINAL[1]))
-            .replace("/*UNIT*/", json.dumps(unit)))
+            .replace("/*UNIT*/", for_script(unit)))
     html = ("<!doctype html><html><head><meta charset='utf-8'>"
             f"{markup('echarts')}</head><body>{page}</body></html>")
     return {"html": html, "selected": picked, "table": filtered}

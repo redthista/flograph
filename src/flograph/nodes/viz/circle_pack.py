@@ -30,7 +30,7 @@ hover.
 NODE = {
     "label": "Circle Pack",
     "category": "Viz",
-    "version": "1.2",
+    "version": "1.3",
     "card": "webview",
     "interactive": True,
     "inputs": [("table", "dataframe")],
@@ -193,12 +193,12 @@ def _sizes(ctx, table, column):
 
 
 def run(ctx, table):
-    import json
 
     import pandas as pd
 
     from flograph.core.controls import as_offered, selected_values
     from flograph.core.headings import find, find_all, reads
+    from flograph.core.html import for_script
     from flograph.weblibs import markup
 
     params = ctx.params
@@ -279,12 +279,12 @@ def run(ctx, table):
 
     ramp = _PALETTES.get(str(params.get("palette", "cool")), _PALETTES["cool"])
     page = (_PAGE
-            .replace("/*TREE*/", json.dumps(root))
-            .replace("/*RAMP*/", json.dumps(ramp))
+            .replace("/*TREE*/", for_script(root))
+            .replace("/*RAMP*/", for_script(ramp))
             .replace("/*NOMINAL*/", str(_NOMINAL))
-            .replace("/*PICKED*/", json.dumps(picked))
-            .replace("/*MODE*/", json.dumps(mode))
-            .replace("/*UNIT*/", json.dumps(unit)))
+            .replace("/*PICKED*/", for_script(picked))
+            .replace("/*MODE*/", for_script(mode))
+            .replace("/*UNIT*/", for_script(unit)))
     html = ("<!doctype html><html><head><meta charset='utf-8'>"
             f"{markup('d3')}</head><body>{page}</body></html>")
     return {"html": html, "selected": picked, "table": filtered}

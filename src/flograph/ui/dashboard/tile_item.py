@@ -742,6 +742,7 @@ class TileItem(QGraphicsObject):
             if node is not None and core_bridge.is_interactive(node.spec):
                 widget.set_interactive(True)
                 widget.param_written.connect(self._on_view_param_written)
+                widget.write_refused.connect(self._on_view_write_refused)
             self._plotly_widget = widget
         elif kind == "table":
             widget = DataTableView()
@@ -836,6 +837,14 @@ class TileItem(QGraphicsObject):
         node = self._node()
         if scene is not None and node is not None:
             apply_write(scene, self._graph, node, name, payload)
+
+    def _on_view_write_refused(self, name: str, payload: str) -> None:
+        from ..web_bridge import refuse_write
+
+        scene = self.scene()
+        node = self._node()
+        if scene is not None and node is not None:
+            refuse_write(scene, node, name, payload)
 
     # ------------------------------------------------------- editable sheet
 

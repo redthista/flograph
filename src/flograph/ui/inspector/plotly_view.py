@@ -17,8 +17,9 @@ from __future__ import annotations
 
 import uuid
 import weakref
+from pathlib import Path
 
-from PySide6.QtCore import QUrl, Qt, Signal
+from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QImage
 from PySide6.QtWidgets import QLabel, QVBoxLayout, QWidget
 
@@ -33,6 +34,9 @@ LOAD_FAILED = ("This view's page did not load. The HTML is written to a temp "
                "file and handed to Qt WebEngine, so a failure here is "
                "Chromium's rather than the node's — re-run the node to try "
                "again.")
+ASKED_FOR_A_FILE = ("This view asked for {what} on this PC. flograph doesn't "
+                    "let it: a page could send on what it finds. A picture can "
+                    "be put into the page itself.")
 RENDERER_GONE = ("Qt WebEngine gave up on this view: {why}. It was reloaded "
                  "once and went again. A very large chart or a machine short "
                  "of memory are the usual causes.")
@@ -134,7 +138,6 @@ _plotly_tmp = None  # TemporaryDirectory for the HTML, cleaned at exit
 
 def _plotly_html_path(token: str):
     import tempfile
-    from pathlib import Path
     global _plotly_tmp
     if _plotly_tmp is None:
         _plotly_tmp = tempfile.TemporaryDirectory(prefix="flograph-plotly-")
@@ -155,6 +158,8 @@ class PlotlyView(QWidget):
     #: been called. Raw and unvetted: the host owns the node, so the host
     #: decides what the node allows (flograph.core.bridge.accept).
     param_written = Signal(str, str)
+    #: the same, from a page nobody has clicked or typed in yet
+    write_refused = Signal(str, str)
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
@@ -194,6 +199,9 @@ class PlotlyView(QWidget):
         _theme.set_qss(placeholder, "color: palette(mid);")
         layout.addWidget(placeholder, 1)
         self.placeholder = placeholder
+        #: the files its page asked for and didn't get, and what says so
+        self._refused: list[str] = []
+        self._notice = None
 
     def _ensure_view(self):
         if self.view is not None:
@@ -201,10 +209,18 @@ class PlotlyView(QWidget):
         try:
             from PySide6.QtWebEngineCore import QWebEngineSettings
 
-            from ..webprofile import new_view
+            from ..webprofile import guard, new_view
             view = new_view()
         except ImportError:
             return None
+        if self._notice is None and guard() is not None:
+            self._notice = QLabel()
+            self._notice.setTextFormat(Qt.PlainText)
+            self._notice.setWordWrap(True)
+            self._notice.setContentsMargins(8, 4, 8, 4)
+            self._notice.hide()
+            self._layout.addWidget(self._notice)
+            guard().refused.connect(self._on_refused)
         # content is loaded from a local temp file (see set_content), and Qt
         # WebEngine's default local-content sandbox blocks that file from
         # fetching remote subresources — so a folium/Leaflet map or any
@@ -219,7 +235,7 @@ class PlotlyView(QWidget):
         # said out loud instead.
         view.loadFinished.connect(self._on_load_finished)
         view.page().renderProcessTerminated.connect(self._on_renderer_gone)
-        self._layout.addWidget(view, 1)
+        self._layout.insertWidget(0, view, 1)
         self.view = view
         if self._interactive:
             self._install_bridge(view)
@@ -245,6 +261,7 @@ class PlotlyView(QWidget):
         if self._receiver is None:
             self._receiver = BridgeReceiver(self)
             self._receiver.param_written.connect(self.param_written)
+            self._receiver.write_refused.connect(self.write_refused)
         install(view, self._receiver)
 
     def set_grid(self, columns: int = 0, rows: int = 0,
@@ -285,6 +302,7 @@ class PlotlyView(QWidget):
                 # next content arrives.
                 self._drop_view()
             self._path = None
+            self._forget_refused()
             self.placeholder.setText(self.prompt)
             self.placeholder.show()
             return
@@ -303,14 +321,16 @@ class PlotlyView(QWidget):
             page().setBackgroundColor(
                 _theme.color("canvas", "NODE_BODY") if self._themed
                 else QColor("white"))
+        from ..webprofile import write_page
         path = _plotly_html_path(self._token)
-        path.write_text(html, encoding="utf-8")
+        url = write_page(path, html)
         self._path = path
+        self._forget_refused()
         # new content gets its own retry: one bad chart having killed the
         # renderer must not spend the next one's second chance
         self._retried = False
         self._loaded = False
-        view.load(QUrl.fromLocalFile(str(path)))
+        view.load(url)
         self.placeholder.hide()
         view.show()
 
@@ -346,6 +366,25 @@ class PlotlyView(QWidget):
         pixels = bytes(picture.constBits())
         return pixels != pixels[:4] * (len(pixels) // 4)
 
+    def _on_refused(self, page: str, file: str) -> None:
+        """Somebody's page asked for a file it doesn't get. What was made for
+        this PC alone would otherwise be short of a picture and not say why."""
+        if self._path is None or Path(page) != self._path or (
+                file in self._refused):
+            return
+        self._refused.append(file)
+        name = self._refused[0].replace("\\", "/").rstrip("/").split("/")[-1]
+        others = len(self._refused) - 1
+        self._notice.setText(ASKED_FOR_A_FILE.format(
+            what=f"the file {name[:60]}" + (
+                f" and {others} more" if others else "")))
+        self._notice.show()
+
+    def _forget_refused(self) -> None:
+        self._refused.clear()
+        if self._notice is not None:
+            self._notice.hide()
+
     def _fail(self, message: str) -> None:
         """Put a reason where the page should have been."""
         if self.view is not None:
@@ -364,12 +403,13 @@ class PlotlyView(QWidget):
 
     def _reload(self) -> None:
         """Build a fresh view and put the same file back in front of it."""
+        from ..webprofile import page_url
         self._drop_view()
         view = self._ensure_view()
         if view is None:
             return
         self._loaded = False
-        view.load(QUrl.fromLocalFile(str(self._path)))
+        view.load(page_url(self._path))
         self.placeholder.hide()
         view.show()
 

@@ -180,6 +180,25 @@ def read(file: container.ProjectFile, known) -> WhatItRuns:
     """`known` are the steps of this flograph. On any thread. Raises GraphError
     if the flow in the file can't be read."""
     flow = _flow_in(file)
+    runs, shown = _of_the_steps(flow, known)
+    flow = {**flow, "nodes": shown}
+    return _together([runs, WhatItRuns(
+        reads=(str(flow.get("env_path") or ""), *_shares(flow)),
+        web=tuple(_addresses(flow)), results=_results(file))])
+
+
+def read_copied(payload: Mapping[str, Any], known) -> WhatItRuns:
+    """The same of steps that are on the clipboard."""
+    try:
+        return _of_the_steps({**payload, "nodes": list(payload["nodes"])},
+                             known)[0]
+    except Exception:           # not as flograph writes them
+        return WhatItRuns(unread=("A step",))
+
+
+def _of_the_steps(flow: Mapping[str, Any], known
+                  ) -> tuple[WhatItRuns, list[dict[str, Any]]]:
+    """What they run, and the steps with their variables filled in."""
     wired = _wired(flow)
     nodes = [_node(entry, known) for entry in flow["nodes"]]
     values = _values(nodes, wired)
@@ -197,11 +216,7 @@ def read(file: container.ProjectFile, known) -> WhatItRuns:
             found.append(WhatItRuns(code=((name, code),) if code else (),
                                     unread=(name,)))
         shown.append(entry)
-    flow = {**flow, "nodes": shown}
-    of_the_flow = WhatItRuns(
-        reads=(str(flow.get("env_path") or ""), *_shares(flow)),
-        web=tuple(_addresses(flow)), results=_results(file))
-    return _together([*found, of_the_flow])
+    return _together(found), shown
 
 
 def _together(found: list[WhatItRuns]) -> WhatItRuns:

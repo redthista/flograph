@@ -91,6 +91,8 @@ class _Asking:
         self.waiting: list[Callable[[], object]] = []
         #: said once, and not at every save
         self.told = False
+        #: steps from elsewhere that got a yes, to be pasted once more
+        self.pasted: Optional[dict] = None
 
     @property
     def looking(self) -> bool:
@@ -262,7 +264,31 @@ def _content(file: ProjectFile) -> str:
 
 
 def may_paste(window: "MainWindow", payload: dict) -> bool:
-    """True to go on and paste `payload`."""
+    """True to go on and paste `payload`. What was copied on this PC needs no
+    question. Anything else can have been put on the clipboard by a web page,
+    and code of a step runs as soon as it is read."""
+    if (not payload.get("nodes") or not allowed.asks(window.settings)
+            or allowed.is_ours(payload) or payload == _of(window).pasted):
+        return True
+    runs = what_it_runs.read_copied(payload, window.registry)
+    box = QMessageBox(window)
+    box.setIcon(QMessageBox.Warning)
+    box.setWindowTitle("Paste steps")
+    box.setTextFormat(Qt.RichText)
+    box.setText("<b>These steps weren't copied in flograph on this PC.</b>")
+    box.setInformativeText(
+        "Paste them only if you know where they come from. Code of their own "
+        "runs as soon as they are pasted.<br><br>" + "<br>".join(
+            f"<b>{name}:</b> {says}" if name else says
+            for name, says in _in_short(_Seen(runs, ""))))
+    if runs.code or runs.sql:
+        box.setDetailedText(_all_code(runs, ()))
+    paste = box.addButton("Paste", QMessageBox.AcceptRole)
+    box.setDefaultButton(box.addButton(QMessageBox.Cancel))
+    box.exec()
+    if box.clickedButton() is not paste:
+        return False
+    _of(window).pasted = payload
     return True
 
 

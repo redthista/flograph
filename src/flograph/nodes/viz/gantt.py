@@ -41,7 +41,7 @@ go on 1 January 2000. A table with no rows gives an empty chart that says so.
 NODE = {
     "label": "Gantt Chart",
     "category": "Viz",
-    "version": "1.1",
+    "version": "1.2",
     # "webview" is what gives this node the embedded browser, so the chart's
     # own pan and zoom work on the card. The figure goes out on an "object"
     # port, not a "figure" one: "figure" means a matplotlib Figure.
@@ -233,10 +233,10 @@ def run(ctx, table):
         ctx.log(f"HTML page: {len(html) / 1048576:.1f} MB, self-contained")
     filtered = table
     if clicking:
-        import json
+        from flograph.core.html import for_script
 
         figure._flograph_post_script = _CLICK_JS % {
-            "picked": json.dumps(chosen),
+            "picked": for_script(chosen),
             "multi": "true" if mode == "select many" else "false",
         }
         if chosen:

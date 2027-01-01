@@ -31,7 +31,7 @@ from contextlib import contextmanager
 import time
 
 import shiboken6
-from PySide6.QtCore import QEventLoop, QTimer, QUrl
+from PySide6.QtCore import QEventLoop, QTimer
 
 # Long enough for a slow first paint on a loaded machine, short enough that
 # a wedged page cannot hang the app.
@@ -169,7 +169,11 @@ class _Snapshotter:
             # what lets Chromium parse the library once per page.
             (root / "plotly.js").write_text(get_plotlyjs(), encoding="utf-8")
             (root / "shell.html").write_text(_SHELL, encoding="utf-8")
-        return QUrl.fromLocalFile(str(Path(self._tmp.name) / "shell.html"))
+        from ..webprofile import page_url
+
+        root = Path(self._tmp.name)
+        page_url(root / "plotly.js")
+        return page_url(root / "shell.html")
 
     def _ready_view(self):
         if self._broken:

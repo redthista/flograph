@@ -245,6 +245,7 @@ class TestQtPlumbing:
         receiver = BridgeReceiver()
         seen = []
         receiver.param_written.connect(lambda n, p: seen.append((n, p)))
+        receiver.touched = True
         receiver.set("selected", '["a"]')
         assert seen == [("selected", '["a"]')]
 
@@ -336,6 +337,20 @@ class TestCardWiring:
         node = graph.add_node(registry.instantiate("flograph.viz.show_web"))
         widget = sc.node_items[node.id]._plotly_widget
         assert widget is not None and widget._interactive
+
+    @pytest.mark.parametrize("value, said", [('["north"]', 1), ('""', 0)])
+    def test_a_write_nobody_asked_for_is_said_and_not_done(
+            self, scene, registry, value, said):
+        """Not for one that puts back what is there already, as many pages do
+        while they load."""
+        graph, sc = scene
+        node = graph.add_node(registry.instantiate("flograph.viz.show_web"))
+        words = []
+        sc.view_error.connect(lambda _node, text: words.append(text))
+        widget = sc.node_items[node.id]._plotly_widget
+        widget.write_refused.emit("selected", value)
+        assert node.params["selected"] == "" and len(words) == said
+        assert all("click" in text for text in words)
 
     def test_an_ordinary_webview_node_does_not(self, scene, registry):
         """A channel per web view is not free, and a plain chart has

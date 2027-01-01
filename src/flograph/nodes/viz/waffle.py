@@ -32,7 +32,7 @@ Colours, type and corner radius come from a **Visual Style** node on the
 NODE = {
     "label": "Waffle",
     "category": "Viz",
-    "version": "1.1",
+    "version": "1.2",
     "card": "webview",
     "interactive": True,
     "inputs": [("table", "dataframe"),

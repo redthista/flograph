@@ -22,7 +22,8 @@ import pandas as pd
 import pytest
 from PySide6.QtCore import QMimeData, QPointF, QSettings, Qt, QUrl
 from PySide6.QtGui import QDropEvent
-from PySide6.QtWidgets import QCheckBox, QFileDialog, QMessageBox
+from PySide6.QtWidgets import (
+    QApplication, QCheckBox, QFileDialog, QMessageBox)
 
 from flograph import allowed, app, opening, places, what_it_runs
 from flograph.core import (
@@ -1424,6 +1425,90 @@ def test_the_folders(qtbot, window, theirs, tmp_path, monkeypatch, told):
     folders.list.setCurrentRow(0)
     folders.remove_button.click()
     assert allowed.folders() == [] and folders.list.count() == 0
+
+
+# ------------------------------------------------------- what is pasted
+
+@pytest.fixture
+def boxes(monkeypatch):
+    """What the questions say, each answered with the button named in `on`."""
+    asked, on = [], ["Cancel"]
+
+    def answer(box):
+        asked.append(" ".join((box.text(), box.informativeText(),
+                               box.detailedText())))
+        assert box.defaultButton().text().replace("&", "") == "Cancel"
+        box.buttons()[[b.text().replace("&", "") for b in box.buttons()
+                       ].index(on[0])].click()
+    monkeypatch.setattr(QMessageBox, "exec", answer)
+    return asked, on
+
+
+def _on_the_clipboard(*steps):
+    QApplication.clipboard().setText(json.dumps({
+        mod._CLIPBOARD_KEY: 1, "nodes": list(steps), "connections": [],
+        "frames": [], "shapes": []}))
+
+
+def test_steps_from_elsewhere_are_asked_about_before_they_are_pasted(
+        window, boxes, word):
+    asked, on = boxes
+    _on_the_clipboard(_step(code=_code(_touch(word)), label="<b>Sales</b>"))
+    window._paste()
+    assert not window.graph.nodes and not word.exists()
+    assert "weren't copied in flograph on this PC" in asked[0]
+    assert "in 1 step" in asked[0] and "touch()" in asked[0]
+    on[0] = "Paste"
+    window._paste()
+    assert len(window.graph.nodes) == 1 and word.exists()
+    window._paste()                 # the same once more: it had its yes
+    assert len(window.graph.nodes) == 2 and len(asked) == 2
+    window.undo_stack.clear()
+
+
+def test_what_was_copied_here_is_pasted_at_once(window, boxes, registry):
+    from flograph.ui.commands import AddNodeCommand
+    node = registry.instantiate(SHOWN)
+    node.code_override, node.params["text"] = node.spec.source, "1.50 £ \u2028"
+    window.undo_stack.push(AddNodeCommand(window.graph, node))
+    window.scene.node_items[node.id].setSelected(True)
+    window._copy_selection()
+    window._paste()
+    assert len(window.graph.nodes) == 2 and boxes[0] == []
+    # somebody put a step of their own among them
+    copied = json.loads(QApplication.clipboard().text())
+    copied["nodes"][0]["code"] += "\n"
+    QApplication.clipboard().setText(json.dumps(copied))
+    window._paste()
+    assert len(window.graph.nodes) == 2 and len(boxes[0]) == 1
+    window.undo_stack.clear()
+
+
+def test_another_window_knows_what_was_copied_here(monkeypatch):
+    payload = {"nodes": [{"params": {"a": (1, 2.5), 3: None}}]}
+    copied = json.loads(json.dumps(allowed.mark(payload)))
+    monkeypatch.setattr(allowed, "_spare_key", b"x" * 32)
+    assert allowed.is_ours(copied)
+    (allowed.user_data_dir() / allowed._KEY_FILE).unlink()      # another PC
+    assert not allowed.is_ours(copied)
+    for sign in ("", None, 5, "é", ["a"]):
+        assert not allowed.is_ours({**copied, allowed._SIGN: sign})
+
+
+@pytest.mark.parametrize("steps", [["text"], [{}], [None], {"a": 1}, "text"])
+def test_steps_nobody_can_read_are_asked_about_as_well(window, boxes, steps):
+    QApplication.clipboard().setText(json.dumps(
+        {mod._CLIPBOARD_KEY: 1, "nodes": steps}))
+    window._paste()
+    assert len(boxes[0]) == 1 and not window.graph.nodes
+
+
+def test_who_is_never_asked_is_not_asked_here(window, boxes):
+    window.settings.setValue(allowed.SETTING, False)
+    _on_the_clipboard(_step())
+    window._paste()
+    assert len(window.graph.nodes) == 1 and boxes[0] == []
+    window.undo_stack.clear()
 
 
 # ------------------------------------------------------- the CSS of a report

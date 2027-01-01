@@ -36,14 +36,37 @@ The profile is process-wide rather than per view because a
 destroy and rebuild their views freely (`PlotlyView.set_content` drops the
 whole view to give a big chart's memory back). One profile, parented to
 the application, outlives all of them.
+
+**No page opens the files of this PC.** A page flograph shows lies in a file,
+and Chromium lets a page from a file read any other. The pages are made of
+what a flow and its data hold, and of what a library brought along, so one
+that went looking could hand somebody else whatever it found. Two things
+stand in its way, as neither sees all of it:
+
+* the profile's **guard** is asked about every address a page wants, and lets
+  it have what flograph wrote for it (`write_page`, `page_url`) and the web
+  libraries, and no other file;
+* a page's **workers** go past that one. They keep to the policy of the page
+  that started them, which `write_page` puts at the top of it.
+
+The web is open to a page, as it is in a browser.
 """
 from __future__ import annotations
 
 import os
+import re
 import sys
 import tempfile
 
 _profile = None   # the QWebEngineProfile, once built
+_guard = None     # what stands between its pages and the files of this PC
+_pages: set[str] = set()    # the files that are pages of ours, see page_url
+
+#: What the scripts of a page may fetch. No files: see the top.
+_POLICY = ('<meta http-equiv="Content-Security-Policy" content="connect-src '
+           'http: https: ws: wss: data: blob:; worker-src http: https: data: '
+           'blob:">')
+_DOCTYPE = re.compile(r"\ufeff?\s*<!doctype[^>]*>", re.IGNORECASE)
 _tmp = None       # its TemporaryDirectory, kept alive alongside it
 _log_file = None  # the open web.log, while FLOGRAPH_WEB_LOG is on
 _saved_stderr_fd = None   # descriptor 2 as it was, to give back
@@ -172,6 +195,74 @@ def _short_path(path: str) -> str:
     return buf.value if got else ""
 
 
+def write_page(path, html: str):
+    """Put `html` into the file `path`, to be shown as a page, and give its
+    address. The policy comes before all else the page holds: only what is
+    below it has to keep to it."""
+    found = _DOCTYPE.match(html)
+    first = found.group() if found else (
+        # Chromium lays a page out in an old way if this isn't the first thing
+        "<!doctype html>" if "<!doctype" in html[:2000].lower() else "")
+    with open(path, "w", encoding="utf-8") as file:
+        file.write(first + _POLICY + html[found.end() if found else 0:])
+    return page_url(path)
+
+
+def page_url(path):
+    """The address of a file flograph wrote for a page: the page itself, or a
+    part of it. Without this the page isn't shown, see `_build_guard`."""
+    from PySide6.QtCore import QUrl
+
+    _pages.add(_named(str(path)))
+    return QUrl.fromLocalFile(str(path))
+
+
+def _named(path: str) -> str:
+    """A file by its name alone. The disk isn't asked: a name can lead to
+    another PC, and to look there is to say hello to it."""
+    return os.path.normcase(os.path.abspath(path))
+
+
+def may_open(path: str) -> bool:
+    """Whether a page may have this file of the PC."""
+    from flograph.weblibs import store_dir
+
+    path = _named(path)
+    return path in _pages or path.startswith(
+        os.path.join(_named(str(store_dir())), ""))
+
+
+def _build_guard(parent):
+    from PySide6.QtCore import Signal
+    from PySide6.QtWebEngineCore import QWebEngineUrlRequestInterceptor
+
+    class _Guard(QWebEngineUrlRequestInterceptor):
+        """Asked about every address a page wants, whatever it wants it by."""
+
+        #: a page asked for a file it doesn't get: its own file, and that one
+        refused = Signal(str, str)
+
+        def interceptRequest(self, info) -> None:
+            url = info.requestUrl()
+            if url.scheme().lower() != "file":
+                return
+            path = url.toLocalFile()
+            try:
+                fine = may_open(path)
+            except Exception:
+                fine = False
+            if not fine:
+                info.block(True)
+                self.refused.emit(info.firstPartyUrl().toLocalFile(), path)
+
+    return _Guard(parent)
+
+
+def guard():
+    """The guard of this process's web profile, or None without WebEngine."""
+    return _guard if profile() is not None else None
+
+
 def profile():
     """This process's web profile, or None if Qt WebEngine is missing.
 
@@ -179,7 +270,7 @@ def profile():
     has no WebEngine at all, which is a thing to say in a placeholder
     rather than an error to raise.
     """
-    global _profile
+    global _profile, _guard
     if _profile is not None:
         return _profile
     try:
@@ -201,6 +292,8 @@ def profile():
     prof = QWebEngineProfile(QCoreApplication.instance())
     prof.setPersistentStoragePath(path)
     prof.setCachePath(path)
+    _guard = _build_guard(prof)
+    prof.setUrlRequestInterceptor(_guard)
     _profile = prof
     return _profile
 
@@ -235,4 +328,15 @@ def new_view(parent=None):
     prof = profile()
     if prof is None:
         return QWebEngineView(parent)
-    return QWebEngineView(prof, parent)
+    view = QWebEngineView(prof, parent)
+    give_files(view.page())
+    return view
+
+
+def give_files(page) -> None:
+    """Its libraries are files. From Qt 6.12 on a page gets none unless this
+    is said; which ones it gets is for the guard to say."""
+    from PySide6.QtWebEngineCore import QWebEngineSettings
+
+    page.settings().setAttribute(
+        QWebEngineSettings.WebAttribute.LocalContentCanAccessFileUrls, True)

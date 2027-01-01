@@ -117,11 +117,12 @@ class WebPreview(QWidget):
         if self.browser is not None:
             return True
         try:
-            from ..webprofile import new_view
+            from ..webprofile import give_files, new_view
             self.browser = new_view(self)
             self.browser.setPage(_link_page(
                 self.browser.page().profile(), self.browser,
                 self.link_activated.emit))
+            give_files(self.browser.page())
         except Exception:
             self._message.setText(
                 "Web preview needs the PySide6 WebEngine component.\n"
@@ -144,18 +145,19 @@ class WebPreview(QWidget):
         """Display a complete, self-contained report document."""
         if not self._ensure_browser():
             return
+        from ..webprofile import page_url, write_page
         if self._folder is None:
             self._folder = tempfile.TemporaryDirectory(
                 prefix="flograph-report-")
             self._path = Path(self._folder.name) / f"{uuid.uuid4().hex}.html"
             from .live import plotly_js
-            (Path(self._folder.name) / PREVIEW_PLOTLY).write_text(
-                plotly_js(), encoding="utf-8")
-        self._path.write_text(routed(html), encoding="utf-8")
+            library = Path(self._folder.name) / PREVIEW_PLOTLY
+            library.write_text(plotly_js(), encoding="utf-8")
+            page_url(library)
+        url = write_page(self._path, routed(html))
         position = self.browser.page().scrollPosition()
         if self._scroll is None and (position.x() or position.y()):
             self._scroll = (position.x(), position.y())
-        url = QUrl.fromLocalFile(str(self._path))
         # the same file again is a reload of the rewritten file — compared
         # without the #…, which the page keeps up to date with the open tab
         # and sections (web_layout.py); a reload keeps it, so the preview

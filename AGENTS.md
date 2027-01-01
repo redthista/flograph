@@ -122,6 +122,13 @@ flograph
   `test_who_loads_flows.py` lists who may. What the page says is read by
   `what_it_runs.py`, which runs nothing. `FLOGRAPH_ASK=off` stops the question;
   the tests set it.
+- **A web page gets no file of the PC** but the ones `ui/webprofile.py` wrote
+  for it and the web libraries. A page is put in front of a view by
+  `webprofile.write_page`, never by a `file:` address made elsewhere, and a
+  value goes into a page's script by `core.html.for_script`, never by
+  `json.dumps`. It writes a setting only after a click or a key in it
+  (`web_bridge.BridgeReceiver`). `test_pages_keep_to_themselves.py` tries all of
+  it with a real page.
 - **Where a path in a flow leads is `places.here`'s to say**, on a thread. A
   name without a folder starts from `Graph.place.base`, to read and to write,
   and not from the working folder. A step is given its paths that way

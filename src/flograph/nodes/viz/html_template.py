@@ -101,7 +101,7 @@ into a report, and what a colleague sees when you send them the file from
 NODE = {
     "label": "HTML Template",
     "category": "Viz",
-    "version": "1.1",
+    "version": "1.2",
     "card": "webview",
     "interactive": True,
     "inputs": [("data", "dataframe", {"optional": True}),
@@ -302,6 +302,7 @@ def run(ctx, data=None, style=None):
     from flograph.core.conditions import same_value
     from flograph.core.controls import selected_values
     from flograph.core.headings import find, reads
+    from flograph.core.html import for_script
 
     params = ctx.params
     rows = infographic.rows_from_frame(data)
@@ -388,8 +389,8 @@ def run(ctx, data=None, style=None):
 
     if mode != "nothing":
         body += (_CLICK_JS
-                 .replace("/*PICKED*/", json.dumps(picked))
-                 .replace("/*MODE*/", json.dumps(mode)))
+                 .replace("/*PICKED*/", for_script(picked))
+                 .replace("/*MODE*/", for_script(mode)))
 
     across = max(1, min(12, int(params.get("columns", 3) or 3)))
     extra_css = f":root{{--cols:{across}}}\n" + str(params.get("css", "") or "")
