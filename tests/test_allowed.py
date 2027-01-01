@@ -445,6 +445,8 @@ def test_where_flograph_is_new_there_is_no_such_day(tmp_path, clock):
 
 
 def test_the_day_is_written_once(tmp_path, clock):
+    # Windows dates a file by a clock that lags up to 16 ms behind Python's
+    clock(-HOUR)
     used_before()
     clock(2 * HOUR)
     used_before()
