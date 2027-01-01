@@ -57,6 +57,13 @@ class _UndoStack(QtGui.QUndoStack):
 # before any test or flograph module takes the name from QtGui
 QtGui.QUndoStack = _UndoStack
 
+# A window that closes while `headless.main` is in `app.exec()` may be the last
+# one there is. Qt then asks the application to quit, and when that arrives
+# after exec() has ended, every later wait in this process is over at once and
+# nothing that was posted is ever delivered: the tests after it all time out.
+# `flograph run` turns this off for itself (ui/report/no_window.py).
+QtGui.QGuiApplication.setQuitOnLastWindowClosed(False)
+
 # Also before any window exists: every QSettings the suite opens lands in a
 # throwaway folder, one per worker, never in the developer's real settings.
 # Most tests patch mainwindow.QSettings themselves. The ones that forgot —

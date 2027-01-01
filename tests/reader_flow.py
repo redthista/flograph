@@ -109,11 +109,20 @@ class Shop:
     def refresh(self):
         self.window.app_view.refresh()
 
+    def opened(self):
+        """Until the page shows what was saved: that is read on a thread, and
+        on the canvas not at all."""
+        self.qtbot.waitUntil(
+            lambda: not self.graph.opens_as_app or self.total() is not None,
+            timeout=WAIT)
+        self.idle()
+
     def idle(self):
         """Until nothing runs, and what is looked at after that is done."""
         window = self.window
         self.qtbot.waitUntil(lambda: not (
             window.engine.active or window.engine.pending_request
+            or window.engine._warming       # a saved result is being read
             or window.app_view.fresh.running
             or window._cache_save_signals is not None), timeout=WAIT)
         self.qtbot.wait(20)

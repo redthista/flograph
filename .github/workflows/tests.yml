@@ -30,11 +30,11 @@ defaults:
 env:
   # the uv the commands below were tried with
   UV_VERSION: "0.7.2"
-  SHARDS: 3
+  SHARDS: 4
 
 jobs:
   suite:
-    name: ${{ matrix.system }}, ${{ matrix.libraries }} libraries (${{ matrix.shard }} of 3)
+    name: ${{ matrix.system }}, ${{ matrix.libraries }} libraries (${{ matrix.shard }} of 4)
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     strategy:
@@ -42,8 +42,8 @@ jobs:
       fail-fast: false
       matrix:
         # The suite is about half an hour of work for one core. A runner has
-        # four slower ones, so it is dealt out over three machines.
-        shard: [1, 2, 3]
+        # four slower ones, so it is dealt out over several machines.
+        shard: [1, 2, 3, 4]
         system: [Windows, Linux]
         libraries: [newest, oldest]
         exclude:

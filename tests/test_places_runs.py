@@ -107,7 +107,9 @@ _opened: "list | None" = None
 
 
 def _note(event, args):
-    if _opened is not None and event in ("open", "sqlite3.connect"):
+    # by its number is a file that is open already, and another thread's
+    if (_opened is not None and event in ("open", "sqlite3.connect")
+            and not isinstance(args[0], int)):
         _opened.append((event, str(args[0])))
 
 

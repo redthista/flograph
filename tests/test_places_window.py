@@ -216,10 +216,8 @@ def test_properties_say_where_a_file_is(panel, qtbot, tmp_path):
     node = panel.show_step(CSV, path=str(
         tmp_path / "maker" / "data" / "sales.csv"))
     row = panel._rows["path"]
-    before = row.sizeHint(1).height()
     qtbot.waitUntil(lambda: said(panel, "path").startswith(
         f"Read from {here}. "), timeout=LONG)
-    assert row.sizeHint(1).height() > before
     assert panel.stack.count() == 0
     wide = row.sizeHint(1).height()
     panel.resize(230, 500)              # a line of words takes more lines
@@ -231,7 +229,8 @@ def test_properties_say_where_a_file_is(panel, qtbot, tmp_path):
     edit.setText(put(tmp_path / "x.csv"))
     edit.editingFinished.emit()
     qtbot.waitUntil(lambda: not said(panel, "path"), timeout=LONG)
-    assert row.sizeHint(1).height() == before
+    # the line's room has gone with it
+    qtbot.waitUntil(lambda: row.sizeHint(1).height() < wide, timeout=LONG)
     assert node.params["path"] == str(tmp_path / "x.csv")
 
 

@@ -68,7 +68,7 @@ def open_in_a_window(qtbot, registry, path):
     qtbot.addWidget(window)
     assert window.open_path(str(path), confirm=False)
     shop = Shop(qtbot, window, path)
-    shop.idle()
+    shop.opened()
     shop.ran.clear()
     return shop
 
