@@ -216,3 +216,24 @@ class TestTheFont:
     def test_a_page_without_qts_stylesheet_keeps_its_font(self):
         out = compact_qt_html(self.PAGE.replace("pre-wrap", "normal"))
         assert "<body style=\" font-family:'Segoe UI'; font-size:9pt;\">" in out
+
+
+class TestTheName:
+    """What the browser tab says (#270)."""
+
+    LOGO = "<script>var logo = '<svg><title>plotly-logomark</title></svg>'</script>"
+
+    def test_a_title_in_a_script_is_not_the_pages(self):
+        from flograph.ui.report.html import _titled
+        page = f"<html><head><style></style></head><body>{self.LOGO}</body></html>"
+        out = _titled(page, "Sales & costs")
+        head, _, body = out.partition("</head>")
+        assert "<title>Sales &amp; costs</title>" in head
+        assert self.LOGO in body
+
+    def test_a_title_the_page_has_is_replaced(self):
+        from flograph.ui.report.html import _titled
+        out = _titled("<html><head><title>Old</title></head><body>"
+                      f"{self.LOGO}</body></html>", "New")
+        assert out.count("<title>New</title>") == 1 and "Old" not in out
+        assert self.LOGO in out

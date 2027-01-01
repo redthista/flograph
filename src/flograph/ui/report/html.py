@@ -531,13 +531,18 @@ def _styled(html: str, css: str, head_extra: str = "") -> str:
 def _titled(html: str, title: str) -> str:
     """Put `title` in the document's head — it is what the browser tab and
     Save As will say, and "Untitled" for every report exported would make a
-    row of open tabs useless."""
+    row of open tabs useless.
+
+    Only the head is looked at for one that is there already: Plotly's own
+    script carries a picture with a <title>, and took it instead (#270)."""
     if not title:
         return html
     tag = f"<title>{_escape(title)}</title>"
-    if re.search(r"<title>", html, re.IGNORECASE):
-        return re.sub(r"<title>.*?</title>", lambda m: tag, html,
-                      count=1, flags=re.IGNORECASE | re.DOTALL)
+    end = re.search(r"</head>", html, re.IGNORECASE)
+    head = html[:end.start()] if end else html
+    if re.search(r"<title>", head, re.IGNORECASE):
+        return re.sub(r"<title>.*?</title>", lambda m: tag, head, count=1,
+                      flags=re.IGNORECASE | re.DOTALL) + html[len(head):]
     if re.search(r"<head[^>]*>", html, re.IGNORECASE):
         return re.sub(r"(<head[^>]*>)", lambda m: m.group(1) + tag, html,
                       count=1, flags=re.IGNORECASE)
