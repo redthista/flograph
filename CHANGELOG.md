@@ -133,6 +133,8 @@
 | Fix | **Pages can be read without the node pack** | On a PC without one of a flow's node packs, everything below that pack's steps was marked as out of date, and its pages were empty. The results saved in the file are now on show. **Tools ▸ What This Flow Needs** also lists what your settings call for, such as openpyxl for an .xlsx, pyarrow for Parquet or the driver of a database. To install a package from a file, give its full path. |
 | Fix | **Min and Max fit the scale that a style or rule sets** | With Min 10 and Max 1,000 on an axis that a **Plotly Style**, a chart rule or the layout made a log scale, **Show Plotly** and **Chart per Value (Plotly)** took those as powers of ten, so the axis ran from 10^10 to 10^1000 and the data was out of sight. They now go by the scale that is drawn, in a chart with facets as well (#173, by BylerTeard). |
 | Fix | **Read Parquet opens a folder with blank partition values** | A table written with **Partition by** could not be read back as one if the column had a blank in it: **Read Parquet** and **Read File** stopped with an error from pyarrow. Those rows now come in with the cell blank (#243, by KecenLi). |
+| Fix | **The minimap shows a step that left something out in amber** | It had the green of one that went well, while the canvas showed the amber triangle (#252, by Rockdrigo0806). |
+| Fix | **`~` is your home folder in Write Text and Write SQLite** | `~/notes.txt` made a folder called `~` where the flow runs, or failed. The other writing steps knew it already (#245, by Rockdrigo0806). |
 
 ## 0.1.31
 

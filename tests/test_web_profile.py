@@ -19,12 +19,20 @@ from flograph.ui import webprofile
 pytest.importorskip("PySide6.QtWebEngineCore")
 
 
+#: the folders of the profiles the tests built, for as long as the process runs
+_held = []
+
+
 @pytest.fixture
 def fresh(monkeypatch):
-    """webprofile with its cache emptied, so a test builds its own."""
-    monkeypatch.setattr(webprofile, "_profile", None)
-    monkeypatch.setattr(webprofile, "_tmp", None)
-    return webprofile
+    """webprofile with its cache emptied, so a test builds its own.
+
+    The profile outlives the test, as the application owns it, and so does its
+    folder: on Linux it would otherwise go from under a running Chromium."""
+    for name in ("_profile", "_guard", "_tmp"):
+        monkeypatch.setattr(webprofile, name, None)
+    yield webprofile
+    _held.append(webprofile._tmp)
 
 
 # What each of two processes reports about its own profile. It writes the
@@ -41,6 +49,31 @@ app = QApplication([])
 app.setApplicationName("flograph"); app.setOrganizationName("flograph")
 from flograph.ui.webprofile import profile
 open({out!r}, "w").write(profile().persistentStoragePath())
+"""
+
+
+# Forty profiles, each with its guard, its folder and a page, as the app has one
+BUILT = """
+import gc, sys
+sys.path.insert(0, {src!r})
+from PySide6.QtCore import QCoreApplication, QEvent
+from PySide6.QtWidgets import QApplication
+app = QApplication([])
+from flograph.ui import webprofile
+held = []
+for _ in range(40):
+    webprofile._profile = webprofile._guard = webprofile._tmp = None
+    view = webprofile.new_view()
+    assert webprofile.guard() is not None
+    view.setHtml("<p>x</p>")
+    held.append(webprofile._tmp)
+    app.processEvents()
+    view.deleteLater()
+    del view
+    gc.collect()
+    QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
+    app.processEvents()
+open({out!r}, "w").write(str(len(held)))
 """
 
 
@@ -95,6 +128,13 @@ class TestTheProfileItself:
         would be freed at interpreter shutdown in no particular order, and
         a profile freed under a live page takes Qt down with it."""
         assert fresh.profile().parent() is qapp
+
+    def test_one_after_another_can_be_built_and_used(self, tmp_path):
+        """In a process of its own, as a crash in one of Chromium's threads
+        ends the process it happens in, whatever that was doing."""
+        out = tmp_path / "built"
+        assert _run_apart(BUILT.format(src=_src_dir(), out=str(out)),
+                          tmp_path, "built") == "40"
 
     def test_it_is_made_once_and_kept(self, qapp, fresh):
         """It has to outlive every page built on it — the cards destroy and
