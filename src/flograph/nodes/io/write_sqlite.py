@@ -46,6 +46,7 @@ def _mapping(text):
 
 
 def run(ctx, table):
+    import os
     import sqlite3
 
     from flograph.core.turns import alone_with
@@ -54,6 +55,7 @@ def run(ctx, table):
     path = p["path"]
     if not path:
         raise ValueError("no output file set — choose one in the node's properties")
+    path = os.path.expanduser(path)
     name = (p.get("table_name") or "").strip()
     if not name:
         raise ValueError("no table name given")
