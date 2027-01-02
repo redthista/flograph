@@ -19,7 +19,7 @@
 <header class="bar">
   <a class="name" href="./"><img src="logo.svg" alt="" width="30" height="30">flograph</a>
   <nav aria-label="Main">
-    <a href="sample-report.html">Sample report</a>
+    <a href="#reports">Sample reports</a>
     <a href="https://github.com/redthista/flograph">GitHub</a>
   </nav>
 </header>
@@ -89,13 +89,25 @@ flograph</pre><button type="button" id="copy">Copy</button></div>
   <picture><source media="(prefers-reduced-motion: reduce)" srcset="images/canvas.png"><img src="images/build.gif" width="%W:build.gif%" height="%H:build.gif%" loading="lazy" alt="A flow being built: a file is read, its rows are added up by month, and a chart is drawn"></picture>
 </section>
 
-<section class="part wide report">
+<section class="part wide report" id="reports">
   <div class="words">
     <h2>Send the report as a web page</h2>
     <p>Write the text, name the charts and tables you want in it, and pick a theme. flograph saves one file that opens in any browser, where readers can sort the tables and point at the charts.</p>
-    <p><a class="button" href="sample-report.html">Open the sample report</a> <span class="size">5 MB, saved by flograph</span></p>
+    <fieldset class="pick">
+      <legend>Two samples of the same four shops</legend>
+      <label><input type="radio" name="sample" value="simple" checked>A simple one</label><label><input type="radio" name="sample" value="busy">A busy one</label>
+    </fieldset>
+    <div class="simple">
+      <p>One page, to read from top to bottom.</p>
+      <p><a class="button" href="sample-report.html">Open the simple report</a> <span class="size">5 MB, saved by flograph</span></p>
+    </div>
+    <div class="busy">
+      <p>Everything behind the year, on %PAGES% pages. A bar across the top and a list down the side: click a page and you see only that.</p>
+      <p><a class="button" href="sample-detail.html">Open the busy report</a> <span class="size">10 MB, saved by flograph</span></p>
+    </div>
   </div>
-  <picture><source media="(prefers-reduced-motion: reduce)" srcset="images/report-studio.png"><img src="images/report.gif" width="%W:report.gif%" height="%H:report.gif%" loading="lazy" alt="A web report being read: a chart shows its values, a table is sorted and a section is opened"></picture>
+  <picture class="simple"><source media="(prefers-reduced-motion: reduce)" srcset="images/report-studio.png"><img src="images/report.gif" width="%W:report.gif%" height="%H:report.gif%" loading="lazy" alt="A web report being read: a chart shows its values, a table is sorted and a section is opened"></picture>
+  <a class="busy" href="sample-detail.html"><img src="images/report-detail.png" width="%W:report-detail.png%" height="%H:report-detail.png%" loading="lazy" alt="A dark report with a bar of sections across the top, a list of pages down the side, four figures, two charts and a table"></a>
 </section>
 
 <section class="part">

@@ -6,7 +6,7 @@ shops of the readme's pictures.
 It needs nothing but Python. What the page shows of flograph is taken from
 where it is true: the scripts are site/steps/, which tests/test_site.py runs,
 and the figures are readme_shots.orders(). site/sample-report.html is a report
-that flograph saved.
+that flograph saved, and so is site/sample-detail.html (scripts/site_report.py).
 """
 from __future__ import annotations
 
@@ -15,6 +15,7 @@ import html
 import io
 import json
 import keyword
+import re
 import shutil
 import struct
 import sys
@@ -28,7 +29,7 @@ STEPS = ("orders", "shops", "month", "total", "chart")
 COLOURS = {"Harbour": "#2a74c9", "Old Town": "#c23f57", "Station": "#a86a00",
            "University": "#1c7c4a"}
 IMAGES = ("canvas.png", "code.png", "dashboard.png", "build.gif",
-          "report.gif", "report-studio.png")
+          "report.gif", "report-studio.png", "report-detail.png")
 
 
 def figures() -> dict:
@@ -98,6 +99,8 @@ def page() -> str:
     total = sum(sum(shop["revenue"]) for shop in shops.values())
     put = {"%TICKS%": ticks, "%CODE%": code, "%TOTAL%": f"{total:,}",
            "%FIGURES%": json.dumps(shops, separators=(",", ":"))}
+    put["%PAGES%"] = str(len(re.findall(r'<h[1-3] id=', (
+        SITE / "sample-detail.html").read_text(encoding="utf-8"))))
     for name in IMAGES:
         wide, high = size(ROOT / "docs" / "images" / name)
         put[f"%W:{name}%"], put[f"%H:{name}%"] = str(wide), str(high)
@@ -109,7 +112,8 @@ def page() -> str:
 def build(out: Path = OUT) -> Path:
     (out / "images").mkdir(parents=True, exist_ok=True)
     (out / "index.html").write_text(page(), encoding="utf-8", newline="\n")
-    for name in ("style.css", "site.js", "logo.svg", "sample-report.html"):
+    for name in ("style.css", "site.js", "logo.svg", "sample-report.html",
+                 "sample-detail.html"):
         shutil.copyfile(SITE / name, out / name)
     for name in IMAGES:
         shutil.copyfile(ROOT / "docs" / "images" / name, out / "images" / name)

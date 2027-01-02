@@ -82,3 +82,27 @@ def test_nothing_on_the_page_is_missing_or_fetched_from_elsewhere(tmp_path):
                          r'"(https?:[^"]+)', page)
     assert not fetched
     assert "url(" not in (out / "style.css").read_text("utf-8")
+
+
+def test_the_busy_report_tells_the_same_year_as_the_page():
+    """Its six files are made up, and have to add up to the orders that the
+    page and the simple report show."""
+    import io
+
+    import pandas as pd
+    from readme_shots import orders
+    import site_report
+    simple = pd.read_csv(io.StringIO(orders()))
+    sold = pd.read_csv(io.StringIO(site_report.files()["sold"]))
+    assert sold["revenue"].sum() == simple["revenue"].sum()
+    assert (sold.groupby("shop")["revenue"].sum()
+            == simple.groupby("shop")["revenue"].sum()).all()
+    saved = (ROOT / "site" / "sample-detail.html").read_text("utf-8")
+    assert f"£{simple['revenue'].sum():,}" in saved
+
+
+def test_the_busy_report_is_one_file_that_fetches_nothing():
+    saved = (ROOT / "site" / "sample-detail.html").read_text("utf-8")
+    saved = re.sub(r"<script\b.*?</script>", "", saved, flags=re.S)
+    assert not re.findall(r'<(?:img|link|iframe|source)[^>]+(?:src|href)='
+                          r'"(?!data:)[^"]+', saved)
