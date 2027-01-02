@@ -187,6 +187,18 @@ class TestTheWebPage:
             report_html(rendered, "t")
         assert "fg-layout-config" not in report_html(rendered, "t")
 
+    def test_a_phone_is_told_how_wide_the_page_is(self, qapp):
+        """Without that it lays the page out 980 px wide and shows it shrunk,
+        and no rule for narrow screens ever applies (#285)."""
+        html = report_html(render(BODY), "Review", custom_css="h1{color:red}",
+                           web=WebSettings(sidebar="open"))
+        head = html[:html.index("</head>")]
+        assert html.count('<meta name="viewport"') == 1 == head.count(
+            'content="width=device-width, initial-scale=1"')
+        # its own rules come after flograph's for the layout and the phone
+        assert head.index(".fg-side {") < head.index(
+            "@media screen and (max-width: 640px)") < head.index("h1{color:red}")
+
     def test_settings_alone_switch_the_layout_on(self, qapp):
         rendered = render("# Plain\n\n## One\n\n## Two")
         html = report_html(rendered, "Plain",

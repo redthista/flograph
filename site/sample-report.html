@@ -114,6 +114,15 @@ tr.fg-hidden { display: none; }
   border: 1px solid rgba(128, 128, 128, .45);
 }
 .fg-bar button:hover { background: rgba(128, 128, 128, .14); }
+/* a phone (the rest of the page: html.PHONE_CSS): a wide chart keeps its
+   shape, which there is a strip, and the search goes over its buttons */
+@media screen and (max-width: 640px) {
+  .fg-chart { min-height: 260px; }
+  .fg-table.fg-whole > .fg-scroll { overflow-x: auto; }   /* rows=all */
+  .fg-bar { flex-wrap: wrap; }
+  .fg-bar input { flex: 1 1 140px; min-width: 0; }
+  .fg-bar button { white-space: nowrap; }
+}
 /* Paper gets the picture, which is the PDF's own at print resolution.
    A live chart re-laid out for the printed page came out squashed in a
    column layout — Plotly resizes to a box that is mid-reflow — and a
@@ -458,7 +467,40 @@ html:not(.fg-js) .fg-side-open { display: none; }
     content: attr(data-title); display: block; font-weight: 700; margin: 14px 0 4px;
   }
 }
-</style><style>/* Dashboard — every chart and table on a card, on a quiet canvas. A
+</style><style>
+@media screen and (max-width: 640px) {
+  html body { padding-left: 14px !important; padding-right: 14px !important; }
+  body { overflow-wrap: break-word; }
+  /* no sidebar's button beside the text: it goes above it */
+  html.fg-has-side:not(.fg-has-top):not(.fg-side-on) body {
+    padding-left: 14px !important; padding-top: 54px !important;
+  }
+  /* a ```columns block: one under another */
+  table[style*="border-style:none"], table[style*="border-style:none"] > tbody,
+  table[style*="border-style:none"] > tbody > tr,
+  table[style*="border-style:none"] > tbody > tr > td {
+    display: block; width: auto !important; box-sizing: border-box;
+  }
+  html body table[style*="border-style:none"] > tbody > tr > td {
+    padding: 0 !important;
+  }
+  html body table[style*="border-style:none"] > tbody > tr > td + td {
+    padding-top: 12px !important; border-left: 0 !important;
+  }
+  p[style*="margin-left:40px; margin-right:40px"] {
+    margin-left: 10px !important; margin-right: 0 !important;
+  }
+  /* wider than the screen: it scrolls by itself, not the page with it */
+  table[cellspacing="2"]:not([style*="border-style:none"]) {
+    display: block; width: fit-content; max-width: 100%; overflow-x: auto;
+  }
+  pre { overflow-x: auto; }
+  .fg-top { gap: 8px; padding: 0 10px; }
+  .fg-top-title { max-width: 46vw; }
+  .fg-top-links.fg-has-menus { overflow-x: auto; overflow-y: hidden; }
+  .fg-drop { position: fixed; top: var(--fg-top-h); left: 8px; right: 8px; }
+}
+</style><meta name="viewport" content="width=device-width, initial-scale=1"><style>/* Dashboard — every chart and table on a card, on a quiet canvas. A
    quote becomes the headline insight. Compact type, generous structure.
    The charts take the theme too (see the --fg-chart- lines). */
 :root {
@@ -625,6 +667,11 @@ details.fg-details[open] > summary { border-bottom-color: var(--line); }
 .fg-inside a { display: block; padding: 6px 10px; border-radius: 8px; text-decoration: none; }
 .fg-inside a:hover { background: var(--accent-soft); }
 
+/* a phone: the title's panel still reaches both edges (see body's padding) */
+@media (max-width: 640px) {
+  h1 { margin-left: -14px !important; margin-right: -14px !important;
+       padding-left: 14px !important; padding-right: 14px !important; }
+}
 @media print {
   body { background: #fff; }
   .fg-chart, .fg-table, p > img, ul, h1, details.fg-details { box-shadow: none; border: 1px solid var(--line); }
@@ -4625,7 +4672,39 @@ return Plotly;
     if (template) template.colorway = colors;
   }
 
-  function themed(box, layout) {
+  // A radar, a triangle and a 3D chart stand on a ground of their own, which
+  // comes from the template like the plot area's: [the kind's name in the
+  // layout, its traces, its axes]. What the chart itself sets there stays.
+  var GROUNDS = [
+    ["polar", /polar/, ["radialaxis", "angularaxis"]],
+    ["ternary", /^scatterternary$/, ["aaxis", "baxis", "caxis"]],
+    ["smith", /^scattersmith$/, ["realaxis", "imaginaryaxis"]],
+    ["scene", /^(scatter3d|surface|mesh3d|cone|streamtube|isosurface|volume)$/,
+     ["xaxis", "yaxis", "zaxis"]]];
+  function grounded(layout, traces, plot, grid) {
+    GROUNDS.forEach(function (kind) {
+      var name = kind[0], is3d = name === "scene", found = {};
+      Object.keys(layout).forEach(function (key) {
+        if (key.replace(/\d+$/, "") === name) found[key] = true;
+      });
+      traces.forEach(function (trace) {
+        if (kind[1].test(trace.type || "")) found[trace[is3d ? "scene" : "subplot"] || name] = true;
+      });
+      Object.keys(found).forEach(function (key) {
+        var own = layout[key] = Object.assign({}, layout[key]);
+        if (plot && !own.bgcolor) own.bgcolor = plot;
+        kind[2].forEach(function (axis) {
+          var look = {};
+          if (grid) { look.gridcolor = grid; look.linecolor = grid; }
+          if (grid && is3d) look.zerolinecolor = grid;
+          if (plot && is3d) look.backgroundcolor = plot;
+          own[axis] = Object.assign(look, own[axis]);
+        });
+      });
+    });
+  }
+
+  function themed(box, layout, traces) {
     var css = getComputedStyle(box);
     function v(name) { return css.getPropertyValue(name).trim(); }
     var paper = v("--fg-chart-paper"), plot = v("--fg-chart-plot");
@@ -4659,6 +4738,7 @@ return Plotly;
         layout[key] = Object.assign({}, layout[key], {bgcolor: plot});
       });
     }
+    if (plot || grid) grounded(layout, traces, plot, grid);
     if (paper || ink) {
       layout.legend = Object.assign({bgcolor: "rgba(0,0,0,0)"}, layout.legend);
       if (ink) unink(layout.legend);
@@ -4711,19 +4791,24 @@ return Plotly;
   // a sliver of plot. Narrower than its design, it is drawn at the design
   // size and scaled down — exactly as its picture is; plotly.js reads the
   // CSS scale for hover and drag. Wider (a full-width card, full screen),
-  // it is redrawn to the room it has.
+  // it is redrawn to the room it has. On a phone that left letters 7px high,
+  // so there it is laid out again at most a third wider than its box, which
+  // is taller for its width than a column's.
+  var phone = window.matchMedia && window.matchMedia("screen and (max-width: 640px)");
   function fit(box, host) {
     var design = (box.dataset.fgDesign || "").split(",").map(Number);
     var css = getComputedStyle(box);
     var padX = parseFloat(css.paddingLeft) + parseFloat(css.paddingRight);
     var padY = parseFloat(css.paddingTop) + parseFloat(css.paddingBottom);
     var w = box.clientWidth - padX, h = box.clientHeight - padY;
-    if (design.length === 2 && design[0] > 0 && w > 0 && w < design[0]) {
-      var k = w / design[0];
+    var wide = design.length === 2 && w > 0 ? design[0] : 0;
+    if (phone && phone.matches) wide = Math.min(wide, w * 4 / 3);
+    if (w < wide) {
+      var k = w / wide;
       host.style.cssText =
         "position:absolute;right:auto;bottom:auto;" +
         "left:" + css.paddingLeft + ";top:" + css.paddingTop + ";" +
-        "width:" + design[0] + "px;height:" + (h / k) + "px;" +
+        "width:" + wide + "px;height:" + (h / k) + "px;" +
         "transform:scale(" + k + ");transform-origin:0 0";
     } else {
       host.style.cssText = "";
@@ -4747,7 +4832,7 @@ return Plotly;
     var fig;
     try { fig = JSON.parse(data.textContent); } catch (e) { return; }
     recolor(box, fig);
-    var layout = themed(box, fig.layout || {});
+    var layout = themed(box, fig.layout || {}, fig.data || []);
     delete layout.width; delete layout.height;   // the box sets the size
     layout.autosize = true;
     var host = document.createElement("div");
@@ -5082,7 +5167,7 @@ return Plotly;
     }
   });
 })();
-</script><footer class="fg-read">Data read on 1 January 2027 at 15:04.</footer><script type="application/json" id="fg-layout-config">{"sidebar": "open", "depth": 0, "topbar": false, "split": true, "menus": false, "paged": "off", "pager": false, "share": true, "title": "Coffee shops in 2026"}</script><script>
+</script><footer class="fg-read">Data read on 2 January 2027 at 14:39.</footer><script type="application/json" id="fg-layout-config">{"sidebar": "open", "depth": 0, "topbar": false, "split": true, "menus": false, "paged": "off", "pager": false, "share": true, "title": "Coffee shops in 2026"}</script><script>
 (function () {
   var cfg = {};
   try { cfg = JSON.parse(document.getElementById("fg-layout-config").textContent); }

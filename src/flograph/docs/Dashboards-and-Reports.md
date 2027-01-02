@@ -527,6 +527,10 @@ The report toolbar's **Preview** selector has two targets:
   fills the width of the window, as the saved HTML does in a browser;
   printed from a browser, it goes back onto the page's paper and margins, and
   a table that is wider than the paper is printed smaller, with all its columns.
+  On a phone, or in a window as narrow, the columns of a ```` ```columns ````
+  block stand one under another, the sidebar starts closed and a wide table
+  scrolls sideways by itself, whatever theme the page has. A web page you saved
+  before 0.1.33 does so once you save it again.
   **Web Layout ▾** on its toolbar sets a narrower reading column, a sidebar
   and a top bar — see *Web layout* below.
 * **Pages** shows the PDF-faithful paginated document: the right view for
@@ -636,11 +640,10 @@ Eight of the CSS tab's starter themes are made for live pages:
 * **Swiss** — the International Typographic Style: white paper, black
   type and one signal red; heavy grotesk headings, every section numbered
   under a thick black rule, a quote set large as a pull quote, tables
-  ruled in black with no fills, square corners and no shadows. On a phone
-  the columns of a ```` ```columns ```` block stack.
+  ruled in black with no fills, square corners and no shadows.
 
-They theme the live charts as well — a dark page gets dark charts, a map
-loses its white ground — through variables any stylesheet can set:
+They theme the live charts as well — a dark page gets dark charts, and a
+map, a radar, a ternary or a 3D chart loses its white ground — through variables any stylesheet can set:
 `--fg-chart-paper`, `--fg-chart-plot`, `--fg-chart-ink`,
 `--fg-chart-grid`, `--fg-chart-font`, and `--fg-chart-colors`, a comma
 list that recolours the series: a colour the chart took from its palette

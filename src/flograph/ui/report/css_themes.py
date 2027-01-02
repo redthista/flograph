@@ -448,6 +448,11 @@ details.fg-details[open] > summary { border-bottom-color: var(--line); }
 .fg-inside a { display: block; padding: 6px 10px; border-radius: 8px; text-decoration: none; }
 .fg-inside a:hover { background: var(--accent-soft); }
 
+/* a phone: the title's panel still reaches both edges (see body's padding) */
+@media (max-width: 640px) {
+  h1 { margin-left: -14px !important; margin-right: -14px !important;
+       padding-left: 14px !important; padding-right: 14px !important; }
+}
 @media print {
   body { background: #fff; }
   .fg-chart, .fg-table, p > img, ul, h1, details.fg-details { box-shadow: none; border: 1px solid var(--line); }

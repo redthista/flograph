@@ -317,6 +317,15 @@ tr.fg-hidden { display: none; }
   border: 1px solid rgba(128, 128, 128, .45);
 }
 .fg-bar button:hover { background: rgba(128, 128, 128, .14); }
+/* a phone (the rest of the page: html.PHONE_CSS): a wide chart keeps its
+   shape, which there is a strip, and the search goes over its buttons */
+@media screen and (max-width: 640px) {
+  .fg-chart { min-height: 260px; }
+  .fg-table.fg-whole > .fg-scroll { overflow-x: auto; }   /* rows=all */
+  .fg-bar { flex-wrap: wrap; }
+  .fg-bar input { flex: 1 1 140px; min-width: 0; }
+  .fg-bar button { white-space: nowrap; }
+}
 /* Paper gets the picture, which is the PDF's own at print resolution.
    A live chart re-laid out for the printed page came out squashed in a
    column layout — Plotly resizes to a box that is mid-reflow — and a
@@ -398,7 +407,39 @@ LIVE_JS = r"""
     if (template) template.colorway = colors;
   }
 
-  function themed(box, layout) {
+  // A radar, a triangle and a 3D chart stand on a ground of their own, which
+  // comes from the template like the plot area's: [the kind's name in the
+  // layout, its traces, its axes]. What the chart itself sets there stays.
+  var GROUNDS = [
+    ["polar", /polar/, ["radialaxis", "angularaxis"]],
+    ["ternary", /^scatterternary$/, ["aaxis", "baxis", "caxis"]],
+    ["smith", /^scattersmith$/, ["realaxis", "imaginaryaxis"]],
+    ["scene", /^(scatter3d|surface|mesh3d|cone|streamtube|isosurface|volume)$/,
+     ["xaxis", "yaxis", "zaxis"]]];
+  function grounded(layout, traces, plot, grid) {
+    GROUNDS.forEach(function (kind) {
+      var name = kind[0], is3d = name === "scene", found = {};
+      Object.keys(layout).forEach(function (key) {
+        if (key.replace(/\d+$/, "") === name) found[key] = true;
+      });
+      traces.forEach(function (trace) {
+        if (kind[1].test(trace.type || "")) found[trace[is3d ? "scene" : "subplot"] || name] = true;
+      });
+      Object.keys(found).forEach(function (key) {
+        var own = layout[key] = Object.assign({}, layout[key]);
+        if (plot && !own.bgcolor) own.bgcolor = plot;
+        kind[2].forEach(function (axis) {
+          var look = {};
+          if (grid) { look.gridcolor = grid; look.linecolor = grid; }
+          if (grid && is3d) look.zerolinecolor = grid;
+          if (plot && is3d) look.backgroundcolor = plot;
+          own[axis] = Object.assign(look, own[axis]);
+        });
+      });
+    });
+  }
+
+  function themed(box, layout, traces) {
     var css = getComputedStyle(box);
     function v(name) { return css.getPropertyValue(name).trim(); }
     var paper = v("--fg-chart-paper"), plot = v("--fg-chart-plot");
@@ -432,6 +473,7 @@ LIVE_JS = r"""
         layout[key] = Object.assign({}, layout[key], {bgcolor: plot});
       });
     }
+    if (plot || grid) grounded(layout, traces, plot, grid);
     if (paper || ink) {
       layout.legend = Object.assign({bgcolor: "rgba(0,0,0,0)"}, layout.legend);
       if (ink) unink(layout.legend);
@@ -484,19 +526,24 @@ LIVE_JS = r"""
   // a sliver of plot. Narrower than its design, it is drawn at the design
   // size and scaled down — exactly as its picture is; plotly.js reads the
   // CSS scale for hover and drag. Wider (a full-width card, full screen),
-  // it is redrawn to the room it has.
+  // it is redrawn to the room it has. On a phone that left letters 7px high,
+  // so there it is laid out again at most a third wider than its box, which
+  // is taller for its width than a column's.
+  var phone = window.matchMedia && window.matchMedia("screen and (max-width: 640px)");
   function fit(box, host) {
     var design = (box.dataset.fgDesign || "").split(",").map(Number);
     var css = getComputedStyle(box);
     var padX = parseFloat(css.paddingLeft) + parseFloat(css.paddingRight);
     var padY = parseFloat(css.paddingTop) + parseFloat(css.paddingBottom);
     var w = box.clientWidth - padX, h = box.clientHeight - padY;
-    if (design.length === 2 && design[0] > 0 && w > 0 && w < design[0]) {
-      var k = w / design[0];
+    var wide = design.length === 2 && w > 0 ? design[0] : 0;
+    if (phone && phone.matches) wide = Math.min(wide, w * 4 / 3);
+    if (w < wide) {
+      var k = w / wide;
       host.style.cssText =
         "position:absolute;right:auto;bottom:auto;" +
         "left:" + css.paddingLeft + ";top:" + css.paddingTop + ";" +
-        "width:" + design[0] + "px;height:" + (h / k) + "px;" +
+        "width:" + wide + "px;height:" + (h / k) + "px;" +
         "transform:scale(" + k + ");transform-origin:0 0";
     } else {
       host.style.cssText = "";
@@ -520,7 +567,7 @@ LIVE_JS = r"""
     var fig;
     try { fig = JSON.parse(data.textContent); } catch (e) { return; }
     recolor(box, fig);
-    var layout = themed(box, fig.layout || {});
+    var layout = themed(box, fig.layout || {}, fig.data || []);
     delete layout.width; delete layout.height;   // the box sets the size
     layout.autosize = true;
     var host = document.createElement("div");

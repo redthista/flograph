@@ -350,6 +350,7 @@ def report_html(rendered, title: str = "", setup=None,
     if web.icon:
         html = _styled(html, "", head_extra=icon_link(web.icon))
     title = web.title or title
+    html = _styled(html, PHONE_CSS, head_extra=VIEWPORT)
     if custom_css:
         html = _styled(html, custom_css + on_paper(custom_css))
     if auto_refresh:
@@ -421,6 +422,49 @@ WIDE_JS = r"""
     boxes().forEach(function (box) { box.style.zoom = ""; });
   });
 })();
+"""
+
+
+#: Without it a phone lays a page out some 980 px wide and shows it shrunk.
+VIEWPORT = '<meta name="viewport" content="width=device-width, initial-scale=1">'
+
+#: A report on a phone, or in a window as narrow. It stands before the page's
+#: own CSS, like the rest, but a page's theme is a copy from the day it was
+#: picked and most of them know no narrow screen, so `html body` outranks the
+#: margins they give the page.
+PHONE_CSS = """
+@media screen and (max-width: 640px) {
+  html body { padding-left: 14px !important; padding-right: 14px !important; }
+  body { overflow-wrap: break-word; }
+  /* no sidebar's button beside the text: it goes above it */
+  html.fg-has-side:not(.fg-has-top):not(.fg-side-on) body {
+    padding-left: 14px !important; padding-top: 54px !important;
+  }
+  /* a ```columns block: one under another */
+  table[style*="border-style:none"], table[style*="border-style:none"] > tbody,
+  table[style*="border-style:none"] > tbody > tr,
+  table[style*="border-style:none"] > tbody > tr > td {
+    display: block; width: auto !important; box-sizing: border-box;
+  }
+  html body table[style*="border-style:none"] > tbody > tr > td {
+    padding: 0 !important;
+  }
+  html body table[style*="border-style:none"] > tbody > tr > td + td {
+    padding-top: 12px !important; border-left: 0 !important;
+  }
+  p[style*="margin-left:40px; margin-right:40px"] {
+    margin-left: 10px !important; margin-right: 0 !important;
+  }
+  /* wider than the screen: it scrolls by itself, not the page with it */
+  table[cellspacing="2"]:not([style*="border-style:none"]) {
+    display: block; width: fit-content; max-width: 100%; overflow-x: auto;
+  }
+  pre { overflow-x: auto; }
+  .fg-top { gap: 8px; padding: 0 10px; }
+  .fg-top-title { max-width: 46vw; }
+  .fg-top-links.fg-has-menus { overflow-x: auto; overflow-y: hidden; }
+  .fg-drop { position: fixed; top: var(--fg-top-h); left: 8px; right: 8px; }
+}
 """
 
 

@@ -389,6 +389,68 @@ class TestLiveThemes:
             assert var in LIVE_JS
 
 
+def _themed(layout, traces, **variables):
+    """The layout a live chart is drawn with, where the page's theme sets
+    these --fg-chart- variables: the script's own code, run by Qt."""
+    import json
+
+    from PySide6.QtQml import QJSEngine
+
+    from flograph.ui.report.live import LIVE_JS
+    start = LIVE_JS.index("  var GROUNDS = ")
+    code = LIVE_JS[start:LIVE_JS.index("  // ---- full screen", start)]
+    engine = QJSEngine()
+    theme = {f"--fg-chart-{name}": value for name, value in variables.items()}
+    done = engine.evaluate(
+        f"(function () {{ var theme = {json.dumps(theme)};"
+        "function getComputedStyle() { return {getPropertyValue:"
+        " function (name) { return theme[name] || ''; }}; }"
+        f"{code}; return JSON.stringify(themed(null, {json.dumps(layout)},"
+        f" {json.dumps(traces)})); }})()")
+    assert not done.isError(), done.toString()
+    return json.loads(done.toString())
+
+
+class TestChartsWithAGroundOfTheirOwn:
+    """A radar stood on a white disc in a dark theme (#283)."""
+
+    DARK = {"plot": "#111830", "paper": "#111830", "grid": "#1f2a4a",
+            "ink": "#b9c4e2"}
+
+    @pytest.mark.parametrize("trace,key,axes", [
+        ({"type": "scatterpolar"}, "polar", ("radialaxis", "angularaxis")),
+        ({"type": "barpolar", "subplot": "polar2"}, "polar2",
+         ("radialaxis", "angularaxis")),
+        ({"type": "scatterternary"}, "ternary", ("aaxis", "baxis", "caxis")),
+        ({"type": "scatter3d"}, "scene", ("xaxis", "yaxis", "zaxis")),
+        ({"type": "surface", "scene": "scene2"}, "scene2",
+         ("xaxis", "yaxis", "zaxis")),
+    ])
+    def test_it_takes_the_theme_s(self, trace, key, axes):
+        layout = _themed({}, [trace], **self.DARK)
+        assert layout[key]["bgcolor"] == "#111830"
+        for axis in axes:
+            assert layout[key][axis]["gridcolor"] == "#1f2a4a"
+        if key.startswith("scene"):
+            assert layout[key]["xaxis"]["backgroundcolor"] == "#111830"
+
+    def test_a_colour_set_in_the_chart_stays(self):
+        layout = _themed(
+            {"polar": {"bgcolor": "#ffeecc", "radialaxis": {
+                "gridcolor": "red", "range": [0, 5]}}},
+            [{"type": "scatterpolar"}], **self.DARK)
+        assert layout["polar"]["bgcolor"] == "#ffeecc"
+        assert layout["polar"]["radialaxis"] == {
+            "gridcolor": "red", "linecolor": "#1f2a4a", "range": [0, 5]}
+        assert layout["polar"]["angularaxis"]["gridcolor"] == "#1f2a4a"
+
+    def test_no_theme_or_another_kind_of_chart_is_left_alone(self):
+        assert "polar" not in _themed({}, [{"type": "scatterpolar"}])
+        bars = _themed({}, [{"type": "bar"}, {"type": "choropleth"}, {}],
+                       **self.DARK)
+        assert not {"polar", "ternary", "scene", "smith"} & set(bars)
+
+
 def test_make_live_leaves_a_plain_report_alone():
     class Nothing:
         live_charts = {}
