@@ -27,7 +27,7 @@ from PySide6.QtWidgets import (QApplication, QCheckBox, QFileDialog, QFrame,
                                QMessageBox, QPlainTextEdit, QPushButton,
                                QScrollArea, QVBoxLayout, QWidget)
 
-from flograph import allowed, opening, places, what_it_runs
+from flograph import allowed, copied, opening, places, what_it_runs
 from flograph.core.container import (
     ProjectFile, content_of, flow_and_results, flow_to_open, stamp)
 from flograph.core.graph import GraphError
@@ -265,10 +265,12 @@ def _content(file: ProjectFile) -> str:
 
 def may_paste(window: "MainWindow", payload: dict) -> bool:
     """True to go on and paste `payload`. What was copied on this PC needs no
-    question. Anything else can have been put on the clipboard by a web page,
-    and code of a step runs as soon as it is read."""
+    question, and nor does a built-in step as it comes out of the library.
+    Anything else can have been put on the clipboard by a web page, or dragged
+    from one, and code of a step runs as soon as it is read."""
     if (not payload.get("nodes") or not allowed.asks(window.settings)
-            or allowed.is_ours(payload) or payload == _of(window).pasted):
+            or allowed.is_ours(payload) or payload == _of(window).pasted
+            or copied.plain_step(payload, window.registry)):
         return True
     runs = what_it_runs.read_copied(payload, window.registry)
     box = QMessageBox(window)

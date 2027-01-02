@@ -166,6 +166,12 @@
   for (const button of document.querySelectorAll('[data-copy]')) {
     copies(button, button.dataset.copy);
   }
+  // The drawing of a node, dragged onto flograph's canvas, is the same text.
+  document.querySelector('main .node')?.addEventListener('dragstart', event => {
+    const text = document.querySelector('.take [data-copy]').dataset.copy;
+    event.dataTransfer.setData('text/plain', text);
+    event.dataTransfer.effectAllowed = 'copy';
+  });
   for (const block of document.querySelectorAll('main .code')) {
     const button = document.createElement('button');
     button.type = 'button';

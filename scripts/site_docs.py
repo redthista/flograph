@@ -395,12 +395,16 @@ class Docs:
                                         "pos": [0, 0]}]})
         return (
             f'<div class="canvas" style="--high:{max(high, 20 * most + 10)}">'
-            f'<div class="node {kind}" style="--high:{high};--square:{look["square"]};--strip:{look["strip"]};'
+            f'<div class="node {kind}" draggable="true" title="Drag it onto '
+            f'your canvas" style="--high:{high};--square:{look["square"]};'
+            f'--strip:{look["strip"]};'
             f'--ink:{look["ink"]}">{shape}{ports(sides[0], "in", "Goes in")}'
             f'{ports(sides[1], "out", "Comes out")}</div></div>\n'
             '<p class="take"><button type="button" class="button" data-copy="'
             f'{html.escape(copied)}">Copy this node</button> <span>Then click '
-            "your canvas in flograph and press <b>Ctrl+V</b>.</span></p>")
+            "your canvas in flograph and press <b>Ctrl+V</b>.<span "
+            'class="drag"> From flograph 0.1.33, you can also drag the picture '
+            "onto it.</span></span></p>")
 
     @staticmethod
     def settings(spec) -> str:

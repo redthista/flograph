@@ -4,6 +4,7 @@
 
 | Category | Change | Details |
 | --- | --- | --- |
+| Feature | **Drag a node from the website onto your canvas** | On a node's page on flograph.org, drag its picture onto the canvas: onto a wire to put it in between, or onto a node to replace that one, as from the library. **Copy this node** and **Ctrl+V** do the same. One node as it comes out of the library no longer asks whether you know where it is from. Steps with settings or code of their own still do, and can be dragged in from another program as well (#287). |
 | Fix | **The handbook's first page lists every page** | Six were missing from it, among them The Table Spreadsheet, Input Controls and Node Packs. Three links that showed their square brackets are links again. |
 
 ## 0.1.32

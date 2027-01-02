@@ -67,6 +67,7 @@
    every measure is flograph's: a square of 60, ports 20 apart and 8 outside it */
 .docs .canvas { --u: 2px; display: grid; grid-template: none; justify-content: center; max-width: none; margin: 1.3rem 0 0; padding: calc(28 * var(--u)) 1rem calc(28 * var(--u)); min-height: calc((var(--high) + 56) * var(--u)); background: var(--canvas); border-radius: 5px; align-items: start; }
 .docs .node { width: calc(60 * var(--u)); height: calc(var(--high) * var(--u)); border: 2.5px solid var(--edge); border-radius: calc(5 * var(--u)); background: var(--square); }
+.docs .node[draggable] { cursor: grab; } .docs .node[draggable]:active { cursor: grabbing; }
 .docs .node.card { width: calc(150 * var(--u)); background: #fff; }
 .docs .node > svg { position: absolute; inset: 0; margin: auto; width: calc(28 * var(--u)); height: calc(28 * var(--u)); color: var(--ink, #1b1726); }
 .docs .square > svg { color: #1b1726; } .docs .card > svg { top: calc(20 * var(--u)); color: #aaa6bb; }
@@ -84,7 +85,7 @@
 .node li::after { content: ""; position: absolute; top: 50%; width: calc(12 * var(--u)); height: calc(12 * var(--u)); transform: translateY(-50%); border-radius: 50%; border: 2.5px solid var(--type, var(--edge)); background: #fff; }
 .node .in li::after { right: calc(-17 * var(--u)); } .node .out li::after { left: calc(-17 * var(--u)); background: var(--type, var(--edge)); border-color: var(--edge); }
 .node li b { display: block; } .node li span { display: block; font-size: .86em; color: var(--soft); }
-.take { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem 1rem; } .take button { border: 0; cursor: pointer; font-size: 1rem; }
+.take { display: flex; align-items: center; gap: .5rem 1rem; } .take button { flex: none; border: 0; cursor: pointer; font-size: 1rem; }
 .t-dataframe { --type: #0b6476; } .t-series { --type: #1f6f86; } .t-number { --type: #0f6b30; } .t-string { --type: #924100; } .t-bool { --type: #a8320a; } .t-figure { --type: #8a1fb0; }
 
 /* The library: every node in a list */
@@ -104,6 +105,7 @@
 
 @media (max-width: 1240px) { .reading { grid-template-columns: 14rem minmax(0, 1fr); } .docs .bar { grid-template-columns: 14rem minmax(8rem, 26rem) minmax(max-content, 1fr); } .toc { display: none; } }
 @media (max-width: 860px) {
+  .take { flex-wrap: wrap; }
   /* two rows, and the one with the search stays while you read */
   .docs .bar { top: -2.9rem; grid-template: 3.2rem 3rem / max-content minmax(0, 1fr); gap: 0 1rem; align-items: center; } .docs .bar nav { gap: 0 clamp(.5rem, 2.6vw, 1.05rem); font-size: .95rem; } .docs .bar .box { grid-row: 2; grid-column: 1 / -1; align-self: start; }
   .docs main :is(h2, h3, h4) { scroll-margin-top: 3.9rem; }
@@ -121,5 +123,6 @@
   .docs .canvas { --u: 1.5px; padding-left: 0; padding-right: 0; } .docs main .node li { font-size: .86rem; } .docs .node:not(.square) { width: calc(80 * var(--u)); } .node .strip { font-size: .74rem; } .strip::before { content: none; } .docs main .node li span { font-size: .8em; }
   .docs main .code pre { padding-right: 1.2rem; } .docs .code button { position: static; margin: 0 1.2rem 1rem; justify-self: start; }
 }
+@media (hover: none) { .take .drag { display: none; } }
 @media (max-width: 350px) { .docs .bar .name { font-size: 0; gap: 0; } }
 @media print { .bar, .side, .toc, .ways, footer { display: none !important; } .reading { display: block; } }

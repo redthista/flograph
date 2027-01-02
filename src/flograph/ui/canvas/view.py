@@ -13,6 +13,8 @@ from PySide6.QtGui import (QColor, QFocusEvent, QFont, QFontMetricsF,
 from PySide6.QtWidgets import (QApplication, QGraphicsView, QRubberBand,
                                QToolTip)
 
+from flograph import copied
+
 from .. import theme
 from .base_view import (ZoomPanGraphicsView, edge_scroll_delta,
                         EDGE_SCROLL_TICK_MS)
@@ -100,6 +102,7 @@ class NodeGraphView(ZoomPanGraphicsView):
     node_dropped = Signal(str, QPointF)            # type_id, scene pos
     frame_dropped = Signal(str, QPointF)           # component id, scene pos
     files_dropped = Signal(list, QPointF)          # local file paths, scene pos
+    steps_dropped = Signal(object, QPointF)        # copied steps, scene pos
     node_context_requested = Signal(str, QPoint)   # node_id, global pos
     frame_context_requested = Signal(str, QPoint)  # frame_id, global pos
     shape_context_requested = Signal(str, QPoint)  # shape_id, global pos
@@ -122,6 +125,8 @@ class NodeGraphView(ZoomPanGraphicsView):
         # focus on every tap. The main window is the sole writer.
         self.reveal_ports_key = DEFAULT_REVEAL_PORTS_KEY
         self._reveal_held = False
+        # what is being dragged over it, as _dragged_steps told
+        self._drag: Optional[tuple] = None
 
         from .minimap import Minimap
         self.minimap = Minimap(self)
@@ -894,10 +899,26 @@ class NodeGraphView(ZoomPanGraphicsView):
         local_paths = [u.toLocalFile() for u in mime.urls() if u.isLocalFile()]
         return [p for p in local_paths if resolve_dropped_path(p)]
 
+    def _dragged_steps(self, mime) -> tuple[Optional[str], Optional[dict]]:
+        """(type id, None) of a single node out of the library or from its
+        page on flograph.org, (None, the steps) of any other steps that are
+        dragged here as text, and (None, None) of anything else."""
+        from .palette import NODE_TYPE_MIME
+        if mime.hasFormat(NODE_TYPE_MIME):
+            return bytes(mime.data(NODE_TYPE_MIME)).decode(), None
+        steps = copied.read(mime.text()) if mime.hasText() else None
+        registry = self.scene().registry
+        if steps is None or registry is None:
+            return None, None
+        kind = copied.plain_step(steps, registry)
+        return (kind, None) if kind else (None, steps)
+
     def dragEnterEvent(self, event) -> None:
-        from .palette import FRAME_ID_MIME, NODE_TYPE_MIME
+        from .palette import FRAME_ID_MIME
         from .shape_rail import SHAPE_KIND_MIME
-        if event.mimeData().hasFormat(NODE_TYPE_MIME) \
+        # read once: a flow is a long text, and the mouse moves often
+        self._drag = self._dragged_steps(event.mimeData())
+        if any(self._drag) \
                 or event.mimeData().hasFormat(FRAME_ID_MIME) \
                 or event.mimeData().hasFormat(SHAPE_KIND_MIME):
             event.acceptProposedAction()
@@ -910,20 +931,21 @@ class NodeGraphView(ZoomPanGraphicsView):
             super().dragEnterEvent(event)
 
     def dragLeaveEvent(self, event) -> None:
+        self._drag = None
         self.scene().clear_drop_hint()
         super().dragLeaveEvent(event)
 
     def dragMoveEvent(self, event) -> None:
-        from .palette import FRAME_ID_MIME, NODE_TYPE_MIME
+        from .palette import FRAME_ID_MIME
         from .shape_rail import SHAPE_KIND_MIME
-        if event.mimeData().hasFormat(NODE_TYPE_MIME):
+        type_id, steps = self._drag or self._dragged_steps(event.mimeData())
+        if type_id:
             # light up what this drop would do, so letting go is never a
             # guess: a green wire means splice, a ringed node means replace
-            type_id = bytes(event.mimeData().data(NODE_TYPE_MIME)).decode()
             self.scene().set_drop_hint(self.scene().drop_target_at(
                 type_id, self.mapToScene(event.position().toPoint())))
             event.acceptProposedAction()
-        elif event.mimeData().hasFormat(FRAME_ID_MIME):
+        elif steps or event.mimeData().hasFormat(FRAME_ID_MIME):
             event.acceptProposedAction()
         elif event.mimeData().hasFormat(SHAPE_KIND_MIME):
             event.acceptProposedAction()
@@ -936,8 +958,13 @@ class NodeGraphView(ZoomPanGraphicsView):
             super().dragMoveEvent(event)
 
     def dropEvent(self, event) -> None:
-        from .palette import FRAME_ID_MIME, NODE_TYPE_MIME
+        from .palette import FRAME_ID_MIME
         from .shape_rail import SHAPE_KIND_MIME
+        type_id, steps = self._drag or self._dragged_steps(event.mimeData())
+        self._drag = None
+        if (type_id or steps) and event.source() is None:
+            # out of another program, and Ctrl+Z should be this one's now
+            self.window().activateWindow()
         if event.mimeData().hasFormat(SHAPE_KIND_MIME):
             kind = bytes(event.mimeData().data(SHAPE_KIND_MIME)).decode()
             a = self.mapToScene(event.position().toPoint())
@@ -948,8 +975,7 @@ class NodeGraphView(ZoomPanGraphicsView):
             self._arm_shape_draw(None)
             event.acceptProposedAction()
             return
-        if event.mimeData().hasFormat(NODE_TYPE_MIME):
-            type_id = bytes(event.mimeData().data(NODE_TYPE_MIME)).decode()
+        if type_id:
             scene_pos = self.mapToScene(event.position().toPoint())
             scene: NodeGraphScene = self.scene()
             scene.clear_drop_hint()
@@ -967,6 +993,10 @@ class NodeGraphView(ZoomPanGraphicsView):
                     handled = scene.replace_node_with(type_id, obj.node.id)
             if not handled:
                 self.node_dropped.emit(type_id, scene_pos)
+            event.acceptProposedAction()
+        elif steps:
+            self.steps_dropped.emit(
+                steps, self.mapToScene(event.position().toPoint()))
             event.acceptProposedAction()
         elif event.mimeData().hasFormat(FRAME_ID_MIME):
             frame_id = bytes(event.mimeData().data(FRAME_ID_MIME)).decode()

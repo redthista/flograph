@@ -26,7 +26,7 @@ from PySide6.QtWidgets import (
     QToolBar, QToolButton, QVBoxLayout, QWidget,
 )
 
-from flograph import allowed, opening, places, sources
+from flograph import allowed, copied, opening, places, sources
 from flograph.core.app_facts import clock
 from flograph.core import perf
 from flograph.core import (
@@ -134,7 +134,7 @@ from .what_changed import CHECKING, WhatChanged
 
 MAX_RECENT = 8
 PASTE_OFFSET = 30.0
-_CLIPBOARD_KEY = "flograph_clipboard"
+_CLIPBOARD_KEY = copied.KEY
 
 
 class MainWindow(QMainWindow):
@@ -2393,6 +2393,10 @@ class MainWindow(QMainWindow):
         self.view.node_dropped.connect(self._add_node_at)
         self.view.frame_dropped.connect(self._insert_component_at)
         self.view.files_dropped.connect(self._add_reader_nodes_for_files)
+        # queued: until the drop is over, the program it came from stands
+        # still, and there may be a question to answer first
+        self.view.steps_dropped.connect(self._add_dropped_steps,
+                                        Qt.QueuedConnection)
         self.view.node_context_requested.connect(self._show_node_menu)
         self.view.frame_context_requested.connect(self._show_frame_menu)
         # a frame's tab (G12): a jump past the frame goes back to the whole
@@ -7322,13 +7326,7 @@ class MainWindow(QMainWindow):
             nodes, [], [f for f in frames if f not in folded], shapes)
 
     def _clipboard_payload(self) -> Optional[dict]:
-        try:
-            payload = json.loads(QApplication.clipboard().text())
-        except (json.JSONDecodeError, ValueError):
-            return None
-        if not isinstance(payload, dict) or _CLIPBOARD_KEY not in payload:
-            return None
-        return payload
+        return copied.read(QApplication.clipboard().text())
 
     def _clipboard_has_image(self) -> bool:
         # mimeData() is documented as possibly null and on some platforms
@@ -7459,6 +7457,14 @@ class MainWindow(QMainWindow):
                 "To paste cells, add a Table and paste into it.", 6000)
             return
         self._paste_clipboard_image(scene_pos)
+
+    def _add_dropped_steps(self, payload: dict, scene_pos: QPointF) -> None:
+        """Copied steps that were dragged here as text, where they were let
+        go. They are asked about like those that are pasted."""
+        if ask_first.may_paste(self, payload):
+            left, top = self._payload_corner(payload) or (0.0, 0.0)
+            self._insert_payload(
+                payload, (scene_pos.x() - left, scene_pos.y() - top), "drop")
 
     def _duplicate(self) -> None:
         payload = self._selection_payload()

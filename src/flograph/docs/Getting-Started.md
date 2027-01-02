@@ -112,9 +112,11 @@ harm, so press **Open It** only if you know who made the flow.
 - **Settings ▸ General ▸ Opening flows** has the folders that need no question.
   Add one only if you trust everybody who can put a flow there. You can switch
   the question off there as well.
-- Steps you paste are asked about too, unless they were copied in flograph on
-  this PC. A colleague's steps from an email or a web page are code like a flow
-  is, and can run as soon as they are pasted.
+- Steps you paste or drag in from another program are asked about too, unless
+  they were copied in flograph on this PC. A colleague's steps from an email or a
+  web page are code like a flow is, and can run as soon as they are pasted. A
+  single node from the docs on flograph.org is one you have already, without any
+  settings, so it needs no question.
 - A flow on a slow network drive doesn't hold you up: a line says *Opening
   Sales.flograph…* until the drive has answered.
 
