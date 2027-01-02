@@ -32,7 +32,8 @@ def parse(text: str) -> dict[str, str]:
 
     Accepts what these files actually contain: `KEY=value`, `#` comments,
     blank lines, a leading `export `, and values wrapped in single or double
-    quotes. A line that isn't a valid assignment is skipped rather than
+    quotes, with a double quote in those written as `\\"`.
+    A line that isn't a valid assignment is skipped rather than
     raised on — a secrets file half-edited by hand must still yield the keys
     that are fine.
     """
@@ -49,7 +50,9 @@ def parse(text: str) -> dict[str, str]:
             continue
         value = value.strip()
         if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
-            value = value[1:-1]
+            quote, value = value[0], value[1:-1]
+            if quote == '"':
+                value = value.replace('\\"', '"')     # as `dump` writes it
         values[key] = value
     return values
 
@@ -134,6 +137,40 @@ def save(path: Path | str, values: dict[str, str]) -> None:
         os.chmod(path, 0o600)       # an existing file keeps its old mode
     except OSError:
         pass
+
+
+def add(path: Path | str, name: str, value: str) -> None:
+    """Put one more value in the file, and leave the rest of it as it is: the
+    file may be somebody's own, with comments in it.
+
+    Raises `ValueError` for a value that the file can't hold, and for a file
+    that isn't text. Whoever calls this is about to take the value away from
+    where it was, so it is read again before this returns.
+    """
+    if not is_valid_key(name) or parse(dump({name: value})) != {name: value}:
+        raise ValueError("The Secrets file can't hold it: it takes one line "
+                         "for each value.")
+    path = Path(path).expanduser()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        before = path.read_bytes()
+        held = before.decode("utf-8")
+    except FileNotFoundError:
+        before, held = b"", ""
+    except UnicodeDecodeError:
+        raise ValueError(f"{path} isn't a text file that flograph can add "
+                         "to.") from None
+    end = "\r\n" if "\r\n" in held else "\n"
+    line = dump({name: value}).replace("\n", end)
+    if held and not held.endswith(("\n", "\r")):
+        line = end + line
+    # owner-readable only from the start, as in `save`
+    handle = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND
+                     | getattr(os, "O_BINARY", 0), 0o600)
+    with os.fdopen(handle, "ab") as fh:
+        fh.write(line.encode("utf-8"))
+    if load(path).get(name) != value:
+        raise OSError(f"{path} doesn't hold what was written to it.")
 
 
 def bind(graph, path: Path | str) -> None:

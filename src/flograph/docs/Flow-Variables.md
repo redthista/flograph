@@ -93,6 +93,17 @@ ${env:API_TOKEN}
 The `.env` file lives in your flograph user directory by default. It is per
 machine and never travels with the project.
 
+**Typed one straight into a step?** A line below the setting says that it is
+saved with the flow, where whoever you send the flow to can read it. Dots in
+the box don't change that. Press **Keep it in Secrets** there: flograph adds
+the password to the `.env` file, under a name such as `DB_PASSWORD`, and writes
+`${env:DB_PASSWORD}` in its place. Of a database address only the password
+moves. Then save the flow. **Ctrl+Z** puts back what you typed, and the `.env`
+file keeps its copy.
+
+If you have sent the flow to somebody before, change the password as well:
+their copy still has it.
+
 **Name a secret for what it is**: `DB_PASSWORD`, `CLIENT_SECRET`, `API_KEY`.
 flograph goes by the name to tell a secret from an ordinary setting such as
 `REGION`. Where the name leaves it open, as with `MAPS_KEY` or `PROJECT_KEY`,
@@ -109,8 +120,7 @@ your code has changed, for instance by encoding it.
 
 An **LLM Config** node with its key box left blank reads the key from your
 machine's environment, and the project keeps the variable's name, not the
-key. A key or password typed straight into a setting is saved in the
-project like any other setting.
+key.
 
 ## Overriding without opening the app
 

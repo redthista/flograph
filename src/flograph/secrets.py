@@ -2650,6 +2650,97 @@ def typed(graph, given: Mapping[str, str] = {}) -> frozenset[str]:
     return _worth_seeking(out)
 
 
+def typed_into(node, spec, value: Any) -> list[tuple[int, int]]:
+    """Where in one setting of a step a password or key stands that was typed
+    there: `(start, end)` of each. It is saved in the flow like the rest of
+    the setting. Only what is surely one, as somebody is told of it."""
+    if spec.type not in _TEXT_TYPES or not isinstance(value, str) \
+            or value == spec.default or not value.strip():
+        return []
+    if _is_password(spec) or _shows_dots(node, spec):
+        since = len(value) - len(value.lstrip())
+        return [(f.start, f.end) for f in _pieces(value, since, len(value))]
+    out: list[tuple[int, int]] = []
+    for f in sorted(_find(value, strict=about_headers(spec.name))):
+        if not (f.seek or f.place):
+            continue
+        if out and f.start < out[-1][1]:
+            out[-1] = out[-1][0], max(out[-1][1], f.end)
+        else:
+            out.append((f.start, f.end))
+    return out
+
+
+#: What stands before a value and says what it is: `X-API-Key: `, `?token=`
+_NAMED_BY = re.compile(r"([A-Za-z][\w.\-]{0,40})[\"']?\s{0,3}[:=]\s{0,3}[\"']?"
+                       r"(?:[A-Za-z]{2,12}\s{1,3})?\Z")
+
+
+def name_for(node, spec, value: str, start: int) -> str:
+    """What to call, in the secrets file, the password or key that stands at
+    `start` in a setting: the name the setting itself suggests, or one that
+    says what it is."""
+    from .core.varlinks import PATTERN
+
+    if _is_password(spec):
+        if spec.name == "api_key" and "provider" in node.params:
+            return provider_key(str(node.params["provider"]))
+        suggested = [name for env, name in PATTERN.findall(
+            spec.placeholder or "") if env and name != "NAME"]
+        name = suggested[0] if suggested else spec.name
+    elif _shows_dots(node, spec):
+        name = "PASSWORD"
+    else:
+        scheme = re.search(r"([A-Za-z][\w+.\-]{0,30})://[^/\s]*\Z",
+                           value[:start])
+        said = _NAMED_BY.search(value[:start])
+        if scheme is not None:
+            name = ("WEB_PASSWORD" if scheme[1].lower() in _WEB
+                    else "DB_PASSWORD")
+        elif said is None or said[1].lower() in _AUTH_NAMES:
+            name = "API_TOKEN"
+        else:
+            name = said[1]
+    name = re.sub(r"\W+", "_", name).strip("_").upper()
+    # One that doesn't say so would be taken for an ordinary setting, and the
+    # results it is in would be saved with the flow
+    if _env_name_says(name) < _LIKELY:
+        name = f"{name}_PASSWORD" if name else "PASSWORD"
+    return name
+
+
+def to_the_file(graph, node, spec, path) -> str:
+    """Put each password or key typed into a setting in the secrets file at
+    `path`, and give the setting's text with a reference in its place. The
+    flow is left as it is. `OSError` or `ValueError` if the file can't take
+    one of them."""
+    from .core import dotenv
+    from .core.varlinks import env_references
+
+    text = str(node.params.get(spec.name) or "")
+    held = dotenv.load(path)
+    # A name some step asks for, and that isn't there yet, is for another
+    # password: that step would take this one from now on.
+    awaited = {name for other in graph.nodes.values()
+               for name in env_references(other)} - set(held)
+    out, since = "", 0
+    for start, end in typed_into(node, spec, text):
+        value = text[start:end]
+        first = name_for(node, spec, text, start)
+        name, number = first, 1
+        # the same one again shares its name; another gets one of its own
+        while (held.get(name, value) != value or name in awaited
+               or os.environ.get(name, value) != value):
+            number += 1
+            name = f"{first}_{number}"
+        if name not in held:
+            dotenv.add(path, name, value)
+            held[name] = value
+        out += f"{text[since:start]}${{env:{name}}}"
+        since = end
+    return out + text[since:]
+
+
 def _worth_seeking(found: Iterable[str]) -> frozenset[str]:
     return frozenset(v for v in found if len(v) >= SHORTEST
                      and not _everyday(v))

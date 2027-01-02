@@ -30,13 +30,14 @@ from PySide6.QtWidgets import (
     QVBoxLayout, QWidget,
 )
 
-from flograph import places, sources
+from flograph import places, secrets, sources
 from flograph.core import Graph, ParamSpec, dates, headings, varlinks
 from flograph.core.params import controllers
 
-from . import var_completion
+from . import typed_secrets, var_completion
 from .colour_row import ColourRow
 from .flow_panel import FlowPanel
+from .typed_secrets import TypedSecrets
 from .where_found import WhereFound
 from ..canvas.node_item import card_kind
 from ..controls import UNCAPPED_TEXT, follow_order
@@ -482,6 +483,8 @@ class ParamsPanel(QWidget):
         self._rows: dict[str, QTreeWidgetItem] = {}
         self._sections: dict[str, QTreeWidgetItem] = {}
         self._where = WhereFound(self, self._use_another, self._make_room)
+        self._typed_secrets = TypedSecrets(self, self._keep_in_secrets,
+                                           self._make_room)
         self.tree.header().sectionResized.connect(self._make_room_again)
         # Set while the panel itself expands or folds a section (restoring
         # the remembered state, or opening one to show a search match), so
@@ -543,6 +546,7 @@ class ParamsPanel(QWidget):
     def _clear(self) -> None:
         self._sticky.hide()
         self._where.clear()
+        self._typed_secrets.clear()
         self.tree.clear()
         self._setters = {}
         self._rows = {}
@@ -634,6 +638,8 @@ class ParamsPanel(QWidget):
             if (spec.type in ("file_open", "folder_open", "file_save")
                     or sources.named_in_text(node.type_id) == spec.name):
                 widget = self._where.below(widget, spec.name)
+            if self._typed_secrets.wanted(node, spec, value):
+                widget = self._typed_secrets.below(widget, spec.name)
             self._setters[spec.name] = setter
             parent = None
             if spec.section:
@@ -660,6 +666,7 @@ class ParamsPanel(QWidget):
         self.collapse_all.setVisible(bool(self._sections))
         self._apply_filter()
         self.look_for_files()
+        self._typed_secrets.look(node)
 
     # ------------------------------------------------------------ sections
 
@@ -1101,7 +1108,8 @@ class ParamsPanel(QWidget):
                 return
 
     def _make_room_again(self, column: int, _old: int, width: int) -> None:
-        for line in self._where.lines.values():
+        for line in (*self._where.lines.values(), *(
+                line.words for line in self._typed_secrets.lines.values())):
             if column == 1 and not line.isHidden():
                 self._make_room(line, width)
 
@@ -1118,6 +1126,14 @@ class ParamsPanel(QWidget):
         node = self._graph.node(self._node_id)
         self._commit(setting, places.with_another(
             node, setting, path, another, self._graph.place), merge=False)
+
+    def _keep_in_secrets(self, setting: str) -> None:
+        """The button under a password that was typed into a setting."""
+        self.flush_pending()
+        text = typed_secrets.keep(
+            self._graph, self._graph.node(self._node_id), setting, self)
+        if text is not None:
+            self._commit(setting, text, merge=False)
 
     # -------------------------------------------------------------- widgets
 
@@ -1284,6 +1300,9 @@ class ParamsPanel(QWidget):
             # leaving the field (focus-out or Enter) is a settled
             # value — don't make it wait out the timer
             edit.editingFinished.connect(self.flush_pending)
+            # a reference is where the password is, and not what it is
+            edit.textChanged.connect(
+                lambda _text: self._show_dots(edit, reveal))
             reveal = QToolButton()
             reveal.setObjectName(f"param_{name}_reveal")
             reveal.setText("Show")
@@ -1292,6 +1311,7 @@ class ParamsPanel(QWidget):
                                     self._toggle_password_reveal(edit, reveal, checked))
             row.addWidget(edit, 1)
             row.addWidget(reveal)
+            self._show_dots(edit, reveal)
             return host, self._line_setter(edit)
 
         if spec.type == "color":
@@ -2194,8 +2214,15 @@ class ParamsPanel(QWidget):
     @staticmethod
     def _toggle_password_reveal(edit: QLineEdit, reveal: QToolButton,
                                 checked: bool) -> None:
-        edit.setEchoMode(QLineEdit.Normal if checked else QLineEdit.Password)
         reveal.setText("Hide" if checked else "Show")
+        ParamsPanel._show_dots(edit, reveal)
+
+    @staticmethod
+    def _show_dots(edit: QLineEdit, reveal: QToolButton) -> None:
+        refers = secrets.only_refers(edit.text())
+        reveal.setEnabled(not refers)
+        edit.setEchoMode(QLineEdit.Normal if reveal.isChecked() or refers
+                         else QLineEdit.Password)
 
     def _line_setter(self, edit: QLineEdit) -> Callable[[Any], None]:
         def set_line(v):
@@ -2309,6 +2336,13 @@ class ParamsPanel(QWidget):
                     node.spec.param("known_by")))
         if name in self._where.lines:
             self.look_for_files()
+        if name in self._typed_secrets.lines:
+            self._typed_secrets.look(node)
+        elif name in self._rows and spec is not None \
+                and self._typed_secrets.wanted(node, spec, value):
+            # now there is something to say below it: as above
+            QTimer.singleShot(0, self._rebuild_if_live)
+            return
         item = self._rows.get(name)
         spec = node.spec.param(name) if item is not None else None
         if spec is not None:
@@ -2355,6 +2389,11 @@ class ParamsPanel(QWidget):
         # another setting makes all of them anew if other rows come of it
         node = self._graph.node(self._node_id)
         before = {**node.params, command._name: old}
+        spec = node.spec.param(command._name)
+        if (spec is not None and command._name in self._rows
+                and command._name not in self._typed_secrets.lines
+                and self._typed_secrets.wanted(node, spec, old)):
+            return True
         return (varlinks.binding_of(old) != varlinks.binding_of(new)
                 or any(spec.visible_for(before) != spec.visible_for(node.params)
                        for spec in node.spec.params))
