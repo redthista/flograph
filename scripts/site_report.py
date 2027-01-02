@@ -1,10 +1,12 @@
-"""The busy sample report on flograph.org: the coffee shops of the readme's
-pictures again, with every day, product, cost and comment behind them.
+"""The two sample reports on flograph.org: the one of the readme's pictures, and
+a busy one of the same coffee shops, with every day, product, cost and comment
+behind them.
 
-    python scripts/site_report.py            # renews site/sample-detail.html
+    python scripts/site_report.py            # renews both in site/
 
-The flow is made here out of flograph's own steps, and flograph saves the page.
-Its figures are made up, and add up to the same year as readme_shots.orders().
+The busy one's flow is made here out of flograph's own steps, and flograph
+saves the pages. Its figures are made up, and add up to the same year as
+readme_shots.orders().
 Nothing real is touched: it all happens in a throwaway folder.
 """
 from __future__ import annotations
@@ -18,9 +20,10 @@ import sys
 import tempfile
 from pathlib import Path
 
+import readme_shots
 from readme_shots import ROOT, SHOPS, TARGETS, orders
 
-OUT = ROOT / "site" / "sample-detail.html"
+SITE = ROOT / "site"
 THEME = "Midnight"
 COLOURS = {"Harbour": "#4cc3ff", "Old Town": "#ff7d9c", "Station": "#ffc25c",
            "University": "#58dba0"}
@@ -686,7 +689,7 @@ def build(registry, folder: Path):
     items = group("By product", sales, "group, item",
                   "revenue = sum of revenue", "orders = sum of orders")
     chart("The menu", items, "treemap", path="group, item", values="revenue",
-          color="group", branchvalues="total", margin="10,10,10,10")
+          color="group", margin="10,10,10,10")
     chart("Thirteen products", add(
         "transform.sort", "Most first", 3, items, by="revenue",
         descending=True), "bar",
@@ -731,8 +734,7 @@ def build(registry, folder: Path):
     chart("Costs by month", kinds, "area", x="month", y="amount",
           color="cost", color_map_json=json.dumps(SPENT), y_format=",.0f")
     chart("Costs by shop", costs, "sunburst", path="shop, cost",
-          values="amount", color="shop", branchvalues="total",
-          margin="10,10,10,10")
+          values="amount", color="shop", margin="10,10,10,10")
     chart("Taken, spent and left", add(
         "transform.unpivot", "In rows", 3, whole, id_columns="shop",
         value_columns="Revenue, Costs, Profit", var_name="what",
@@ -797,28 +799,41 @@ def build(registry, folder: Path):
     return graph
 
 
+def simple(registry, folder: Path):
+    graph, *_ = readme_shots.build(registry, folder)
+    graph.pages["report"].title = "Coffee shops in 2026"
+    save = graph.add_node(registry.instantiate("flograph.io.save_report"))
+    for name, value in (("page", "report"), ("format", "HTML"),
+                        ("path", str(folder / "out.html"))):
+        graph.set_param(save.id, name, value)
+    return graph
+
+
 def main() -> int:
     os.environ.update(FLOGRAPH_SCHEDULER="off", FLOGRAPH_ASK="off",
                       FLOGRAPH_KEYS="file")
     sys.path.insert(0, str(ROOT / "src"))
     with tempfile.TemporaryDirectory(prefix="flograph-site-",
                                      ignore_cleanup_errors=True) as tmp:
-        folder = Path(tmp)
-        os.environ["FLOGRAPH_USER_DIR"] = str(folder / "user")
+        os.environ["FLOGRAPH_USER_DIR"] = str(Path(tmp) / "user")
         from flograph.core import NodeRegistry, serialization
         from flograph.engine import headless
 
         registry = NodeRegistry()
         registry.load_builtins()
-        flow = Path(sys.argv[1]) if sys.argv[1:] else folder / "detail.flograph"
-        serialization.save(build(registry, folder), flow)
-        code = headless.main([str(flow)])
-        made = folder / "out.html"
-        if made.is_file():
-            OUT.write_bytes(made.read_bytes())
-            print("saved", OUT, f"{OUT.stat().st_size / 1e6:.1f} MB")
+        failed = 0
+        for name, make in (("sample-report", simple), ("sample-detail", build)):
+            folder = Path(tmp) / name
+            folder.mkdir()
+            flow = folder / f"{name}.flograph"
+            serialization.save(make(registry, folder), flow)
+            failed |= headless.main([str(flow)]) or 0
+            made, out = folder / "out.html", SITE / f"{name}.html"
+            if made.is_file():
+                out.write_bytes(made.read_bytes())
+                print("saved", out, f"{out.stat().st_size / 1e6:.1f} MB")
         sys.stdout.flush()
-        os._exit(code or 0)     # a web page still open may hold Python up
+        os._exit(failed)        # a web page still open may hold Python up
 
 
 if __name__ == "__main__":

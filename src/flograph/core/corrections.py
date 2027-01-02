@@ -826,6 +826,14 @@ CORRECTIONS: tuple[Correction, ...] = (
                "With a table wired in, customers called 1,000 and 1000, or a "
                "name with \"or\" in it, could get another one's lines, and "
                "a file made for everybody stood in each row's report column."),
+    Correction("flograph.viz.show_plotly", "2.9", "0.1.33",
+               "In a treemap, sunburst or icicle the parts filled only half"
+               " of their group, and with three levels or more the groups "
+               "were not the right size beside each other."),
+    Correction("flograph.viz.chart_per_value_plotly", "2.6", "0.1.33",
+               "In a treemap, sunburst or icicle the parts filled only half"
+               " of their group, and with three levels or more the groups "
+               "were not the right size beside each other."),
 )
 
 

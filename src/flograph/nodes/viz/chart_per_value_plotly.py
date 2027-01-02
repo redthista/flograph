@@ -120,7 +120,7 @@ from typing import Any, Iterable, Optional
 NODE = {
     "label": "Chart per Value (Plotly)",
     "category": "Viz",
-    "version": "2.5",
+    "version": "2.6",
     "card": "webview",
     "inputs": [("table", "dataframe"),
                ("compare", "dataframe", {"optional": True}),
@@ -671,9 +671,6 @@ _ROWS: list[dict[str, Any]] = [
      "default": False, "arg": "line_close", "advanced": True},
     {"name": "hole", "type": "float", "label": "Hole", "default": 0.0,
      "min": 0.0, "max": 0.95, "arg": "hole"},
-    {"name": "branchvalues", "type": "choice", "label": "Branch values",
-     "options": ["remainder", "total"], "default": "remainder",
-     "arg": "branchvalues", "advanced": True},
     {"name": "maxdepth", "type": "int", "label": "Levels shown",
      "default": 0, "min": 0, "max": 12, "arg": "maxdepth",
      "advanced": True},
@@ -1832,7 +1829,7 @@ _SECTION_GROUPS: list[tuple[str, bool, tuple[str, ...]]] = [
         "violinmode", "stripmode", "histfunc", "histnorm", "nbins", "nbinsx",
         "nbinsy", "cumulative", "points", "notched", "box", "ecdfnorm",
         "ecdfmode", "lines", "markers", "line_shape", "line_close", "hole",
-        "branchvalues", "maxdepth", "dimensions_max_cardinality", "base",
+        "maxdepth", "dimensions_max_cardinality", "base",
         "polar_direction", "start_angle", "render_mode")),
     ("Charts per value", False, (
         "shared_scale", "max_charts", "columns", "rows", "direction")),

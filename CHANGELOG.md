@@ -7,6 +7,7 @@
 | Feature | **Drag a node from the website onto your canvas** | On a node's page on flograph.org, drag its picture onto the canvas: onto a wire to put it in between, or onto a node to replace that one, as from the library. **Copy this node** and **Ctrl+V** do the same. One node as it comes out of the library no longer asks whether you know where it is from. Steps with settings or code of their own still do, and can be dragged in from another program as well (#287). |
 | Fix | **The handbook's first page lists every page** | Six were missing from it, among them The Table Spreadsheet, Input Controls and Node Packs. Three links that showed their square brackets are links again. |
 | Fix | **Deleting a component asks with its name** | The question showed the id that flograph gave it, so with several components you couldn't be sure which one was meant (#272, by nyalapogulavaibhav3005-prog). |
+| Fix | **Treemap, sunburst and icicle fill their groups** | In **Show Plotly** and **Chart per Value (Plotly)** the parts filled only half of their group, and with three levels or more the groups weren't the right size beside each other. *Branch values* is gone from the settings, because only one answer was right. Charts made with these two steps are drawn again once (#284). |
 
 ## 0.1.32
 

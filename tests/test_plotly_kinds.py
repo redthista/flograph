@@ -108,6 +108,30 @@ class TestShowPlotly:
                           table=table)
         assert out["figure"].data
 
+    @pytest.mark.parametrize("type_id", [SHOW, PER_VALUE])
+    @pytest.mark.parametrize("kind", ["treemap", "sunburst", "icicle"])
+    @pytest.mark.parametrize("saved", [
+        {}, {"branchvalues": "remainder"}, {"branchvalues": "total"}])
+    def test_a_group_is_as_big_as_its_parts(self, registry, table, type_id,
+                                            kind, saved):
+        """Plotly works a path out to whole totals. Told that they were what
+        is left beside the parts, it drew every group twice as big as them
+        (#284). Each flow saved before 0.1.33 says so, touched or not."""
+        params = {"kind": kind, "path": "region,city", "values": "units"}
+        if type_id == PER_VALUE:
+            params["split_by"] = "region"
+        out, ctx = run_node(registry, type_id, {**params, **saved},
+                            table=table)
+        figure = out["figures"][0] if type_id == PER_VALUE else out["figure"]
+        trace = figure.data[0]
+        assert trace.branchvalues == "total"
+        sizes = dict(zip(trace.ids, trace.values))
+        for group in (i for i, over in zip(trace.ids, trace.parents) if not over):
+            assert sizes[group] == sum(
+                sizes[i] for i, over in zip(trace.ids, trace.parents)
+                if over == group)
+        assert not any("no use for" in line for line in ctx.logs)
+
     def test_facets_and_encodings_reach_the_figure(self, registry, table):
         out, _ = run_node(registry, SHOW,
                           {"kind": "scatter", "x": "units", "y": "revenue",
