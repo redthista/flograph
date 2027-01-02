@@ -1653,3 +1653,39 @@ class TestWhatAnUpdateLeavesAlone:
                                 desk.window.registry).frames[copy.id]
         assert (again.source_id, again.source_mark) == (
             now.source_id, now.source_mark) != ("", "")
+
+    def test_deleting_a_component_names_it_not_its_id(self, desk, monkeypatch):
+        component_id = uf.write_user_frame(
+            desk.library, None, "My First Component", payload())
+        asked = []
+        deleted = []
+        real_delete = uf.delete_user_frame
+
+        def fake_question(_parent, title, text, *a, **k):
+            asked.append((title, text))
+            return QMessageBox.Yes
+
+        def spy_delete(frames_dir, frame_id):
+            deleted.append(frame_id)
+            return real_delete(frames_dir, frame_id)
+
+        monkeypatch.setattr(QMessageBox, "question", staticmethod(fake_question))
+        monkeypatch.setattr(uf, "delete_user_frame", spy_delete)
+        desk.window._delete_user_frame(component_id)
+        assert len(asked) == 1
+        assert "My First Component" in asked[0][1]
+        assert component_id not in asked[0][1]
+        assert deleted == [component_id]
+        assert not uf.path_for(desk.library, component_id).exists()
+
+        # Fallback to component_id when metadata cannot be read
+        broken_id = "frame.broken_component"
+        uf.path_for(desk.library, broken_id).write_text("not json",
+                                                         encoding="utf-8")
+        asked.clear()
+        deleted.clear()
+        desk.window._delete_user_frame(broken_id)
+        assert len(asked) == 1
+        assert broken_id in asked[0][1]
+        assert deleted == [broken_id]
+        assert not uf.path_for(desk.library, broken_id).exists()

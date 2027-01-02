@@ -6101,14 +6101,21 @@ class MainWindow(QMainWindow):
     def _delete_user_frame(self, component_id: str) -> None:
         from flograph.core import user_frames
         from flograph.paths import user_frames_dir
+        frames_dir = user_frames_dir()
+        name = component_id
+        try:
+            data = user_frames.read(user_frames.path_for(frames_dir, component_id))
+            name = data.get("name") or user_frames.split_frame_id(component_id)[1]
+        except user_frames.UserFrameError:
+            pass
         if QMessageBox.question(
                 self, "Delete component",
-                f"Delete the saved component “{component_id}”? "
+                f"Delete the saved component “{name}”? "
                 "Flows already using it are not affected."
         ) != QMessageBox.Yes:
             return
         try:
-            user_frames.delete_user_frame(user_frames_dir(), component_id)
+            user_frames.delete_user_frame(frames_dir, component_id)
         except user_frames.UserFrameError as exc:
             QMessageBox.warning(self, "Delete failed", str(exc))
             return
