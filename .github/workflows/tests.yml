@@ -150,13 +150,15 @@ jobs:
           OPENBLAS_NUM_THREADS: 1
           OMP_NUM_THREADS: 1
           MKL_NUM_THREADS: 1
+        # -v names each test as it ends: of a part that gets stuck, those that
+        # are missing say where
         run: |
           files=$(LC_ALL=C ls tests/test_*.py | awk -v n="$SHARDS" -v s="$SHARD" 'NR % n == s % n')
           test -n "$files"
           echo "$(echo "$files" | wc -l) test files"
           uv run --no-sync python -m pytest $files \
             -n 4 --dist loadfile --max-worker-restart 4 \
-            -q -ra --durations 15 -p no:cacheprovider \
+            -v -ra --durations 15 -p no:cacheprovider \
             -o faulthandler_timeout=300 --junitxml "$RUNNER_TEMP/results.xml"
 
       - name: Keep the results of a failed run
