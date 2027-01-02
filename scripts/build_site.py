@@ -86,9 +86,9 @@ def size(path: Path) -> tuple[int, int]:
 def page() -> str:
     shops = figures()
     text = (SITE / "index.html").read_text(encoding="utf-8")
+    # only the chart has colours: a Slicer can't show them yet (issue #271)
     ticks = "\n        ".join(
-        f'<label><input type="checkbox" value="{shop}" checked>{shop}'
-        f'<i style="background:{shops[shop]["colour"]}"></i></label>'
+        f'<label><input type="checkbox" value="{shop}" checked>{shop}</label>'
         for shop in shops)
     code = "\n      ".join(
         f'<pre data-step="{step}" tabindex="0" '

@@ -64,7 +64,6 @@ p { margin: .9rem 0 0; max-width: 62ch; }
 .ticks { display: grid; gap: .1rem; }
 .ticks label { display: flex; align-items: center; gap: .55rem; padding: .22rem 0; cursor: pointer; }
 .ticks input { width: 1.15rem; height: 1.15rem; margin: 0; accent-color: var(--violet); }
-.ticks i { width: 1rem; height: 4px; border-radius: 2px; margin-left: auto; }
 .figure output { font: 600 2.3rem/1.1 var(--sign); font-variant-numeric: tabular-nums; }
 #chart { display: block; width: 100%; font: 13px var(--text); }
 #chart .line { fill: none; stroke-width: 2.6; stroke-linejoin: round; transition: opacity .2s; }
