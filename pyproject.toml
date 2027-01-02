@@ -1,6 +1,6 @@
 [project]
 name = "flograph"
-version = "0.1.32"
+version = "0.1.33"
 description = "Build data flows on a canvas with real Python underneath, then turn them into dashboards and web reports."
 readme = "README.md"
 requires-python = ">=3.11"
