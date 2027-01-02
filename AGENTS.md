@@ -6,8 +6,13 @@ The folder is `flopy/` (legacy), the package is **`flograph`**. All imports, the
 
 ## Git identity
 
-Everything public carries one address: **flograph@pm.me**. Nobody's personal
-address belongs in a commit, a file or a card.
+**Sending a fix? Commit as yourself**, with the address on your GitHub account
+or the noreply one GitHub gives you (Settings > Emails), so that GitHub credits
+the work to you. Don't use flograph@pm.me: the rest of this section is for the
+maintainer's own commits.
+
+What the maintainer publishes carries one address: **flograph@pm.me**. Nobody's
+personal address belongs in a file or a card.
 
 - License holder: **redthista** (matches LICENSE, the GitHub org, and git name).
 - Set `git config user.email "flograph@pm.me"` **before** the first commit in
