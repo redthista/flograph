@@ -189,7 +189,7 @@ score   scale green only                    # a plain heatmap block
 ```
 
 A mark standing in for the value is the cell's whole content, so it sits
-where the column's [[Conditional Formatting#shaping-the-table|`align`]] rule puts it:
+where the column's [[Conditional Formatting#shaping-the-table|align]] rule puts it:
 
 ```
 flag    iconmap only sla: breach=✗, ok=✓

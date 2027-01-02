@@ -272,7 +272,7 @@ lines, and its first line says how many came before them.
 (*run only when asked*, *run on its own*) from their right-click menu.
 
 What is inside a frame that is switched off, or runs only when asked, is saved
-with the project, so [[Running Headless|`flograph run`]] holds back the same
+with the project, so [[Running Headless|flograph run]] holds back the same
 steps as the app.
 
 ## More canvas tabs

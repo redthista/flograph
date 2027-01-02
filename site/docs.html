@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="en-GB">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>%TITLE% · flograph docs</title>
+<meta name="description" content="%ABOUT%">
+<link rel="canonical" href="https://flograph.org/docs/%URL%">
+<meta property="og:title" content="%TITLE%">
+<meta property="og:description" content="%ABOUT%">
+<link rel="icon" href="%UP%../logo.svg">
+<link rel="stylesheet" href="%UP%../style.css">
+<link rel="stylesheet" href="%UP%docs.css">
+</head>
+<body class="docs %KIND%" data-up="%UP%">
+<a class="skip" href="#main">Skip to the page</a>
+<header class="bar">
+  <a class="name" href="%UP%../"><img src="%UP%../logo.svg" alt="" width="30" height="30">flograph</a>
+  <div class="box">
+    <label for="ask">Search the docs</label>
+    <input id="ask" type="search" placeholder="Search the docs" autocomplete="off" spellcheck="false" role="combobox" aria-expanded="false" aria-controls="found" aria-autocomplete="list">
+    <kbd title="Press / to search">/</kbd>
+    <div id="found" role="listbox" aria-label="Pages found" hidden></div>
+  </div>
+  <nav aria-label="Main">
+    <a href="%UP%./">Docs</a>
+    <a href="%UP%nodes.html">Node library</a>
+    <a href="https://github.com/redthista/flograph">GitHub</a>
+  </nav>
+</header>
+%INTRO%
+<div class="reading">
+  %SIDE%
+  <main id="main">
+%MAIN%
+  </main>
+  %TOC%
+</div>
+<footer>
+  <p>This is the handbook that flograph opens with <b>F1</b>. The one in your flograph is for the version you have.</p>
+  <p class="note"><a href="https://github.com/redthista/flograph/issues">Report a problem</a>. This site sets no cookies and counts no visits.</p>
+</footer>
+<script src="%UP%docs.js"></script>
+</body>
+</html>

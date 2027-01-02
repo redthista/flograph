@@ -42,7 +42,7 @@ Changelog = "https://github.com/redthista/flograph/blob/master/CHANGELOG.md"
 Issues = "https://github.com/redthista/flograph/issues"
 
 [project.optional-dependencies]
-dev = ["pytest>=8", "pytest-qt>=4.4", "pytest-xdist>=3.6"]
+dev = ["pytest>=8", "pytest-qt>=4.4", "pytest-xdist>=3.6", "markdown-it-py>=3"]
 excel = ["python-calamine"]
 matplotlib = ["matplotlib>=3.8"]
 parquet = ["pyarrow", "fastparquet"]

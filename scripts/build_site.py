@@ -3,7 +3,8 @@ shops of the readme's pictures.
 
     python scripts/build_site.py              # into build/site/
 
-It needs nothing but Python. What the page shows of flograph is taken from
+It needs markdown-it-py (the `dev` extra) for the docs, which site_docs.py
+makes from the handbook and the node library. What the page shows of flograph is taken from
 where it is true: the scripts are site/steps/, which tests/test_site.py runs,
 and the figures are readme_shots.orders(). site/sample-report.html is a report
 that flograph saved, and so is site/sample-detail.html (scripts/site_report.py).
@@ -117,6 +118,15 @@ def build(out: Path = OUT) -> Path:
         shutil.copyfile(SITE / name, out / name)
     for name in IMAGES:
         shutil.copyfile(ROOT / "docs" / "images" / name, out / "images" / name)
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import site_docs
+    pages = ["", *site_docs.write(out, coloured)]
+    (out / "sitemap.xml").write_text(
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n'
+        + "".join(f"<url><loc>https://flograph.org/{page}</loc></url>\n"
+                  for page in pages) + "</urlset>\n",
+        encoding="utf-8", newline="\n")
     return out
 
 

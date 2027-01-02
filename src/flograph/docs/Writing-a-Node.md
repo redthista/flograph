@@ -143,7 +143,7 @@ line under the reason, and **Show in Code** opens the Code tab at it.
 Print as much as you like: the window stays usable, and the Log keeps the
 last 5,000 lines and says in its first one how many came before. It cuts a
 line at 2,000 characters, and shows the last state of a progress bar that
-draws itself over and over on one line. [[Running Headless|`flograph run`]]
+draws itself over and over on one line. [[Running Headless|flograph run]]
 prints every line, whole.
 
 **What Stop does to your node.** Stop ends the run at once — it does not

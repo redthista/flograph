@@ -4,6 +4,7 @@
 
 | Category | Change | Details |
 | --- | --- | --- |
+| Fix | **The handbook's first page lists every page** | Six were missing from it, among them The Table Spreadsheet, Input Controls and Node Packs. Three links that showed their square brackets are links again. |
 
 ## 0.1.32
 
